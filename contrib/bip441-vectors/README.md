@@ -41,6 +41,19 @@ Private fields, those with a leading underscore, are dropped from the published 
 `_budget_rel` set a vector's budget relative to a cost (the helper vectors that measure it run first), so budgets
 follow price refits; `_expect`, `_old`, `_expect_top` and `_check_script_pubkey` are checks.
 
+## Checking the vectors
+
+`evaluator.py`, written from the BIP texts alone, checks every vector in all six files, including the reruns at
+`varops` − 1. It needs only Python 3.
+
+```sh
+contrib/bip441-vectors/evaluator.py --bips ~/bips                    # all six files in ~/bips/bip-0441
+contrib/bip441-vectors/evaluator.py ~/bips/bip-0441/op_tx.json       # one file
+```
+
+It runs legacy and witness version 0 scripts only if they consist of pushes, as those in the vectors do, and reports
+other such scripts as unsupported. An unsupported vector fails the run unless `--allow-unsupported` is given.
+
 ## Keeping the copies in sync
 
 This generator is the source of the vector files in both the bips repository and Bitcoin Core. Whoever edits one of
