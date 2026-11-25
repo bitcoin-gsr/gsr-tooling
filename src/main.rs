@@ -170,6 +170,17 @@ enum Command {
         #[arg(long, value_name = "N", value_delimiter = ',')]
         beam: Vec<usize>,
     },
+    /// Write the script of instructions given as text: the inverse of `schedule --asm`
+    ///
+    /// Opcode names with or without OP_, decimal numbers, 0x hex data and "text" without spaces; `#` starts a
+    /// comment.
+    Asm {
+        /// The instructions (default: stdin)
+        input: Option<PathBuf>,
+        /// Output file (default: stdout)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Write the script a macro-compressed script runs
     Unroll {
         /// Input file (default: stdin)
@@ -566,6 +577,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 json(&[
                     ("bytes", built.script.len().to_string()),
                     ("plain_bytes", built.plain.len().to_string()),
+                    ("unrolling_charge", info(&built.script).map_err(|e| e.to_string())?.unrolling_charge.to_string()),
                     ("operations", built.operations.to_string()),
                     ("witness", list(built.witness.iter().map(|w| json_str(w)).collect())),
                     ("blocks", list(built.blocks.iter().map(block).collect())),
@@ -573,6 +585,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     ("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())),
                 ])
             );
+        }
+        Command::Asm { input, output } => {
+            let text = read_text(&input)?;
+            let code: Vec<&str> = text.lines().map(|l| l.split('#').next().unwrap_or_default()).collect();
+            write_script(&output, &gsr::assemble(&code.join(" "))?)?;
         }
         Command::Unroll { input, output } => {
             let script = read_script(&input)?;

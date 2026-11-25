@@ -161,9 +161,10 @@ fn build_writes_a_checked_leaf() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let script = String::from_utf8(out.stdout).unwrap();
     let summary = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        summary.contains(&format!("\"bytes\": {}, \"plain_bytes\": 12, \"operations\": 4", script.trim().len() / 2))
-    );
+    assert!(summary.contains(&format!(
+        "\"bytes\": {}, \"plain_bytes\": 12, \"unrolling_charge\": 0, \"operations\": 4",
+        script.trim().len() / 2
+    )));
     assert!(summary.contains("\"witness\": [\"x[2]\", \"x[1]\", \"x[0]\", \"acc\"]"), "{summary}");
     assert!(summary.contains("\"blocks\": [{\"line\": 4, \"rounds\": 3, \"bytes\": 4}]"), "{summary}");
     assert!(summary.contains("\"errors\": 0") && summary.contains("\"witness_items\": [4]"), "{summary}");
@@ -181,4 +182,24 @@ fn build_writes_a_checked_leaf() {
     assert!(String::from_utf8(out.stderr).unwrap().contains("line 1: param K has no value"));
     let out = gsr(&["build", "--param", "K"], source);
     assert!(String::from_utf8(out.stderr).unwrap().contains("--param K: expected NAME=VALUE"));
+}
+
+#[test]
+fn asm_reads_what_schedule_writes() {
+    let out = gsr(&["asm"], b"TUCK CAT SHA256 SWAP  # one step\n0x0011 \"leaf\" 17 OP_ADD\n");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "7d7ea87c020011046c6561660111".to_string() + "93\n");
+    let out = gsr(&["asm"], b"TUCK KAT");
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("KAT: not an opcode"));
+    // an empty script fails the check
+    let out = gsr(&["check"], b"");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stdout).unwrap().contains("error[empty-script] byte 0"));
+}
+
+#[test]
+fn asm_takes_numbers_of_any_size() {
+    // 2^64 + 12288 and 2^64 - 1
+    let out = gsr(&["asm"], b"18446744073709563904 18446744073709551615");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "0900300000000000000108ffffffffffffffff\n");
 }

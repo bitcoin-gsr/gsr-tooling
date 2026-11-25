@@ -8,8 +8,8 @@ implemented by [jmoik/bitcoin `gsr`](https://github.com/jmoik/bitcoin/tree/gsr) 
 - **Checks** (`gsr check`): consensus errors, policy warnings and lints, without executing the script. Among them:
   OP_SUCCESSx anywhere (the leaf becomes spendable by anyone; in 0xC2 that includes `OP_1NEGATE`, `OP_NEGATE` and
   `OP_ABS`), malformed macros, the unrolled size limit, opcodes that always fail, unbalanced conditionals, the stack
-  depth on every path (how many witness items the script takes, exactly one item at the end), non-minimal pushes,
-  upgradable NOPs, unused and single-use macros.
+  depth on every path (how many witness items the script takes, exactly one item at the end), a script without
+  instructions, non-minimal pushes, upgradable NOPs, unused and single-use macros.
 - **Macro compression** (`gsr compress`): a small reusable-macro grammar (`OP_MACRO` declarations, `OP_CALLMACRO`
   references) that unrolls to exactly the same script, minimizing the exact committed size. The problem statement,
   cost model and results are in [docs/macro-optimization.md](docs/macro-optimization.md).
@@ -51,6 +51,7 @@ gsr attribute out.hex --plain script.hex --labels ranges.txt   # bytes per label
 gsr near-duplicates anchored.hex        # repeats that differ in a pushed number, by estimated saving
 gsr schedule piece.txt --asm            # stack code for named straight-line code; --verify s.hex checks a script
 gsr schedule piece.txt --trace          # the same as a listing, with the named stack after every instruction
+gsr asm piece.asm -o piece.hex          # the script of instructions as text: the inverse of schedule --asm
 gsr build leaf.gsr --param KEY=0x… -o leaf.hex   # a whole leaf from source, verified and checked; --trace lists it
 ```
 

@@ -30,6 +30,9 @@ fn clean_scripts() {
     // a macro used twice
     let r = check(&hex("d0 01 93  d1 00 d1 00"));
     assert_eq!((rules(&r), r.witness_items), (vec![], Some(vec![3])));
+    // no instruction at all is an error: anyone can spend such a leaf
+    assert_eq!(rules(&check(&[])), vec![("empty-script", 0, None)]);
+    assert_eq!(errors(&check(&hex("d0 01 93"))), vec![("empty-script", 3, None)]);
 }
 
 #[test]

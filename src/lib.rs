@@ -5,7 +5,7 @@
 //! - [`compress`], [`unroll`], [`info`], [`lower_bounds`]: macro compression and its measures;
 //! - [`anchor`]: bottom-anchored stack addressing, a rewrite that makes deep reads repeat so they compress;
 //! - [`schedule`]: stack code for straight-line code over named values ([`Program`]), checked by running it on
-//!   terms;
+//!   terms; [`assemble`]: the script of instructions written as text;
 //! - [`build()`]: a whole leaf from one source with constants, functions and loops, scheduled, compressed and
 //!   verified against the source;
 //! - [`disasm`]: a readable listing; [`attribute`]: a compressed script's bytes by labelled part of its source;
@@ -61,6 +61,7 @@ use grammar::{encode, evaluate, from_script, in_declaration_order, Grammar};
 pub use near::{near_duplicates, NearDuplicate, Varying};
 pub use schedule::{schedule, Program, Scheduled, DEFAULT_BEAMS};
 use script::{decode, Token};
+pub use symbolic::assemble;
 
 /// A script that is not well formed.
 #[derive(Clone, Debug, PartialEq, Eq)]

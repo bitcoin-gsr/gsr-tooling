@@ -191,9 +191,12 @@ fn says_where_the_source_is_wrong() {
         "DROP SHA256"
     );
     assert_eq!(error("in a[2] b\nout ok\nok = b : SHA256"), "line 1: no loop takes the items of a");
+    // text as a constant and among the instructions
+    let tagged = "const TAG = \"leaf\"\nin x\nout y\ny = TAG x : CAT \"node\" CAT SHA256";
+    assert_eq!(text(&build(tagged, &options(&[], false)).unwrap().plain), "1717658988 SWAP CAT 1701080942 CAT SHA256");
     // parameters
     let with = |params: &[(&str, &str)]| build("param K\nin x\nout y\ny = x K : ADD", &options(params, false));
     assert_eq!(text(&with(&[("K", "5")]).unwrap().plain), "5 ADD");
     assert_eq!(with(&[("J", "5")]).unwrap_err(), "J is not a `param` of the source");
-    assert_eq!(with(&[("K", "five")]).unwrap_err(), "param K: five is not a number or 0x hex");
+    assert_eq!(with(&[("K", "five")]).unwrap_err(), "param K: five is not a number, 0x hex or \"text\"");
 }

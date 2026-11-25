@@ -119,6 +119,9 @@ rest = size n : SUB
     let program = Program::parse("in a\nout b c\nb = a : SHA256\nc = b").unwrap();
     assert_eq!((program.operations(), schedule(&program, &[50]).unwrap().text()), (1, "SHA256 DUP".into()));
     assert_eq!(Program::parse("in a\nout b\nb = z").err().unwrap(), "line 3: z is not defined");
+    // a name twice in `in` is one value that is there twice
+    let program = Program::parse("in leaf sig leaf\nout h\nh = leaf sig : CAT SHA256").unwrap();
+    assert_eq!(schedule(&program, &[50]).unwrap().text(), "DROP CAT SHA256");
     // two operations that compute the same give one value
     let text = "in a b\nout x y\nx = a b : ADD\ny = b a : ADD";
     let program = Program::parse(text).unwrap();
@@ -131,7 +134,6 @@ fn refuses_what_it_cannot_schedule() {
     let err = |text: &str| Program::parse(text).err().unwrap();
     assert_eq!(err("in a\nout b\nb = c : SHA256"), "line 3: c is not defined");
     assert_eq!(err("in a\nout b"), "line 2: b is not defined");
-    assert_eq!(err("in a a\nout a"), "line 1: a is named twice");
     assert_eq!(err("in a\nb = a : SHA256"), "no `out` line");
     assert!(err("in a\nout a\nb = a : SHA256").contains("line 3: b is never used"));
     assert!(err("in a b\nout c\nc = a : CAT").contains("line 3: byte 0: OP_CAT reaches below the stack"));
@@ -185,4 +187,87 @@ RSHIFT        parent pos2 | root
 ";
     assert_eq!(program.trace(&found.script).unwrap(), expected[1..]);
     assert!(program.trace(&script("2DROP 2DROP")).unwrap_err().contains("byte 1: OP_2DROP reaches below the stack"));
+}
+
+/// A random program: a few inputs on both stacks, operations on values chosen at random, and outputs that leave
+/// some values out and name others twice.
+fn random_program(seed: u64) -> String {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut random = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % n
+    };
+    let name = |i: usize| format!("v{i}");
+    // an input may be there twice
+    let (on_stack, on_alt) = (random(5), random(4));
+    let given: Vec<String> =
+        (0..on_stack + on_alt).map(|i| name(if random(6) == 0 { random(i + 1) } else { i })).collect();
+    let mut text = format!("in {} | {}\n", given[..on_stack].join(" "), given[on_stack..].join(" "));
+    let mut values: Vec<String> = (0..on_stack + on_alt).map(name).filter(|n| given.contains(n)).collect();
+    let (mut lines, mut unused) = (String::new(), Vec::new());
+    for _ in 0..1 + random(6) {
+        let templates: [(usize, usize, &str); 9] = [
+            (0, 1, "7"),
+            (0, 1, "0x00112233"),
+            (1, 1, "SHA256"),
+            (1, 0, "VERIFY"),
+            (1, 2, "SIZE"),
+            (2, 1, "CAT"),
+            (2, 1, "SUB"),
+            (2, 0, "EQUALVERIFY"),
+            (3, 1, "CAT ADD"),
+        ];
+        let (takes, gives, code) = templates[random(templates.len())];
+        if takes > 0 && values.is_empty() {
+            continue;
+        }
+        let operands: Vec<String> = (0..takes).map(|_| values[random(values.len())].clone()).collect();
+        let results: Vec<String> = (0..gives).map(|k| name(100 + values.len() + k)).collect();
+        lines += &format!("{} = {} : {code}\n", results.join(" "), operands.join(" "));
+        unused.retain(|v| !operands.contains(v));
+        unused.extend(results.iter().cloned());
+        values.extend(results);
+    }
+    let mut side = |most: usize| {
+        let names: Vec<String> =
+            (0..random(most)).filter_map(|_| values.get(random(values.len().max(1))).cloned()).collect();
+        unused.retain(|v| !names.contains(v));
+        names.join(" ")
+    };
+    text += &format!("out {} | {}\n{lines}", side(4), side(3));
+    text + &format!("drop {}\n", unused.join(" "))
+}
+
+/// Programs on which the schedule that runs the lines as written used to fail: operands on the altstack below
+/// other items, and a value that one line uses up and a later one reads.
+#[test]
+fn schedules_from_the_altstack() {
+    for (text, expected) in [
+        ("in b | c d\nout x\nx = b c : CAT\n= d : VERIFY", "FROMALTSTACK VERIFY FROMALTSTACK CAT"),
+        ("in r0 | r1\nout a r1\na = r0 r1 : XOR", "FROMALTSTACK TUCK XOR SWAP"),
+        ("in a\nout s\n= a : VERIFY\na2 s = a : SIZE\ndrop a2", "SIZE SWAP VERIFY"),
+    ] {
+        let program = Program::parse(text).unwrap();
+        assert_eq!(schedule(&program, &[50]).unwrap().text(), expected, "{text}");
+    }
+}
+
+/// Whatever the program, `schedule` gives a script that passes the check: no order of the lines or use of the
+/// altstack makes it fail.
+#[test]
+fn schedules_random_programs() {
+    // GSR_FUZZ sets how many programs to try
+    let count = std::env::var("GSR_FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(1500);
+    let mut scheduled = 0;
+    for seed in 0..count {
+        let text = random_program(seed);
+        let Ok(program) = Program::parse(&text) else { continue };
+        let found = schedule(&program, &[20]).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        program.verify(&found.script).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert_eq!(gsr::assemble(&found.text()).unwrap(), found.script, "{text}");
+        scheduled += 1;
+    }
+    assert!(3 * scheduled > 2 * count, "{scheduled}");
 }

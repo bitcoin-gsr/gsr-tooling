@@ -27,7 +27,8 @@ ok = node ROOT : EQUAL
 ```
 
 - An operation is `results = operands : instructions`. The operands are on top of the stack in the order written,
-  last on top. Instructions are opcode names without `OP_`, decimal numbers, and `0x…` data.
+  last on top. Instructions are opcode names without `OP_`, decimal numbers, `0x…` data and `"text"` without
+  spaces.
 - `= a b : EQUALVERIFY` (no results) is a rule that only has to run.
 - A name can be rebound: `node = node x : CAT SHA256`. `a, b = b, a` only renames.
 - `const` and `param` names work as operands, among instructions, as array lengths and as round counts. A literal

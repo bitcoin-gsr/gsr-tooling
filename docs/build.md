@@ -35,7 +35,8 @@ steps of 26 bytes comes to 47.
 Lines are operations as in a [program](stack-scheduling.md#programs): `results = operands : instructions`, with
 `in`, `out`, `drop` and `#` comments. Blocks are indented with spaces. Names start with a letter.
 
-- **Values.** `const NAME = value` and `param NAME` or `param NAME = default` name a number or `0x…` data. A
+- **Values.** `const NAME = value` and `param NAME` or `param NAME = default` name a number, `0x…` data or
+  text without spaces (`"leaf"`). A
   parameter gets its value from `--param NAME=value`. The name stands for the value as an operand, among the
   instructions, as the length of an array and as the number of rounds. A number or `0x…` may also be written
   where an operand goes: `ok = spent 5000 : LESSTHANOREQUAL`.
@@ -67,7 +68,9 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
    items `in` names.
 
 The summary on stderr has the sizes, the witness items in order, the bytes of each stretch of code and the
-report of the check. `--plain` writes the script before compression, and `--trace` lists it with the named stack
+report of the check. `unrolling_charge` is what the macros cost in varops (300 per unrolled instruction and
+reference, plus the write cost of the unrolled script): a spend that is limited by its varops and not by its
+bytes can be lighter with `--plain`, as [macro-optimization.md](macro-optimization.md) works out. `--plain` writes the script before compression, and `--trace` lists it with the named stack
 after every instruction.
 
 ### Loops
@@ -105,6 +108,7 @@ Not checked:
 
 ## Limits
 
+- The order of the rules is the tool's: which of two failing rules fails first is not fixed.
 - No branches, no loop inside a loop, no loop whose number of rounds depends on the witness.
 - The code between two loops is one program for the scheduler: at most 128 operations and 250 values.
 - Expressions are still opcodes (`a b : ADD`), rules are opcodes that fail, and `OP_TX` fields are selector

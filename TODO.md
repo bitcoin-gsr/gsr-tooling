@@ -2,95 +2,153 @@
 
 Towards a higher-level language that compiles to Tapleaf 0xC2 script, with this crate as its back end. Ordered by
 impact, the most useful first, as the [reports](#reports-from-users) of the first users weigh it. Gadgets (hashes,
-Merkle paths, signature schemes) do not belong here.
+Merkle paths, signature schemes) do not belong here. The language lives in this repository (`src/build.rs`).
 
-| # | Item | Asked for by | Needs | Status |
-|---|---|---|---|---|
-| 1 | Parameters, functions and fixed loops | all three reports | | done |
-| 2 | `gsr build`: a whole leaf in one call, checked | signatures, vault | 1 | done; open: `anchor`, sharing between stretches |
-| 3 | Blocks with fixed stack layouts | signatures, vault | | open |
-| 4 | Expressions, `require` and `OP_TX` fields by name | vault, signatures | 1 | open |
-| 5 | Types with sizes and ranges | signatures | 1 | open |
-| 6 | Differential testing against consensus | | 2 | open |
-| 7 | Witness layout as an artifact | | 5 | names and order done |
-| 8 | Source maps and a named-stack trace | signatures, vault | 2 | trace done |
-| 9 | Cost model beyond bytes | signatures | 5 or 6 | open |
-| 10 | Static resource bounds | | 3 | open |
-| 11 | Sharing and algebraic rewrites | vault, signatures | | open |
+| # | Item | Asked for by | Needs |
+|---|---|---|---|
+| 1 | Branches, declared calls, and joins that are checked | signatures, vault, tree exit, Falcon | |
+| 2 | Types with sizes and ranges | signatures, tree exit, Falcon | |
+| 3 | Stack layouts chosen by the tool | signatures, tree exit, Falcon | |
+| 4 | The weight of the spend as the objective | Falcon, signatures, tree exit | 2 or 6 |
+| 5 | Expressions, slices, `require` and `OP_TX` fields by name | vault, signatures, tree exit, Falcon | |
+| 6 | Running on values, and differential testing | tree exit | 2 |
+| 7 | Invariants and derived values | tree exit | |
+| 8 | Source maps and a size table | signatures, vault, tree exit | |
+| 9 | A search that does not depend on how the source is written | tree exit, vault, signatures, Falcon | |
+| 10 | `gsr mutate` | tree exit | |
+| 11 | More of loops | signatures, Falcon | |
+| 12 | Reproducible builds and a batch mode | tree exit, Falcon | |
+| 13 | Witness layout as an artifact | | 2 |
+| 14 | Static resource bounds | | 1 |
+| 15 | Readable data in listings | tree exit | |
 
-1. **Parameters, functions and fixed loops.** Done (`docs/build.md`): `param` and `const`, `fn` with calls as
-   values, `repeat N:` and `for item in array:`. Every user so far wrote a generator of their own for this, and
-   for the vault it was the riskiest part: its first version could turn an unusual input into a leaf anyone can
-   spend. Open: a loop inside a loop, and a round number the body can read (today a counter is carried).
-2. **`gsr build`.** Done: one call schedules the code between loops and one round of each loop, joins them,
-   verifies the script against the expanded source, compresses it, verifies again and runs `gsr check` (an error
-   fails the build). Open:
-   - `anchor` as a flag (the check does not follow `OP_DEPTH` yet), and `gsr optimize script.hex` for the passes
-     that take a script;
-   - a value pushed in two stretches of code is pushed twice, and the stack layouts at a loop are chosen by its
-     neighbours only, not for the size after compression;
-   - the order of the witness is the author's: the build could propose the order of `in` that costs least.
-3. **Blocks with fixed stack layouts.** Each block is scheduled on its own, and the layouts at its edges must
-   match; unrolled loop bodies then come out identical, so `gsr compress` makes them macros. In parts:
-   - branches in programs and in the check (`OP_IF`), so that any whole script can be verified;
-   - long code cut into pieces by the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand:
-     163);
-   - the stack layouts between pieces chosen by the tool, not fixed by the author. `gsr build` does this at
-     loops; within straight code there are no cuts yet.
-4. **Expressions, `require` and `OP_TX` fields by name.** `left - (ain - aout)` instead of
-   `left ain aout : SUB SUB`; a rule stated as a rule (`require spent <= left`) instead of relying on an opcode
-   that happens to fail; `OP_TX` fields by name instead of selector bytes, where a swapped field still passes
-   every check, with calls on the same scope merged into one.
-5. **Types with sizes and ranges.** Numbers and byte strings told apart, known lengths, value bounds. Catches
-   mistakes before any script exists, lets the compiler drop checks that cannot fail, and gives the operand sizes
-   that varops depend on.
-6. **Differential testing against consensus.** Random programs, compiled and run by Bitcoin Core's interpreter,
-   compared with a reference evaluation of the source. Covers what the symbolic check does not: what the opcodes
-   really do, and whether the front end is right. Means running Core's test binary from here.
-7. **Witness layout as an artifact.** A machine-readable description of what the spender supplies and in which
-   order, so that wallets and tests build spends without reading the script. `gsr build` lists the names of the
-   witness items in order; sizes and kinds need types (item 5).
-8. **Source maps and a named-stack trace.** The trace is done (`gsr schedule --trace`). Open: the map from
-   instructions to source lines, and with it the order the rules run in (which check fails first) and what each
-   costs, which the source hides.
-9. **Cost model beyond bytes.** Report the varops of a schedule and break ties by them; then varops as a limit or
-   second objective. Varops depend on the operand sizes, so this needs sizes (item 5) or a run (item 6).
-10. **Static resource bounds.** Worst-case varops, stack items and stack bytes without running the script.
+1. **Branches, declared calls, and joins that are checked.** `if c: … else: …` in `gsr build` and in the check
+   (`OP_IF`), whose arms end in one stack layout and are scheduled together; a conditional swap as one operation,
+   in whichever encoding is shortest. Every user cut their script at each branch and joined the pieces with raw
+   opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
+   the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
+   branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`
+   for code that leaves no or one item). The same for macros: a call declared with what it takes and leaves on both
+   stacks, which the scheduler keeps in order and the check covers. Authors who built this around the tool got it
+   wrong at first: a stand-in for a macro let the search merge two calls. A layout named once (`layout STATE = r0 |
+   r4 r3 r2 r1`) and used at the ends of every piece is the contract between them.
+2. **Types with sizes and ranges.** Numbers and byte strings told apart, known lengths (`leaf:116`), value bounds,
+   followed through `OP_CAT`, `OP_SUBSTR`, hashes and `OP_XOR`. Today a program that is wrong about a length
+   verifies: `zero = t : DUP XOR` with a 64-byte `t` gives 64 zero bytes where 32 were meant. Sizes also let the
+   compiler drop checks that cannot fail and give the operand sizes that varops depend on. Sizes are also what
+   makes padding arguments and the leading zeros that `OP_MUL` drops checkable: the one bug in a hand-written
+   verifier rejected 1 in 65,536 valid signatures.
+3. **Stack layouts chosen by the tool.** `gsr build` fixes the layout at a loop from the code around it. Open:
+   - a search over the layouts at every cut, scored at a small beam and refined at a large one (by hand, with
+     scripts around the tool: 15 bytes on a script of 943), with an `out` whose order is left open;
+   - the layouts chosen for the size after compression, where a byte in a round is paid once;
+   - the order of the witness proposed by the build, where the author does not fix it;
+   - a value pushed in two stretches of code is pushed twice.
+4. **The weight of the spend as the objective.** A spend weighs max(bytes, (varops + 500,000) / 10,000)
+   (`docs/macro-optimization.md`), and the tools minimize bytes. For a spend limited by its varops that is the
+   wrong target: `gsr compress` took one script from 2,547 to 2,271 bytes and made its spend about 107 WU
+   heavier, as every unrolled instruction costs 300 varops. In steps: `gsr build` reports the unrolling charge
+   (done); byte ties broken by the varops of copies and moves, and the varops reported (a prototype patch with
+   the cost of each stack opcode exists; about 60 WU on a 14,700 WU spend); a budget for `compress` and `build`,
+   which stop where compression stops paying; then varops as the objective, which needs the sizes of values
+   (item 2). The author can already choose `--plain`.
+5. **Expressions, slices, `require` and `OP_TX` fields by name.** `left - (ain - aout)` instead of `left ain aout :
+   SUB SUB`; a rule stated as a rule (`require spent <= left`) instead of relying on an opcode that happens to
+   fail; `OP_TX` fields by name instead of selector bytes, where a swapped field still passes every check, with
+   calls on the same scope merged into one. A slice `chunk[2:4]` that chooses `OP_LEFT`, `OP_RIGHT` or `OP_SUBSTR`
+   and consumes the source at its last use. Constant expressions (`2^64 + 12288`).
+6. **Running on values, and differential testing.** `gsr run` evaluates a source and a script on given inputs
+   and compares them, with each other and with test vectors. Then random programs, compiled and run by Bitcoin
+   Core's interpreter. This covers what terms cannot see: lengths, encodings, what the opcodes really do, and
+   whether the front end is right. Needs an interpreter here or Core's test binary, which is not decided.
+7. **Invariants and derived values.** A piece states what it relies on (`invariant old = new amount : ADD`); the
+   tool proves that the code before establishes it and each round keeps it, and then chooses which of the values
+   to carry. The largest saving of one user (31 bytes) was carrying a value that never changes instead of a
+   second running sum, found by a reviewer and checked only by the test suite. Needs `OP_ADD` associative in the
+   check, as `OP_CAT` is.
+8. **Source maps and a size table.** The map from instructions to source lines, and with it bytes per line and
+   per function, before and after compression (`gsr attribute` does this for labels made by hand), the order the
+   rules run in, and what each costs.
+9. **A search that does not depend on how the source is written.** The same lines in another order give 71 or 73
+   bytes: start from several orders. Try mirrored comparisons (`a b : LESSTHANOREQUAL` is `b a :
+   GREATERTHANOREQUAL`). Point out waste the source makes visible: a constant pushed twice, the same `OP_TX` call
+   repeated. Then rewrites with a proof each: constants fold, `1 OP_ADD` is `OP_1ADD`, shifts and masks merge,
+   concatenations regroup (the check accepts regrouped `OP_CAT`s; the search does not regroup). Lines with three or
+   more operands of `OP_CAT`, `OP_XOR` or `OP_ADD`, with the tree chosen by the tool: by hand, the best of 196
+   trees was worth 67 WU on one spend. A wider beam is sometimes worse (280 instructions at beam 100, 285 at 300,
+   259 at 1000); the smallest of the widths tried is kept.
+10. **`gsr mutate`.** Delete each rule of a source in turn, build, and run the user's test command: a rule that
+    no test notices is a hole in the tests. Deleting a line of a source drops one rule and keeps the stack right.
+11. **More of loops.** A loop inside a loop; a round number the body can read (`for j in 0..8`), with
+    constants per round (`weight[j]`). Today a counter is carried.
+12. **Reproducible builds and a batch mode.** A lock file with the verified script of each stretch of code, the
+    hash of its program and the tool version, so that a build re-verifies instead of searching again. A mode that
+    takes many programs in one call (JSON in and out, a thread pool, a cache by program text): searches around the
+    tool started the binary about 2,200 times.
+13. **Witness layout as an artifact.** `gsr build` lists the names of the witness items in order; sizes and kinds
+    need types.
+14. **Static resource bounds.** Worst-case varops, stack items and stack bytes without running the script.
     `gsr check` has the stack depth.
-11. **Sharing and algebraic rewrites.** Point out waste the source makes visible: a constant pushed twice, the
-    same `OP_TX` call repeated, calls that could be one. Then what reordering cannot find: constants fold,
-    `1 OP_ADD` is `OP_1ADD`, shifts and masks merge, concatenations regroup (the check accepts regrouped
-    `OP_CAT`s; the search does not regroup). Every rule needs a proof or a check. A few bytes per piece.
+15. **Readable data in listings.** `gsr disasm` and `--asm` write short data as decimal numbers: `"leaf"` as
+    `1717658988`, an `OP_TX` selector as `3316039876608`.
 
-The language lives in this repository (`src/build.rs`), items 4, 5 and 7 included.
+Also open: `gsr anchor` as a step of `gsr build` (the check does not follow `OP_DEPTH`), and
+`gsr optimize script.hex` for the passes that take a script.
 
 ## Reports from users
 
 - **A hash-based signature verifier** (2026-11-25): leaves 347 → 340 and 536 → 534 bytes, varops −0.3% and −1.2%; the
-  check was as useful as the search. Asked for, most important first: branches and macro calls (item 3; macros
-  done), long code cut by the tool (item 3), regrouped `OP_CAT`s (check done; search in item 11), layouts between
-  pieces chosen by the tool (item 3), varops reported and used for ties (item 9). The largest savings came from
+  check was as useful as the search. Asked for, most important first: branches and macro calls (item 1; macros
+  done), long code cut by the tool (item 1), regrouped `OP_CAT`s (check done; search in item 9), layouts between
+  pieces chosen by the tool (item 3), varops reported and used for ties (item 4). The largest savings came from
   a denser design, which no scheduler finds.
 
 - **The same verifier, on readability** (2026-11-25): the programs are easier to write and to read than stack
   code, and the check catches stack mistakes at once. But the generated code is harder to follow than hand-written
   code, since the search mixes steps that belong apart, so the programs have to become the source that is kept,
-  with the opcodes generated from them (the trace, item 8, shows what the code does). It is still an assembler
-  with named values: script-level tricks stay visible, and a protocol cannot be written as its specification
-  reads. Asked for: value sizes (item 5), functions and loops with a fixed number of rounds (item 1). The check
-  only proves that code matches program; someone still compares the program with the specification.
+  with the opcodes generated from them (the trace shows what the code does). It is still an assembler with named
+  values: script-level tricks stay visible, and a protocol cannot be written as its specification reads. Asked
+  for: value sizes (item 2), functions and loops with a fixed number of rounds (done). The check only proves that
+  code matches program; someone still compares the program with the specification.
 
 - **A vault** (2026-11-25): useful as a design and checking tool more than as an optimizer. The search saved 3 and
   1 bytes on two leaves and nothing on the short ones (3 WU of 2,254 on the full path), and a beam of 10,000 at
   most 1 byte more: the search is not what holds it back. The savings came from what named values made visible
   (duplicate pushes, repeated `OP_TX` calls), from trying variants in seconds, and from rewrites made safe by
   `--verify`. Worth it for leaves of 8 to 15 operations with several live values. It needed a 228-line compiler of
-  its own for parameters, functions, `OP_TX` fields and loops, the riskiest part. Asked for: `OP_TX` fields by
-  name with merging (item 4), parameters and functions (item 1), one `gsr build` that checks the whole leaf
-  (item 2). On readability: each line is close to one protocol rule, which is how a reviewer found a rule that did
-  nothing; but the order of execution is hidden (item 8), rules are implicit in opcodes that fail, expressions
-  are still opcodes (item 4), and the loops are still low level (items 1 and 3). Readable source can feel safer
-  than it is: the bugs were in the compiler and the missing tests.
+  its own for parameters, functions, `OP_TX` fields and loops, the riskiest part: its first version could turn an
+  unusual input into a leaf anyone can spend. Asked for: `OP_TX` fields by name with merging (item 5), parameters
+  and functions, one `gsr build` that checks the whole leaf (both done). On readability: each line is close to
+  one protocol rule, which is how a reviewer found a rule that did nothing; but the order of execution is hidden
+  (item 8), rules are implicit in opcodes that fail and expressions are still opcodes (item 5). Readable source
+  can feel safer than it is: the bugs were in the compiler and the missing tests.
+
+- **The exit of a covenant tree** (2026-11-25, on the first version of `gsr schedule`): 943 → 861 bytes (311 against 318
+  after compression) on a script that five review rounds had been over. 33 bytes came from the search, 15 from
+  layouts between pieces searched with scripts around the tool (item 3), 34 from changing what is computed, which
+  a reviewer found from the programs alone (item 7). Trying an idea costs one edited line, and deleting a line
+  is a clean mutation test (item 10). What went wrong: a panic on valid programs that use the altstack (fixed,
+  with a fuzz test); a program that is wrong about a length verifies (item 2); `gsr check` passed an empty script,
+  so a failed step in a pipeline gave an approved leaf without rules (fixed); three conditionals forced cuts
+  whose joins nothing checks (item 1); constants, text and selectors pasted as hex (constants and text done,
+  selectors in item 5); the result depends on the order of the lines (item 9); `--asm` output could not be read
+  back (`gsr asm`), a value could not be dropped (`drop`), `in` could not name a value twice (it can now). Its
+  advice on writing a protocol: one line per rule with the section of the specification, cut only at branches,
+  schedule the repeating piece first, do not trust a small byte count, and reuse a value only where the
+  specification has it.
+
+- **A Falcon-512 verifier** (2026-11-25, on the first version of `gsr schedule`): 20 pieces as programs. The
+  SHAKE256 spend went from 15,170 to 14,737 WU with the same design and to 14,288 with a denser layout that a
+  reviewer found by editing the programs: redesigning got cheap, which was worth more than the search. The search
+  found moves nobody had tried in five review rounds (`3DUP` and `2OVER 2OVER` for whole rows). The SHA-256 spend
+  gained little: it is limited by its varops, so bytes are the wrong target there (item 4). What went wrong: the
+  panic (fixed); a wider beam that is worse (item 9); no macro calls or parameters in programs, and a workaround
+  that was unsound at first (item 1; parameters done); `--verify` took only hex (`gsr asm`); numbers above 64
+  bits had to be hex (decimals of any size now); the order of rules is not kept, which the documentation now
+  says. Asked for: varops for ties and the spend's weight as the objective (item 4), regrouped chains (item 9),
+  layouts and cuts chosen by the tool (items 1 and 3), a batch mode (item 12), slices (item 5), loops with a
+  round number (item 11), declared macros, opaque branches and named layouts (item 1), sizes (item 2). About
+  2,200 schedules were run in a loop around the tool to choose layouts.
 
 ## Done
 
@@ -98,6 +156,11 @@ The language lives in this repository (`src/build.rs`), items 4, 5 and 7 include
 - `gsr schedule`: stack code for straight-line code over named values, with the symbolic check
   (`docs/stack-scheduling.md`). The check accepts regrouped `OP_CAT`s, unrolls macros and takes programs of any
   size, so it verifies a whole script without branches. `--trace` lists a script with the named stack after
-  every instruction. `drop` and `name = value` lines.
-- `gsr build`: a leaf from one source with constants, functions and loops (`docs/build.md`), verified against
-  the expanded source and checked.
+  every instruction. `drop` and `name = value` lines, a name twice in `in`, text pushes. A fuzz test schedules
+  random programs.
+- `gsr build`: a leaf from one source with parameters, constants, functions and loops with a fixed number of
+  rounds (`docs/build.md`). One call schedules the code between loops and one round of each loop, joins them,
+  verifies the script against the expanded source, compresses it, verifies again and runs `gsr check`. Every
+  user had written a generator of their own for this.
+- `gsr asm`: the script of instructions written as text. Decimal numbers of any size.
+- `gsr check` fails a script without instructions.

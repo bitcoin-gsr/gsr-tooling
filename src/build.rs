@@ -80,11 +80,12 @@ fn is_value(s: &str) -> bool {
     is_name(s.split('\'').next().unwrap_or_default())
 }
 
-/// A number in decimal or data as `0x…`.
+/// A number in decimal, data as `0x…` or text without spaces as `"…"`.
 fn value(s: &str) -> Result<String, String> {
     let digits = s.strip_prefix("0x").unwrap_or(s);
-    if digits.is_empty() || !s.starts_with(|c: char| c.is_ascii_digit()) {
-        return Err(format!("{s} is not a number or 0x hex"));
+    let text = s.len() > 2 && s.starts_with('"') && s.ends_with('"') && !s.contains(char::is_whitespace);
+    if !text && (digits.is_empty() || !s.starts_with(|c: char| c.is_ascii_digit())) {
+        return Err(format!("{s} is not a number, 0x hex or \"text\""));
     }
     assemble(s).map(|_| s.to_string())
 }
@@ -751,16 +752,7 @@ impl Expander<'_> {
         if ops.is_empty() && stack == stack_after && alt == alt_after {
             return None;
         }
-        // an input that is there twice has a name of its own the second time
-        let mut seen = HashSet::new();
-        let mut input = |names: &[String]| {
-            let unique = names.iter().map(|n| match seen.insert(n.clone()) {
-                true => n.clone(),
-                false => format!("{n}''{}", seen.len()),
-            });
-            unique.collect::<Vec<_>>().join(" ")
-        };
-        let mut text = format!("in {} | {}\n", input(&stack), input(&alt));
+        let mut text = format!("in {} | {}\n", stack.join(" "), alt.join(" "));
         text += &format!("out {} | {}\n", stack_after.join(" "), alt_after.join(" "));
         text += &self.constants(ops.iter().flat_map(|o| &o.operands).chain(&stack_after).chain(&alt_after));
         text.extend(ops.iter().map(|o| o.text()));

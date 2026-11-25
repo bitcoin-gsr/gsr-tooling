@@ -65,6 +65,8 @@ pub enum Rule {
     AltstackUnderflow,
     /// No number of witness items gets through the script with exactly one item left on the stack.
     StackUnsatisfiable,
+    /// The script runs no instruction: any one true witness item spends the leaf.
+    Empty,
     /// A push that is not the shortest encoding of its data.
     NonMinimalPush,
     /// `OP_NOP1` or `OP_NOP4`–`OP_NOP10`, kept for upgrades.
@@ -85,6 +87,7 @@ impl Rule {
             Rule::UnbalancedConditional => "unbalanced-conditional",
             Rule::AltstackUnderflow => "altstack-underflow",
             Rule::StackUnsatisfiable => "stack-unsatisfiable",
+            Rule::Empty => "empty-script",
             Rule::NonMinimalPush => "non-minimal-push",
             Rule::UpgradableNop => "upgradable-nop",
             Rule::UnusedMacro => "unused-macro",
@@ -244,6 +247,10 @@ fn run(script: &[u8], report: &mut Report, analysis: &mut Analysis) {
 
     macro_lints(&d, &mut report.diagnostics);
     let unrolled = crate::info(script).expect("decoded above").unrolled_bytes;
+    if unrolled == 0 {
+        let message = "the script runs no instruction: any one true witness item spends the leaf".to_string();
+        report.diagnostics.push(Diagnostic { rule: Rule::Empty, offset: d.main_offset, declaration: None, message });
+    }
     if unrolled > MAX_UNROLLED_SIZE {
         report.diagnostics.push(Diagnostic {
             rule: Rule::UnrolledSize,

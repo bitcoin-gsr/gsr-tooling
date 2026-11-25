@@ -21,10 +21,13 @@ pos2   = pos              : 1 RSHIFT
 ```
 
 - `in` and `out` name the items before and after. The code touches nothing below them, so a piece can be scheduled
-  on its own and run in the middle of a script. An input that is not an output is dropped.
+  on its own and run in the middle of a script. An input that is not an output is dropped. A name that comes
+  twice in `in` is one value that is there twice.
 - An operation runs its instructions on its operands, which it finds on top of the stack in the order written
   (the last on top), and leaves its results there. Instructions are written as `gsr disasm` lists them: opcode
-  names with or without `OP_`, numbers in decimal (their minimal push), data as `0x…` (its shortest push).
+  names with or without `OP_`, numbers in decimal of any size (their minimal push), data as `0x…` and text without spaces as
+  `"…"` (the shortest push of the bytes). `gsr asm` turns such text into a script, so what `--asm` writes can be
+  changed by hand and checked with `--verify`.
 - An operation without results only has to run: `= parent root : EQUALVERIFY`.
 - The instructions may reach only their operands and must run straight through: no `OP_DEPTH`, `OP_IFDUP`,
   `OP_CODESEPARATOR`, conditionals, macros or OP_SUCCESSx. `OP_TX` needs its selector pushed right before it.
@@ -52,7 +55,12 @@ script passes if
 2. the opcodes it applies, each with its operands, are exactly those the operations of the program apply.
 
 Then the script computes the same outputs as the program read line by line, and fails on the same inputs:
-each opcode gets the same operands in both, whatever it does with them. The only facts used about opcodes are
+each opcode gets the same operands in both, whatever it does with them.
+
+**The order of the operations is not kept.** The check compares what is applied, not when: of two rules that
+both fail, either may fail first, and an operation runs wherever the search puts it after its operands exist. So
+an operation must depend on nothing but its operands. Code that works through state the program does not name
+(a macro that takes items off the altstack, for one) cannot be an operation. The only facts used about opcodes are
 their stack effects (`gsr::opcodes`), that the operands of fourteen opcodes are unordered (`OP_ADD`, `OP_MUL`,
 `OP_AND`, `OP_OR`, `OP_XOR`, `OP_EQUAL`, `OP_EQUALVERIFY`, `OP_BOOLAND`, `OP_BOOLOR`, `OP_NUMEQUAL`,
 `OP_NUMEQUALVERIFY`, `OP_NUMNOTEQUAL`, `OP_MIN`, `OP_MAX`), the bounds above, and that `OP_CAT` is associative:
@@ -109,7 +117,8 @@ The states are visited by bytes spent, and of each size only the `beam` best are
 
 Each beam width (300, 1000 and 3000 by default) is searched with both rankings, in parallel, and the smallest
 script is kept. The schedule that runs the operations as written and fetches each operand with `OP_PICK` or
-`OP_ROLL` is the fallback, so there is always a result.
+`OP_ROLL` is the fallback, so there is always a result; where it is the smallest, `tried` has `null` for every
+beam width and `bytes` equals `plain_bytes`. The result can depend on the order of the lines by a byte or two.
 
 The search is not exhaustive, and its result is not proved minimal. On eight pieces of a hash-based signature
 verifier with 5 to 14 operations (10 to 64 bytes) it found every time a script as small as the best known, by

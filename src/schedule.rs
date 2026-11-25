@@ -246,14 +246,16 @@ impl Parser {
             if self.input.is_some() || !self.lines.is_empty() {
                 return Err("`in` comes once, before the operations".into());
             }
+            // a name that comes twice is one value, there twice
             let mut side = |names: Vec<String>| {
                 let terms = names.into_iter().map(|n| {
                     let t = self.terms.intern(Term::Input(n.clone()));
-                    self.env.insert(n.clone(), t).map_or(Ok(t), |_| Err(format!("{n} is named twice")))
+                    self.env.insert(n, t);
+                    t
                 });
-                terms.collect::<Result<Vec<_>, _>>()
+                terms.collect::<Vec<_>>()
             };
-            let sides = (side(stack)?, side(alt)?);
+            let sides = (side(stack), side(alt));
             self.input = Some(sides);
             return Ok(());
         }
@@ -834,9 +836,25 @@ impl Program {
         let target = self.target();
         let mut st = self.start();
         let mut moves = Vec::new();
+        // the copies of `v` there must be before line `from`, with the lines run as written: what they and the
+        // outputs take, and one more where a line reads a value that the lines before it have used up
+        let needed = |from: usize, v: u8| {
+            let (mut taken, mut most) = (0, 0);
+            for line in self.lines[from..].iter().filter(|l| !l.repeatable) {
+                let reads = line.operands.iter().filter(|&&o| o == v).count();
+                most = most.max(taken + reads);
+                taken += line.consumes.iter().find(|c| c.0 == v).map_or(0, |c| c.1 as usize);
+            }
+            let outputs = self.output.0.iter().chain(&self.output.1).filter(|&&o| o == v).count();
+            most.max(taken + outputs)
+        };
         for i in (0..self.lines.len()).filter(|&i| !self.lines[i].repeatable) {
+            // what it takes from the altstack first: popped later, it would bury the operands already placed
+            while self.lines[i].operands.iter().any(|v| st.alt.contains(v) && !st.stack.contains(v)) {
+                shuffle(&mut st, &mut moves, Some(Move::Op(OP_FROMALTSTACK)));
+            }
             for (placed, &v) in self.lines[i].operands.iter().enumerate() {
-                self.fetch(&mut st, &target, &mut moves, v, placed);
+                self.fetch(&mut st, &mut moves, v, placed, needed(i, v));
             }
             self.run(&mut st, i);
             moves.push(Move::Line(i as u8));
@@ -855,7 +873,7 @@ impl Program {
         // the outputs in order: the altstack's first
         let (stack, alt) = &self.output;
         for (k, &v) in alt.iter().chain(stack).enumerate() {
-            self.fetch(&mut st, &target, &mut moves, v, k.saturating_sub(alt.len()));
+            self.fetch(&mut st, &mut moves, v, k.saturating_sub(alt.len()), needed(self.lines.len(), v));
             if k < alt.len() {
                 shuffle(&mut st, &mut moves, Some(Move::Op(OP_TOALTSTACK)));
             }
@@ -863,12 +881,11 @@ impl Program {
         moves
     }
 
-    /// Brings `v` to the top, leaving the top `placed` items in place below it: a copy if more copies are wanted
+    /// Brings `v` to the top, leaving the top `placed` items in place below it: a copy if `wanted` copies are more
     /// than there are, else a move.
-    fn fetch(&self, st: &mut State, target: &Target, moves: &mut Vec<Move>, v: u8, placed: usize) {
-        let c = self.counts(st, target);
+    fn fetch(&self, st: &mut State, moves: &mut Vec<Move>, v: u8, placed: usize, wanted: usize) {
         let n = st.stack.len();
-        let short = c.copies[v as usize] < c.want[v as usize];
+        let short = st.stack.iter().chain(&st.alt).filter(|&&x| x == v).count() < wanted;
         if let Some(at) = st.stack[..n - placed].iter().rposition(|&x| x == v) {
             shuffle(st, moves, if short { Some(pick(n - 1 - at)) } else { roll(n - 1 - at) });
         } else if let Some(at) = st.stack.iter().rposition(|&x| x == v) {
@@ -877,12 +894,7 @@ impl Program {
             self.run(st, line);
             moves.push(Move::Line(line as u8));
         } else {
-            while st.stack.last() != Some(&v) {
-                shuffle(st, moves, Some(Move::Op(OP_FROMALTSTACK)));
-            }
-            if short {
-                shuffle(st, moves, Some(Move::Op(OP_DUP)));
-            }
+            unreachable!("the plain schedule takes a value from the altstack before it fetches it");
         }
     }
 

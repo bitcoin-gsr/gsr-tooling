@@ -338,14 +338,32 @@ impl<'a> Machine<'a> {
     }
 }
 
-/// The bytes of `tokens`, separated by whitespace: opcode names with or without `OP_`, numbers in decimal (their
-/// minimal push) and data in hex after `0x` (its shortest push), as [`disasm`](crate::disasm) writes them.
-pub(crate) fn assemble(tokens: &str) -> Result<Vec<u8>, String> {
+/// The bytes of `tokens`, separated by whitespace: opcode names with or without `OP_`, numbers in decimal of any
+/// size (their minimal push), data in hex after `0x` and text without spaces in double quotes (the shortest push of its
+/// bytes). It reads what `gsr schedule --asm` writes; macros have no text form.
+pub fn assemble(tokens: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     for t in tokens.split_whitespace() {
         if t.bytes().all(|b| b.is_ascii_digit()) {
-            let n: u64 = t.parse().map_err(|_| format!("{t}: numbers above 64 bits are written in hex"))?;
-            out.extend(crate::script::minimal_push(n));
+            match t.parse::<u64>() {
+                Ok(n) => out.extend(crate::script::minimal_push(n)),
+                // above 64 bits: the little-endian bytes, each digit added to ten times the number so far
+                Err(_) => {
+                    let mut bytes: Vec<u8> = Vec::new();
+                    for digit in t.bytes().map(|b| (b - b'0') as u32) {
+                        let mut carry = digit;
+                        for b in bytes.iter_mut() {
+                            carry += *b as u32 * 10;
+                            *b = carry as u8;
+                            carry >>= 8;
+                        }
+                        bytes.extend((carry > 0).then_some(carry as u8));
+                    }
+                    out.extend(push_of(&bytes));
+                }
+            }
+        } else if let Some(text) = t.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+            out.extend(push_of(text.as_bytes()));
         } else if let Some(hex) = t.strip_prefix("0x") {
             if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("{t}: not hex"));
@@ -355,7 +373,7 @@ pub(crate) fn assemble(tokens: &str) -> Result<Vec<u8>, String> {
             out.extend(push_of(&data));
         } else {
             let op = Opcode::from_name(t).or_else(|| Opcode::from_name(&format!("OP_{t}")));
-            let op = op.ok_or_else(|| format!("{t}: not an opcode, a number or 0x hex"))?;
+            let op = op.ok_or_else(|| format!("{t}: not an opcode, a number, 0x hex or \"text\""))?;
             if matches!(op.class(), Class::PushData(_)) || matches!(op.class(), Class::PushBytes(n) if n > 0) {
                 return Err(format!("{t}: write pushes as a number or as 0x hex"));
             }
