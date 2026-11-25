@@ -1,0 +1,95 @@
+# Stack scheduling
+
+A script computes with values it cannot name: an operation takes the top items of the stack, so every value has to
+be copied or moved to the top when it is needed. `gsr schedule` takes code that names its values and writes the
+stack code: it chooses the order of the operations and the copies and moves between them, for the fewest bytes.
+What it writes is checked by running it on the named inputs (`Program::verify`), independently of the search.
+
+It handles straight-line code: no loops or branches, and no source language. Bytes are the only objective; varops
+are not counted.
+
+## Programs
+
+```
+in  node sibling pos | root          # the stack, bottom to top, and after `|` the altstack
+out parent pos2 | root
+bit    = pos              : 1 AND    # results = operands : instructions
+pair   = node sibling bit : ROLL CAT
+parent = pair             : SHA256
+pos2   = pos              : 1 RSHIFT
+```
+
+- `in` and `out` name the items before and after. The code touches nothing below them, so a piece can be scheduled
+  on its own and run in the middle of a script. An input that is not an output is dropped.
+- An operation runs its instructions on its operands, which it finds on top of the stack in the order written
+  (the last on top), and leaves its results there. Instructions are written as `gsr disasm` lists them: opcode
+  names with or without `OP_`, numbers in decimal (their minimal push), data as `0x…` (its shortest push).
+- An operation without results only has to run: `= parent root : EQUALVERIFY`.
+- The instructions may reach only their operands and must run straight through: no `OP_DEPTH`, `OP_IFDUP`,
+  `OP_CODESEPARATOR`, conditionals, macros or OP_SUCCESSx. `OP_TX` needs its selector pushed right before it.
+  `OP_PICK` and `OP_ROLL` may take a computed index if it has a bound: the result of `<c> OP_AND`, `<c> OP_MIN`,
+  `<c> OP_MOD` or a comparison. Then every item the index can reach must be an operand.
+- Every result must be used, by an operation or as an output, so that no operation is left out.
+- `#` starts a comment.
+
+What an operation computes is found by running its instructions on terms. So nothing has to be declared about it:
+
+- a result with the name of an operand is that operand, left in place (`data size = data : SIZE`);
+- operands that may come in another order are found by trying the orders (`OP_ADD`, `OP_XOR`, `OP_EQUALVERIFY`, …);
+- operations that compute the same give one value, which is then copied;
+- an operation without operands of at most 2 bytes (a small constant) is run again where a copy would cost more.
+
+## The check
+
+`Program::verify(script)` runs the script on the inputs as terms. Copies and moves are executed exactly; every
+other opcode is an unknown function of its operands, so `OP_CAT` on `a` and `b` leaves the term `CAT(a, b)`. The
+script passes if
+
+1. it leaves exactly the outputs, on both stacks, and never reaches below the inputs;
+2. the opcodes it applies, each with its operands, are exactly those the operations of the program apply.
+
+Then the script computes the same outputs as the program read line by line, and fails on the same inputs:
+each opcode gets the same operands in both, whatever it does with them. The only facts used about opcodes are
+their stack effects (`gsr::opcodes`), that the operands of fourteen opcodes are unordered (`OP_ADD`, `OP_MUL`,
+`OP_AND`, `OP_OR`, `OP_XOR`, `OP_EQUAL`, `OP_EQUALVERIFY`, `OP_BOOLAND`, `OP_BOOLOR`, `OP_NUMEQUAL`,
+`OP_NUMEQUALVERIFY`, `OP_NUMNOTEQUAL`, `OP_MIN`, `OP_MAX`), and the bounds above. Nothing else: `CAT(CAT(a, b), c)`
+and `CAT(a, CAT(b, c))` are different terms, and a script that computes one does not pass for the other.
+
+`gsr schedule` returns only scripts that pass. `gsr schedule --verify script.hex program` checks any script, for
+example one written by hand, against a program.
+
+The check does not cover:
+
+- the varops a spend pays, which depend on the schedule (`OP_ROLL` pays for the items it moves);
+- the limits on the number of stack items and on their total size, which the copies count towards;
+- which instruction a failing input fails at.
+
+## The search
+
+A state is the two stacks and the set of operations that ran. A move is an operation whose operands are on top, or
+one of `OP_DUP`, `OP_OVER`, `OP_2DUP`, `OP_3DUP`, `OP_2OVER`, `OP_TUCK`, `OP_SWAP`, `OP_ROT`, `OP_2SWAP`, `OP_2ROT`,
+`OP_DROP`, `OP_NIP`, `OP_2DROP`, `OP_TOALTSTACK`, `OP_FROMALTSTACK`, `<d> OP_PICK` and `<d> OP_ROLL`. A value is
+never copied beyond the uses it still has, never dropped while one is left, and its last copy is not consumed
+while another operation wants it.
+
+The states are visited by bytes spent, and of each size only the `beam` best are kept. A state ranks by
+
+- the bytes of the operations still to run;
+- half a byte for each copy still to make or to drop, and for each item on the wrong stack;
+- half a byte for each stack item outside the longest run that is in the order it is due in: on top what the
+  earliest operation still to run takes, at the bottom the outputs;
+- in one of the two rankings, a quarter byte for each pair of outputs in the wrong order.
+
+Each beam width (300, 1000 and 3000 by default) is searched with both rankings, in parallel, and the smallest
+script is kept. The schedule that runs the operations as written and fetches each operand with `OP_PICK` or
+`OP_ROLL` is the fallback, so there is always a result.
+
+The search is not exhaustive, and its result is not proved minimal. On eight pieces of a hash-based signature
+verifier with 5 to 14 operations (10 to 64 bytes) it found every time a script as small as the best known, by
+hand or by an earlier prototype, in a few seconds each; five of them are smaller than the hand-written code, by
+1 to 3 bytes. A program of more than about fifteen operations is better scheduled in pieces with the stacks
+between them fixed: the three main pieces above joined into one program of 37 operations come out at 170 bytes,
+against 163 bytes piece by piece and 167 bytes by hand, and take half a minute.
+
+Bytes are the size before `gsr compress`. A piece that repeats should be scheduled once and reused, with the same
+stack layout before and after each repetition, so that the repetitions are identical and become one macro.

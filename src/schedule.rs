@@ -1,0 +1,856 @@
+//! Stack scheduling: straight-line code over named values ([`Program`]), turned into stack code of few bytes
+//! ([`schedule`]). `docs/stack-scheduling.md` has the program format, the check and the search in full.
+//!
+//! What an operation computes is found by running its instructions on terms (`symbolic`), so the search knows
+//! without being told that `OP_SIZE` keeps its operand, that the operands of `OP_ADD` come in either order, and
+//! that two operations running the same instructions on the same values give one value. The same run is the check:
+//! [`Program::verify`] runs a script on the named inputs and compares what it leaves, and every opcode it applies,
+//! with the program. `schedule` returns nothing that fails it; it does not rely on the search.
+//!
+//! The search goes through the stack states by bytes spent, keeping the `beam` best of each size. A state ranks by
+//! the bytes of the operations still to run, the copies missing or in surplus, and the items that are not in the
+//! order they are due in: on top what the next operation takes, at the bottom the outputs. The search is not
+//! exhaustive: a wider beam can find a shorter script, and a program of more than about fifteen operations comes
+//! out a few bytes shorter when it is scheduled in pieces with the stacks between them fixed.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+
+use crate::disasm::instruction_text;
+use crate::opcodes::Opcode;
+use crate::script::{decode, minimal_push, Token};
+use crate::symbolic::{assemble, Application, Machine, Term, TermId, Terms};
+
+/// The beam widths [`schedule`] tries by default.
+pub const DEFAULT_BEAMS: [usize; 3] = [300, 1000, 3000];
+
+/// The most operations and values a program may have.
+const MAX_LINES: usize = 128;
+const MAX_VALUES: usize = 250;
+/// An operation without operands of at most this many bytes may run again instead of being copied.
+const REPEAT_BYTES: usize = 2;
+/// How a state's rank weighs (outputs in the wrong order, items not in the order they are due), in twentieths of
+/// a byte each: the rankings every beam width is searched with.
+const RANKINGS: [(u32, u32); 2] = [(5, 10), (0, 10)];
+
+/// Straight-line code over named values: the items on the stack and altstack before and after, and operations,
+/// each with the instructions it runs, the values it takes from the top of the stack and the values it leaves.
+///
+/// ```text
+/// in  prefix node j         # bottom to top; `in a b | c d` also names the altstack
+/// out prefix next j2
+/// a    = prefix j : CAT     # results = operands : instructions
+/// b    = a node   : CAT
+/// next = b        : SHA256 16 LEFT
+/// j2   = j        : 1ADD
+///      = next j2  : EQUALVERIFY   (an operation without results only has to run)
+/// ```
+///
+/// Instructions are written as [`disasm`](crate::disasm) lists them: opcode names with or without `OP_`, numbers
+/// in decimal, data as `0x…`. They may reach only their operands and must run straight through (no `OP_DEPTH`,
+/// conditionals or macros); every result must be used. `docs/stack-scheduling.md` has the rules in full.
+#[derive(Clone)]
+pub struct Program {
+    terms: Terms,
+    names: HashMap<TermId, String>,
+    /// The term of each value; stacks and operations hold indices into it.
+    values: Vec<TermId>,
+    input: (Vec<u8>, Vec<u8>),
+    output: (Vec<u8>, Vec<u8>),
+    lines: Vec<Line>,
+    applications: BTreeSet<Application>,
+    /// Per value: whether a repeatable operation gives it.
+    repeatable: Vec<bool>,
+}
+
+#[derive(Clone)]
+struct Line {
+    code: Vec<u8>,
+    operands: Vec<u8>,
+    results: Vec<u8>,
+    /// The orders (bottom to top) of the operands that give the same results, the written one first.
+    arrangements: Vec<Vec<u8>>,
+    /// The copies of each value it removes: its operands less the ones it leaves.
+    consumes: Vec<(u8, u8)>,
+    /// Runs wherever its value is wanted, not once.
+    repeatable: bool,
+}
+
+/// What [`schedule`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scheduled {
+    pub script: Vec<u8>,
+    /// The size of the schedule that runs the operations as written, fetching each operand with `OP_PICK` or
+    /// `OP_ROLL`.
+    pub plain_bytes: usize,
+    /// Each beam width with the size it found, if any below `plain_bytes`.
+    pub tried: Vec<(usize, Option<usize>)>,
+}
+
+impl Scheduled {
+    /// The script's instructions on one line, as a program writes them.
+    pub fn text(&self) -> String {
+        text(&self.script)
+    }
+}
+
+fn text(script: &[u8]) -> String {
+    let d = decode(script).expect("scheduled scripts decode");
+    let words = d.main.iter().map(|&(t, _)| match t {
+        Token::Op(instruction) => instruction_text(instruction, true),
+        Token::Call(k) => format!("call{k}"),
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+impl Program {
+    /// Reads a program. Fails, with the line, on what cannot be scheduled.
+    pub fn parse(text: &str) -> Result<Program, String> {
+        Parser::default().parse(text)
+    }
+
+    /// The number of operations.
+    pub fn operations(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// Checks that `script`, run on the program's inputs, leaves exactly its outputs and applies exactly the
+    /// opcodes its operations apply, to the same operands.
+    pub fn verify(&self, script: &[u8]) -> Result<(), String> {
+        let mut terms = self.terms.clone();
+        let of = |side: &[u8]| side.iter().map(|&v| self.values[v as usize]).collect::<Vec<_>>();
+        let mut m = Machine::new(&mut terms, of(&self.input.0), of(&self.input.1));
+        m.run(script)?;
+        let (stack, alt, applied) = (m.stack, m.alt, m.applied);
+        let show = |items: &[TermId]| items.iter().map(|&t| terms.show(t, &self.names)).collect::<Vec<_>>().join(" ");
+        for (what, got, want) in [("stack", stack, of(&self.output.0)), ("altstack", alt, of(&self.output.1))] {
+            if got != want {
+                return Err(format!("the script leaves the {what} [{}], not [{}]", show(&got), show(&want)));
+            }
+        }
+        let application = |(op, args): &Application| {
+            let name = Opcode::from_u8(*op).name();
+            let args: Vec<String> = args.iter().map(|&a| terms.show(a, &self.names)).collect();
+            format!("{}({})", name.strip_prefix("OP_").unwrap_or(name), args.join(", "))
+        };
+        if let Some(a) = self.applications.difference(&applied).next() {
+            return Err(format!("the script never computes {}", application(a)));
+        }
+        if let Some(a) = applied.difference(&self.applications).next() {
+            return Err(format!("the script computes {}, which the program does not", application(a)));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Parser {
+    terms: Terms,
+    env: HashMap<String, TermId>,
+    input: Option<(Vec<TermId>, Vec<TermId>)>,
+    output: Option<(Vec<String>, Vec<String>, usize)>,
+    lines: Vec<Parsed>,
+    applications: BTreeSet<Application>,
+}
+
+/// An operation as read: its terms, its line in the text, and the operand orders that compute the same.
+struct Parsed {
+    operands: Vec<TermId>,
+    results: Vec<TermId>,
+    code: Vec<u8>,
+    number: usize,
+    orders: Vec<Vec<usize>>,
+}
+
+fn name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
+}
+
+/// The names of `stack | altstack`.
+fn layout(text: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut sides = text.splitn(2, '|').map(|s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+    let (stack, alt) = (sides.next().unwrap_or_default(), sides.next().unwrap_or_default());
+    match stack.iter().chain(&alt).find(|n| !name_ok(n)) {
+        Some(bad) => Err(format!("{bad} is not a name")),
+        None => Ok((stack, alt)),
+    }
+}
+
+impl Parser {
+    fn parse(mut self, text: &str) -> Result<Program, String> {
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or_default().trim();
+            if !line.is_empty() {
+                self.line(line, i + 1).map_err(|e| format!("line {}: {e}", i + 1))?;
+            }
+        }
+        self.finish()
+    }
+
+    fn line(&mut self, line: &str, number: usize) -> Result<(), String> {
+        let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if !line.contains('=') && matches!(word.trim_end_matches(':'), "in" | "out") {
+            let (stack, alt) = layout(rest)?;
+            if word.starts_with("out") {
+                if self.output.replace((stack, alt, number)).is_some() {
+                    return Err("a second `out`".into());
+                }
+                return Ok(());
+            }
+            if self.input.is_some() || !self.lines.is_empty() {
+                return Err("`in` comes once, before the operations".into());
+            }
+            let mut side = |names: Vec<String>| {
+                let terms = names.into_iter().map(|n| {
+                    let t = self.terms.intern(Term::Input(n.clone()));
+                    self.env.insert(n.clone(), t).map_or(Ok(t), |_| Err(format!("{n} is named twice")))
+                });
+                terms.collect::<Result<Vec<_>, _>>()
+            };
+            let sides = (side(stack)?, side(alt)?);
+            self.input = Some(sides);
+            return Ok(());
+        }
+        let (results, rest) = line.split_once('=').ok_or("expected `results = operands : instructions`")?;
+        let (operands, tokens) = rest.split_once(':').ok_or("expected `:` before the instructions")?;
+        let (results, none) = layout(results)?;
+        let (names, none2) = layout(operands)?;
+        if !none.is_empty() || !none2.is_empty() {
+            return Err("operations take from and leave on the stack, not the altstack".into());
+        }
+        let operands = names.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
+        let operands = operands.collect::<Result<Vec<_>, _>>()?;
+        let code = assemble(tokens)?;
+        if code.is_empty() {
+            return Err("no instructions".into());
+        }
+        let (left, applied) = self.run(&code, operands.clone())?;
+        if left.len() != results.len() {
+            return Err(format!("the instructions leave {} items, but {} are named", left.len(), results.len()));
+        }
+        if applied.is_empty() && left.iter().all(|t| operands.contains(t)) {
+            return Err("the instructions only move their operands".into());
+        }
+        for (name, &t) in results.iter().zip(&left) {
+            if self.env.insert(name.clone(), t).is_some_and(|before| before != t) {
+                return Err(format!("{name} already names another value"));
+            }
+        }
+        // an operation that computes nothing new only gives values more names
+        let known = |t: &TermId| {
+            self.input.iter().any(|(s, a)| s.contains(t) || a.contains(t))
+                || self.lines.iter().any(|l| l.results.contains(t))
+        };
+        if applied.is_subset(&self.applications) && left.iter().all(known) {
+            return Ok(());
+        }
+        // the operand orders that compute the same
+        let mut orders = vec![(0..operands.len()).collect::<Vec<_>>()];
+        if (2..=4).contains(&operands.len()) {
+            for order in permutations(operands.len()).into_iter().skip(1) {
+                let arranged = order.iter().map(|&i| operands[i]).collect();
+                if self.run(&code, arranged).is_ok_and(|r| r == (left.clone(), applied.clone())) {
+                    orders.push(order);
+                }
+            }
+        }
+        self.applications.extend(applied);
+        self.lines.push(Parsed { operands, results: left, code, number, orders });
+        Ok(())
+    }
+
+    /// The items `code` leaves when run on `operands` alone, and what it applies.
+    fn run(&mut self, code: &[u8], operands: Vec<TermId>) -> Result<(Vec<TermId>, BTreeSet<Application>), String> {
+        let mut m = Machine::new(&mut self.terms, operands, Vec::new());
+        m.run(code).map_err(|e| format!("{e} (an operation reaches only its operands)"))?;
+        if !m.alt.is_empty() {
+            return Err("the instructions leave items on the altstack".into());
+        }
+        Ok((m.stack, m.applied))
+    }
+
+    fn finish(mut self) -> Result<Program, String> {
+        let input = self.input.take().unwrap_or_default();
+        let (out_stack, out_alt, out_line) = self.output.take().ok_or("no `out` line")?;
+        let side = |names: &[String]| {
+            let terms = names.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
+            terms.collect::<Result<Vec<_>, _>>().map_err(|e| format!("line {out_line}: {e}"))
+        };
+        let output = (side(&out_stack)?, side(&out_alt)?);
+        if self.lines.len() > MAX_LINES {
+            return Err(format!("more than {MAX_LINES} operations"));
+        }
+        // every result is used, so no operation is left out
+        let used = |t: TermId| {
+            output.0.contains(&t) || output.1.contains(&t) || self.lines.iter().any(|l| l.operands.contains(&t))
+        };
+        for line in &self.lines {
+            if let Some(&t) = line.results.iter().find(|&&t| !line.operands.contains(&t) && !used(t)) {
+                let name = self.env.iter().filter(|(_, &v)| v == t).map(|(n, _)| n.as_str()).min();
+                let (name, number) = (name.unwrap_or("a result"), line.number);
+                return Err(format!(
+                    "line {number}: {name} is never used; drop it in the operation or list it in `out`"
+                ));
+            }
+        }
+        let mut values: Vec<TermId> = Vec::new();
+        let mut index = |terms: &[TermId]| {
+            let ids = terms.iter().map(|t| {
+                values.iter().position(|v| v == t).unwrap_or_else(|| {
+                    values.push(*t);
+                    values.len() - 1
+                }) as u8
+            });
+            ids.collect::<Vec<u8>>()
+        };
+        let input = (index(&input.0), index(&input.1));
+        let mut lines = Vec::with_capacity(self.lines.len());
+        for Parsed { operands, results, code, orders, .. } in &self.lines {
+            let (operands, results) = (index(operands), index(results));
+            let mut consumes: Vec<(u8, u8)> = Vec::new();
+            for &v in &operands {
+                let taken = operands.iter().filter(|&&o| o == v).count();
+                let left = results.iter().filter(|&&r| r == v).count();
+                if taken > left && consumes.iter().all(|c| c.0 != v) {
+                    consumes.push((v, (taken - left) as u8));
+                }
+            }
+            lines.push(Line {
+                arrangements: orders.iter().map(|o| o.iter().map(|&i| operands[i]).collect()).collect(),
+                repeatable: operands.is_empty() && results.len() == 1 && code.len() <= REPEAT_BYTES,
+                code: code.clone(),
+                consumes,
+                operands,
+                results,
+            });
+        }
+        let output = (index(&output.0), index(&output.1));
+        if values.len() > MAX_VALUES {
+            return Err(format!("more than {MAX_VALUES} values"));
+        }
+        // each value's first name, for messages
+        let mut names: Vec<(&String, TermId)> = self.env.iter().map(|(n, &t)| (n, t)).collect();
+        names.sort();
+        let mut by_term = HashMap::new();
+        for (name, t) in names {
+            by_term.entry(t).or_insert_with(|| name.clone());
+        }
+        let repeatable = |v: u8| lines.iter().any(|l| l.repeatable && l.results[0] == v);
+        Ok(Program {
+            repeatable: (0..values.len() as u8).map(repeatable).collect(),
+            terms: self.terms,
+            names: by_term,
+            values,
+            input,
+            output,
+            lines,
+            applications: self.applications,
+        })
+    }
+}
+
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut out = Vec::new();
+    for p in permutations(n - 1) {
+        for at in (0..n).rev() {
+            let mut q = p.clone();
+            q.insert(at, n - 1);
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// Finds stack code for `program`, trying each beam width in `beams` with each of two rankings (in parallel) and
+/// keeping the smallest result, the first on a tie. Fails only if the result does not pass [`Program::verify`].
+pub fn schedule(program: &Program, beams: &[usize]) -> Result<Scheduled, String> {
+    let plain = program.plain();
+    let plain_bytes = program.code(&plain).len();
+    program.verify(&program.code(&plain)).map_err(|e| format!("internal error, the plain schedule is wrong: {e}"))?;
+    let (start, target) = (program.start(), program.target());
+    let configs: Vec<(usize, (u32, u32))> = beams.iter().flat_map(|&b| RANKINGS.map(|w| (b, w))).collect();
+    let found: Vec<Vec<u8>> = std::thread::scope(|s| {
+        let (plain, start, target) = (&plain, &start, &target);
+        let handles: Vec<_> = configs
+            .iter()
+            .map(|&(beam, weights)| {
+                s.spawn(move || {
+                    let moves = program.search(start, target, beam, weights, plain_bytes);
+                    program.code(&moves.unwrap_or_else(|| plain.clone()))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("search thread panicked")).collect()
+    });
+    let size = |beam: usize| {
+        let sizes = configs.iter().zip(&found).filter(|(c, _)| c.0 == beam).map(|(_, f)| f.len());
+        sizes.min().filter(|&n| n < plain_bytes)
+    };
+    let tried = beams.iter().map(|&b| (b, size(b))).collect();
+    let script = found.into_iter().reduce(|best, f| if f.len() < best.len() { f } else { best });
+    let script = script.unwrap_or_else(|| program.code(&plain));
+    program.verify(&script).map_err(|e| format!("internal error, the schedule is wrong: {e}"))?;
+    Ok(Scheduled { script, plain_bytes, tried })
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    /// An operation.
+    Line(u8),
+    /// An opcode that copies or moves items.
+    Op(u8),
+    /// `<d> OP_PICK`, `<d> OP_ROLL`.
+    Pick(u8),
+    Roll(u8),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct State {
+    stack: Vec<u8>,
+    alt: Vec<u8>,
+    /// The operations that ran, one bit each; repeatable ones are not recorded.
+    done: u128,
+}
+
+/// The state a search ends in, and per value its last place on that state's stack and whether it is on its
+/// altstack (only).
+struct Target {
+    state: State,
+    place: Vec<Option<u8>>,
+    alt: Vec<bool>,
+    alt_only: Vec<bool>,
+}
+
+/// The copies of each value on the stacks, and how many the target and the operations still to run want.
+struct Counts {
+    copies: Vec<u8>,
+    want: Vec<u8>,
+}
+
+impl Counts {
+    /// Whether the values of `items` can be copied without making more copies than are wanted.
+    fn room(&self, items: &[u8]) -> bool {
+        items.iter().all(|&v| {
+            let more = items.iter().filter(|&&i| i == v).count();
+            self.copies[v as usize] as usize + more <= self.want[v as usize] as usize
+        })
+    }
+
+    /// Whether `items` can be dropped: each has more copies than are wanted.
+    fn surplus(&self, items: &[u8]) -> bool {
+        items.iter().all(|&v| {
+            let fewer = items.iter().filter(|&&i| i == v).count();
+            self.copies[v as usize] as usize >= self.want[v as usize] as usize + fewer
+        })
+    }
+}
+
+const OP_TOALTSTACK: u8 = 0x6b;
+const OP_FROMALTSTACK: u8 = 0x6c;
+const OP_2DROP: u8 = 0x6d;
+const OP_2DUP: u8 = 0x6e;
+const OP_3DUP: u8 = 0x6f;
+const OP_2OVER: u8 = 0x70;
+const OP_2ROT: u8 = 0x71;
+const OP_2SWAP: u8 = 0x72;
+const OP_DROP: u8 = 0x75;
+const OP_DUP: u8 = 0x76;
+const OP_NIP: u8 = 0x77;
+const OP_OVER: u8 = 0x78;
+const OP_PICK: u8 = 0x79;
+const OP_ROLL: u8 = 0x7a;
+const OP_ROT: u8 = 0x7b;
+const OP_SWAP: u8 = 0x7c;
+const OP_TUCK: u8 = 0x7d;
+
+/// Ranks are in twentieths of a byte.
+const UNIT: u32 = 20;
+
+impl State {
+    /// Applies a copy or a move.
+    fn shuffle(&mut self, mv: Move) {
+        let stack = &mut self.stack;
+        let n = stack.len();
+        let copy = |stack: &mut Vec<u8>, depth: usize, count: usize| {
+            for _ in 0..count {
+                stack.push(stack[stack.len() - 1 - depth]);
+            }
+        };
+        match mv {
+            Move::Pick(d) => copy(stack, d as usize, 1),
+            Move::Roll(d) => stack[n - 1 - d as usize..].rotate_left(1),
+            Move::Op(OP_DUP) => copy(stack, 0, 1),
+            Move::Op(OP_OVER) => copy(stack, 1, 1),
+            Move::Op(OP_2DUP) => copy(stack, 1, 2),
+            Move::Op(OP_3DUP) => copy(stack, 2, 3),
+            Move::Op(OP_2OVER) => copy(stack, 3, 2),
+            Move::Op(OP_TUCK) => stack.insert(n - 2, stack[n - 1]),
+            Move::Op(OP_SWAP) => stack.swap(n - 1, n - 2),
+            Move::Op(OP_ROT) => stack[n - 3..].rotate_left(1),
+            Move::Op(OP_2SWAP) => stack[n - 4..].rotate_left(2),
+            Move::Op(OP_2ROT) => stack[n - 6..].rotate_left(2),
+            Move::Op(OP_DROP) => stack.truncate(n - 1),
+            Move::Op(OP_2DROP) => stack.truncate(n - 2),
+            Move::Op(OP_NIP) => drop(stack.remove(n - 2)),
+            Move::Op(OP_TOALTSTACK) => self.alt.push(stack.pop().expect("an item")),
+            Move::Op(OP_FROMALTSTACK) => stack.push(self.alt.pop().expect("an item")),
+            Move::Op(_) | Move::Line(_) => unreachable!("not a copy or a move"),
+        }
+    }
+}
+
+impl Program {
+    fn start(&self) -> State {
+        State { stack: self.input.0.clone(), alt: self.input.1.clone(), done: 0 }
+    }
+
+    /// The outputs, with every operation that runs once run.
+    fn target(&self) -> Target {
+        let once = self.lines.iter().enumerate().filter(|(_, l)| !l.repeatable);
+        let done = once.fold(0, |mask, (i, _)| mask | 1 << i);
+        let state = State { stack: self.output.0.clone(), alt: self.output.1.clone(), done };
+        let values = 0..self.values.len() as u8;
+        Target {
+            place: values.clone().map(|v| state.stack.iter().rposition(|&o| o == v).map(|p| p as u8)).collect(),
+            alt: values.clone().map(|v| state.alt.contains(&v)).collect(),
+            alt_only: values.map(|v| state.alt.contains(&v) && !state.stack.contains(&v)).collect(),
+            state,
+        }
+    }
+
+    /// The operations that run once and have not, on the way from `st` to the target.
+    fn pending<'a>(&'a self, st: &State, target: &Target) -> impl Iterator<Item = (usize, &'a Line)> {
+        let left = target.state.done & !st.done;
+        self.lines.iter().enumerate().filter(move |(i, _)| left >> i & 1 == 1)
+    }
+
+    fn counts(&self, st: &State, target: &Target) -> Counts {
+        let n = self.values.len();
+        let (mut copies, mut want, mut held) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+        for &v in st.stack.iter().chain(&st.alt) {
+            copies[v as usize] += 1;
+        }
+        for &v in target.state.stack.iter().chain(&target.state.alt) {
+            want[v as usize] += 1;
+        }
+        for (_, line) in self.pending(st, target) {
+            for &(v, k) in &line.consumes {
+                want[v as usize] += k;
+            }
+            // an operand it leaves in place must still be there
+            for &v in &line.operands {
+                held[v as usize] = 1;
+            }
+        }
+        for v in 0..n {
+            want[v] = want[v].max(held[v]);
+        }
+        Counts { copies, want }
+    }
+
+    /// The rank of a state among those of the same size: lower is nearer to the target.
+    fn rank(&self, st: &State, c: &Counts, target: &Target, weights: (u32, u32)) -> u32 {
+        // the bytes of the operations still to run
+        let mut h: u32 = self.pending(st, target).map(|(_, l)| UNIT * l.code.len() as u32).sum();
+        for line in self.lines.iter().filter(|l| l.repeatable) {
+            let v = line.results[0] as usize;
+            h += UNIT * (line.code.len() as u32) * c.want[v].saturating_sub(c.copies[v]) as u32;
+        }
+        // half a byte per copy to make or to drop
+        for v in 0..self.values.len() {
+            let (copies, want) = (c.copies[v] as u32, c.want[v] as u32);
+            if want > copies.max(1) && !self.repeatable[v] {
+                h += UNIT / 2 * (want - copies.max(1));
+            }
+            if copies > want {
+                h += UNIT / 2 * (copies - want);
+            }
+        }
+        // outputs in the wrong order
+        let placed: Vec<u8> = st.stack.iter().filter_map(|&v| target.place[v as usize]).collect();
+        for (i, a) in placed.iter().enumerate() {
+            h += weights.0 * placed[..i].iter().filter(|&b| b > a).count() as u32;
+        }
+        // when each item is due: at the first operation still to run that takes it, else at its place among the
+        // outputs, the top one first
+        let mut due = vec![u32::MAX; self.values.len()];
+        for (i, line) in self.pending(st, target) {
+            for &v in &line.operands {
+                due[v as usize] = due[v as usize].min(i as u32);
+            }
+        }
+        let outputs = target.state.stack.len() as u32;
+        let when = |v: u8| match (due[v as usize], target.place[v as usize]) {
+            (u32::MAX, place) => place.map(|p| 1000 + outputs - p as u32),
+            (d, _) => Some(d),
+        };
+        // the items outside the longest run that is due top first will have to move
+        let dues: Vec<u32> = st.stack.iter().filter_map(|&v| when(v)).collect();
+        let mut run: Vec<u32> = Vec::new();
+        for &d in dues.iter().rev() {
+            let at = run.partition_point(|&t| t <= d);
+            if at == run.len() {
+                run.push(d);
+            } else {
+                run[at] = d;
+            }
+        }
+        h += weights.1 * (dues.len() - run.len()) as u32;
+        // items on the wrong stack
+        let for_alt = |v: &&u8| target.alt_only[**v as usize] && c.want[**v as usize] == 1;
+        h += UNIT / 2 * st.stack.iter().filter(for_alt).count() as u32;
+        h += UNIT / 2 * st.alt.iter().filter(|&&v| !target.alt[v as usize]).count() as u32;
+        h + st.alt.len() as u32
+    }
+
+    /// Every state one move away, with the bytes the move takes.
+    fn moves(&self, st: &State, c: &Counts, target: &Target, out: &mut Vec<(usize, Move, State)>) {
+        let stk = &st.stack;
+        let n = stk.len();
+        let left = target.state.done & !st.done;
+        for (i, line) in self.lines.iter().enumerate() {
+            let k = line.operands.len();
+            if k > n || !(line.repeatable || left >> i & 1 == 1) {
+                continue;
+            }
+            if line.repeatable && !c.room(&line.results) {
+                continue;
+            }
+            // the last copy of a value stays until nothing else wants it
+            let strands = |&(v, taken): &(u8, u8)| {
+                c.copies[v as usize] == taken && c.want[v as usize] > taken && !self.repeatable[v as usize]
+            };
+            if !line.arrangements.iter().any(|a| stk[n - k..] == a[..]) || line.consumes.iter().any(strands) {
+                continue;
+            }
+            let mut next = st.clone();
+            self.run(&mut next, i);
+            out.push((line.code.len(), Move::Line(i as u8), next));
+        }
+        let top = |count: usize| &stk[n - count..];
+        let mut shuffle = |bytes: usize, mv: Move| {
+            let mut next = st.clone();
+            next.shuffle(mv);
+            out.push((bytes, mv, next));
+        };
+        let mut op = |allowed: bool, opcode: u8| {
+            if allowed {
+                shuffle(1, Move::Op(opcode));
+            }
+        };
+        op(!st.alt.is_empty(), OP_FROMALTSTACK);
+        if n >= 1 {
+            op(c.room(top(1)), OP_DUP);
+            op(c.surplus(top(1)), OP_DROP);
+            op(true, OP_TOALTSTACK);
+        }
+        if n >= 2 {
+            op(c.room(&stk[n - 2..n - 1]), OP_OVER);
+            op(c.surplus(&stk[n - 2..n - 1]), OP_NIP);
+            op(stk[n - 1] != stk[n - 2], OP_SWAP);
+            op(c.room(top(1)), OP_TUCK);
+            op(c.room(top(2)), OP_2DUP);
+            op(c.surplus(top(2)), OP_2DROP);
+        }
+        if n >= 3 {
+            op(true, OP_ROT);
+            op(c.room(top(3)), OP_3DUP);
+        }
+        if n >= 4 {
+            op(true, OP_2SWAP);
+            op(c.room(&stk[n - 4..n - 2]), OP_2OVER);
+        }
+        op(n >= 6, OP_2ROT);
+        for d in 2..n.min(256) {
+            let bytes = minimal_push(d as u64).len() + 1;
+            if c.room(&[stk[n - 1 - d]]) {
+                shuffle(bytes, Move::Pick(d as u8));
+            }
+            if d > 2 {
+                shuffle(bytes, Move::Roll(d as u8));
+            }
+        }
+    }
+
+    /// The moves of the smallest script found from `start` to the target that is smaller than `limit` bytes,
+    /// keeping `beam` states per size.
+    fn search(
+        &self,
+        start: &State,
+        target: &Target,
+        beam: usize,
+        weights: (u32, u32),
+        limit: usize,
+    ) -> Option<Vec<Move>> {
+        let fingerprint = |st: &State| {
+            let mut h = DefaultHasher::new();
+            st.hash(&mut h);
+            h.finish()
+        };
+        // the smallest size each state was reached with, by fingerprint
+        let mut best: HashMap<u64, usize> = HashMap::from([(fingerprint(start), 0)]);
+        // per size, the states first reached with it, each with the state it came from and the move
+        let first = (start.clone(), (u32::MAX, Move::Op(0)));
+        let mut layers: Vec<HashMap<State, (u32, Move)>> = vec![HashMap::from([first])];
+        let mut expanded: Vec<(u32, Move)> = Vec::new();
+        let mut next = Vec::new();
+        let mut g = 0;
+        while g < layers.len() && g < limit {
+            let layer = std::mem::take(&mut layers[g]);
+            if let Some(&(mut from, mv)) = layer.get(&target.state) {
+                let mut moves = vec![mv];
+                while from != u32::MAX {
+                    moves.push(expanded[from as usize].1);
+                    from = expanded[from as usize].0;
+                }
+                moves.pop();
+                moves.reverse();
+                return Some(moves);
+            }
+            let mut items: Vec<(u32, State, Counts, (u32, Move))> = layer
+                .into_iter()
+                .filter(|(st, _)| best[&fingerprint(st)] == g)
+                .map(|(st, from)| {
+                    let c = self.counts(&st, target);
+                    (self.rank(&st, &c, target, weights), st, c, from)
+                })
+                .collect();
+            items.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            items.truncate(beam);
+            for (_, st, c, from) in items {
+                let id = expanded.len() as u32;
+                expanded.push(from);
+                self.moves(&st, &c, target, &mut next);
+                for (bytes, mv, nx) in next.drain(..) {
+                    let size = g + bytes;
+                    let seen = best.entry(fingerprint(&nx)).or_insert(usize::MAX);
+                    if size < *seen && size < limit {
+                        *seen = size;
+                        if layers.len() <= size {
+                            layers.resize_with(size + 1, HashMap::new);
+                        }
+                        layers[size].insert(nx, (id, mv));
+                    }
+                }
+            }
+            g += 1;
+        }
+        None
+    }
+
+    /// The schedule that runs the operations as written: each operand is fetched with a copy or a move, and the
+    /// outputs are put in place at the end.
+    fn plain(&self) -> Vec<Move> {
+        let target = self.target();
+        let mut st = self.start();
+        let mut moves = Vec::new();
+        for i in (0..self.lines.len()).filter(|&i| !self.lines[i].repeatable) {
+            for (placed, &v) in self.lines[i].operands.iter().enumerate() {
+                self.fetch(&mut st, &target, &mut moves, v, placed);
+            }
+            self.run(&mut st, i);
+            moves.push(Move::Line(i as u8));
+        }
+        // everything onto the stack, then what is not wanted off it
+        while !st.alt.is_empty() {
+            shuffle(&mut st, &mut moves, Some(Move::Op(OP_FROMALTSTACK)));
+        }
+        loop {
+            let c = self.counts(&st, &target);
+            let Some(at) = st.stack.iter().position(|&v| c.surplus(&[v])) else { break };
+            let depth = st.stack.len() - 1 - at;
+            shuffle(&mut st, &mut moves, roll(depth));
+            shuffle(&mut st, &mut moves, Some(Move::Op(OP_DROP)));
+        }
+        // the outputs in order: the altstack's first
+        let (stack, alt) = &self.output;
+        for (k, &v) in alt.iter().chain(stack).enumerate() {
+            self.fetch(&mut st, &target, &mut moves, v, k.saturating_sub(alt.len()));
+            if k < alt.len() {
+                shuffle(&mut st, &mut moves, Some(Move::Op(OP_TOALTSTACK)));
+            }
+        }
+        moves
+    }
+
+    /// Brings `v` to the top, leaving the top `placed` items in place below it: a copy if more copies are wanted
+    /// than there are, else a move.
+    fn fetch(&self, st: &mut State, target: &Target, moves: &mut Vec<Move>, v: u8, placed: usize) {
+        let c = self.counts(st, target);
+        let n = st.stack.len();
+        let short = c.copies[v as usize] < c.want[v as usize];
+        if let Some(at) = st.stack[..n - placed].iter().rposition(|&x| x == v) {
+            shuffle(st, moves, if short { Some(pick(n - 1 - at)) } else { roll(n - 1 - at) });
+        } else if let Some(at) = st.stack.iter().rposition(|&x| x == v) {
+            shuffle(st, moves, Some(pick(n - 1 - at)));
+        } else if let Some(line) = self.lines.iter().position(|l| l.repeatable && l.results[0] == v) {
+            self.run(st, line);
+            moves.push(Move::Line(line as u8));
+        } else {
+            while st.stack.last() != Some(&v) {
+                shuffle(st, moves, Some(Move::Op(OP_FROMALTSTACK)));
+            }
+            if short {
+                shuffle(st, moves, Some(Move::Op(OP_DUP)));
+            }
+        }
+    }
+
+    /// Runs operation `i` on a state that has its operands on top.
+    fn run(&self, st: &mut State, i: usize) {
+        let line = &self.lines[i];
+        st.stack.truncate(st.stack.len() - line.operands.len());
+        st.stack.extend(&line.results);
+        if !line.repeatable {
+            st.done |= 1 << i;
+        }
+    }
+
+    fn code(&self, moves: &[Move]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &mv in moves {
+            match mv {
+                Move::Line(i) => out.extend(&self.lines[i as usize].code),
+                Move::Op(op) => out.push(op),
+                Move::Pick(d) | Move::Roll(d) => {
+                    out.extend(minimal_push(d as u64));
+                    out.push(if matches!(mv, Move::Pick(_)) { OP_PICK } else { OP_ROLL });
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Applies a copy or a move, if there is one, and records it.
+fn shuffle(st: &mut State, moves: &mut Vec<Move>, mv: Option<Move>) {
+    if let Some(mv) = mv {
+        st.shuffle(mv);
+        moves.push(mv);
+    }
+}
+
+/// The move that copies the item `depth` below the top to the top.
+fn pick(depth: usize) -> Move {
+    match depth {
+        0 => Move::Op(OP_DUP),
+        1 => Move::Op(OP_OVER),
+        d => Move::Pick(d as u8),
+    }
+}
+
+/// The move that brings the item `depth` below the top to the top; none for the top itself.
+fn roll(depth: usize) -> Option<Move> {
+    match depth {
+        0 => None,
+        1 => Some(Move::Op(OP_SWAP)),
+        2 => Some(Move::Op(OP_ROT)),
+        d => Some(Move::Roll(d as u8)),
+    }
+}

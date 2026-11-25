@@ -621,7 +621,7 @@ impl<'a> Walk<'a> {
 /// The stack effect of `OP_TX` with `selector` pushed right before it (`op_tx::Eval`) -> (pop, push): it pops the
 /// selector and the scope operands (one for SINGLE, two for RANGE), and pushes one item if it collates, else one per
 /// selected value. Otherwise why the effect is not fixed.
-fn op_tx_effect(selector: &[u8]) -> Result<(i64, i64), &'static str> {
+pub(crate) fn op_tx_effect(selector: &[u8]) -> Result<(i64, i64), &'static str> {
     const COLLATE: u8 = 0x01;
     const INPUT_WITNESS_ITEMS: u8 = 0x80;
     let &[version, globals, context, scopes, input_fields, output_fields] = selector else {

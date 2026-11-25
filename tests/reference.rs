@@ -3,7 +3,8 @@
 //! `tests/data` holds small scripts. Larger ones run with `GSR_REFERENCE_DIR` set to a directory of `<name>.hex`
 //! inputs, `<name>.out.hex` expected outputs and optional `<name>.protect` (a byte count). There `gsr::anchor`
 //! (with the minimum depth 320) must turn each `<name>.relative.hex`, protecting `<name>.relative.protect` bytes,
-//! into `<name>.anchored.hex`:
+//! into `<name>.anchored.hex`, and `gsr::schedule` must turn each program `schedule/<name>.txt` into at most
+//! `schedule/<name>.best` bytes, with `schedule/<name>.hand.hex`, if there, a script that computes the program:
 //!
 //!     GSR_REFERENCE_DIR=path cargo test --release -- --ignored
 
@@ -117,4 +118,28 @@ fn matches_anchored_scripts() {
         n += 1;
     }
     assert!(n > 0, "no <name>.relative.hex in {}", dir.display());
+}
+
+#[test]
+#[ignore]
+fn schedules_reference_programs() {
+    let dir = std::env::var("GSR_REFERENCE_DIR").expect("set GSR_REFERENCE_DIR");
+    let mut programs = 0;
+    for entry in std::fs::read_dir(Path::new(&dir).join("schedule")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().map_or(true, |e| e != "txt") {
+            continue;
+        }
+        let program = gsr::Program::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let best: usize = std::fs::read_to_string(path.with_extension("best")).unwrap().trim().parse().unwrap();
+        let found = gsr::schedule(&program, &gsr::DEFAULT_BEAMS).unwrap();
+        assert!(found.script.len() <= best, "{}: {} bytes, not {best}", path.display(), found.script.len());
+        program.verify(&found.script).unwrap();
+        let hand = path.with_extension("hand.hex");
+        if hand.exists() {
+            program.verify(&hex(&hand)).unwrap();
+        }
+        programs += 1;
+    }
+    assert!(programs > 0);
 }

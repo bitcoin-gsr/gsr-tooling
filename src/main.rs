@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gsr::{
-    anchor, anchor_auto, attribute, check, compress, disasm, info, lower_bounds, near_duplicates, unroll, Attribution,
-    LabelledRange, NearDuplicate, Report, Severity, Start,
+    anchor, anchor_auto, attribute, check, compress, disasm, info, lower_bounds, near_duplicates, schedule, unroll,
+    Attribution, LabelledRange, NearDuplicate, Program, Report, Severity, Start, DEFAULT_BEAMS,
 };
 
 #[derive(Parser)]
@@ -115,6 +115,28 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Turn straight-line code over named values into stack code of few bytes
+    ///
+    /// The program names the stack before and after (`in a b | alt`, `out c | alt`, bottom to top) and lists
+    /// operations, `results = operands : instructions`, written as disasm lists them. Chooses their order and the
+    /// copies and moves between them, and checks the result by running it on the named inputs. Writes the script,
+    /// and a JSON summary to stderr. With --verify, checks a script against the program instead.
+    Schedule {
+        /// The program (default: stdin)
+        input: Option<PathBuf>,
+        /// Output file (default: stdout)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Write the instructions as text instead of hex
+        #[arg(long)]
+        asm: bool,
+        /// States kept per script size; give several to try each (default: 300, 1000 and 3000)
+        #[arg(long, value_name = "N", value_delimiter = ',')]
+        beam: Vec<usize>,
+        /// Check that this script (hex) computes the program, instead of searching
+        #[arg(long, value_name = "SCRIPT")]
+        verify: Option<PathBuf>,
+    },
     /// Write the script a macro-compressed script runs
     Unroll {
         /// Input file (default: stdin)
@@ -152,17 +174,21 @@ fn parse_min_depth(s: &str) -> Result<MinDepth, String> {
     s.parse().map(MinDepth::Fixed).map_err(|_| format!("expected a number or `auto`, not `{s}`"))
 }
 
-fn read_script(input: &Option<PathBuf>) -> Result<Vec<u8>, String> {
-    let text = match input {
+fn read_text(input: &Option<PathBuf>) -> Result<String, String> {
+    match input {
         Some(path) if path.as_os_str() != "-" => {
-            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
         }
         _ => {
             let mut s = String::new();
             std::io::stdin().read_to_string(&mut s).map_err(|e| format!("stdin: {e}"))?;
-            s
+            Ok(s)
         }
-    };
+    }
+}
+
+fn read_script(input: &Option<PathBuf>) -> Result<Vec<u8>, String> {
+    let text = read_text(input)?;
     let hex: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if hex.len() % 2 != 0 {
         return Err("odd number of hex digits".into());
@@ -449,6 +475,34 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 print!("{}", near_text(&found));
             }
+        }
+        Command::Schedule { input, output, asm, beam, verify } => {
+            let program = Program::parse(&read_text(&input)?)?;
+            if let Some(script) = verify {
+                let script = read_script(&Some(script))?;
+                program.verify(&script)?;
+                eprintln!("{}", json(&[("bytes", script.len().to_string()), ("verified", "true".into())]));
+                return Ok(ExitCode::SUCCESS);
+            }
+            let t0 = Instant::now();
+            let found = schedule(&program, if beam.is_empty() { &DEFAULT_BEAMS } else { &beam })?;
+            if asm {
+                write_text(&output, &format!("{}\n", found.text()))?;
+            } else {
+                write_script(&output, &found.script)?;
+            }
+            let tried: Vec<(String, String)> = found.tried.iter().map(|&(b, n)| (b.to_string(), json_opt(n))).collect();
+            let tried: Vec<(&str, String)> = tried.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            eprintln!(
+                "{}",
+                json(&[
+                    ("bytes", found.script.len().to_string()),
+                    ("operations", program.operations().to_string()),
+                    ("plain_bytes", found.plain_bytes.to_string()),
+                    ("tried", json(&tried)),
+                    ("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())),
+                ])
+            );
         }
         Command::Unroll { input, output } => {
             let script = read_script(&input)?;

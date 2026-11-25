@@ -120,3 +120,33 @@ fn analysis_commands() {
         assert!(text.contains(field), "{text}");
     }
 }
+
+#[test]
+fn schedule_writes_and_verifies() {
+    let program = b"in a b\nout c b\nc = a b : CAT SHA256\n";
+    let out = gsr(&["schedule", "--asm", "--beam", "50"], program);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "TUCK CAT SHA256 SWAP\n");
+    let summary = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        summary.contains("\"bytes\": 4, \"operations\": 1, \"plain_bytes\": 5, \"tried\": {\"50\": 4}"),
+        "{summary}"
+    );
+    let out = gsr(&["schedule", "--beam", "50,100"], program);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "7d7ea87c\n");
+    let dir = std::env::temp_dir().join(format!("gsr-cli-schedule-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.hex");
+    for (hex, verdict) in [("7d7ea87c", "\"verified\": true"), ("7ea8", "leaves the stack [c], not [c b]")] {
+        std::fs::write(&script, hex).unwrap();
+        let out = gsr(&["schedule", "--verify", script.to_str().unwrap()], program);
+        assert_eq!(out.status.success(), hex.len() == 8);
+        assert!(String::from_utf8(out.stderr).unwrap().contains(verdict));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    let out = gsr(&["schedule"], b"in a\nout b\nb = a : DEPTH ADD\n");
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("line 3: byte 0: OP_DEPTH depends on more than its operands"));
+}

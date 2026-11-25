@@ -18,6 +18,10 @@ implemented by [jmoik/bitcoin `gsr`](https://github.com/jmoik/bitcoin/tree/gsr) 
   better (RISC Zero verifier: 91,550 → 77,321 bytes compressed). Only when the stack analysis proves that one
   witness item count can succeed and fixes every rewritten read's height; it costs more varops. By default it
   chooses how deep a read must be by compressing with each candidate threshold.
+- **Stack scheduling** (`gsr schedule`): turns straight-line code over named values (`c = a b : CAT SHA256`) into
+  stack code of few bytes, choosing the order of the operations and the copies and moves between them. The result
+  is checked by running it on the named inputs as terms, independently of the search; the same check verifies
+  hand-written code against a program. See [docs/stack-scheduling.md](docs/stack-scheduling.md).
 - **Analysis**: `gsr disasm` lists a script readably; `gsr attribute` splits a compressed script's bytes over
   labelled parts of the plain script it was made from; `gsr near-duplicates` finds sequences that repeat except
   for a pushed number or two (a depth, an offset), which would compress if the numbers agreed.
@@ -41,6 +45,7 @@ gsr info --bounds out.hex               # sizes, unrolling charge and lower boun
 gsr disasm out.hex                      # one instruction per line with its offset; references as call<k>
 gsr attribute out.hex --plain script.hex --labels ranges.txt   # bytes per label (lines `start end label`), JSON
 gsr near-duplicates anchored.hex        # repeats that differ in a pushed number, by estimated saving
+gsr schedule piece.txt --asm            # stack code for named straight-line code; --verify s.hex checks a script
 ```
 
 ## Library
@@ -60,10 +65,15 @@ let report = gsr::check(&script);                         // diagnostics, witnes
 let (anchored, _) = gsr::anchor(&script, 256, 0)?;        // or why it cannot prove the rewrite; anchor_auto
 let (out, stats) = gsr::compress(&anchored, 0)?;          // unrolls to exactly `anchored`
 let info = gsr::info(&out)?;                              // declarations, unrolled size, unrolling charge
+
+let program = gsr::Program::parse("in a b\nout c b\nc = a b : CAT SHA256")?;
+let found = gsr::schedule(&program, &gsr::DEFAULT_BEAMS)?; // TUCK CAT SHA256 SWAP
+program.verify(&found.script)?;                           // what it computes, compared with the program
 ```
 
 `compress` runs six search configurations in parallel; a 160 kB script takes 2–30 s, an anchored one up to two
-minutes. `anchor_auto` compresses with each candidate threshold, a few at a time.
+minutes. `anchor_auto` compresses with each candidate threshold, a few at a time. `schedule` takes a few seconds
+for a dozen operations.
 
 ## Develop
 

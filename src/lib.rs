@@ -4,6 +4,8 @@
 //! - [`check`]: static checks for consensus errors, policy warnings and lints, without executing the script;
 //! - [`compress`], [`unroll`], [`info`], [`lower_bounds`]: macro compression and its measures;
 //! - [`anchor`]: bottom-anchored stack addressing, a rewrite that makes deep reads repeat so they compress;
+//! - [`schedule`]: stack code for straight-line code over named values ([`Program`]), checked by running it on
+//!   terms;
 //! - [`disasm`]: a readable listing; [`attribute`]: a compressed script's bytes by labelled part of its source;
 //!   [`near_duplicates`]: sequences that would compress if a pushed number agreed.
 //!
@@ -39,8 +41,10 @@ mod near;
 pub mod opcodes;
 mod order;
 mod parse;
+mod schedule;
 mod script;
 mod suffix;
+mod symbolic;
 
 use std::fmt;
 
@@ -51,6 +55,7 @@ pub use disasm::{disasm, instruction_text};
 pub use grammar::Start;
 use grammar::{encode, evaluate, from_script, in_declaration_order, Grammar};
 pub use near::{near_duplicates, NearDuplicate, Varying};
+pub use schedule::{schedule, Program, Scheduled, DEFAULT_BEAMS};
 use script::{decode, Token};
 
 /// A script that is not well formed.
