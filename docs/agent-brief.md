@@ -1,0 +1,90 @@
+# Using `gsr build`: a brief for an agent
+
+`gsr build` turns one source file into a Tapleaf 0xC2 script. You name values and write operations; the tool
+chooses the stack code, compresses it, verifies the script against your source and runs `gsr check` on it.
+
+The binary is `target/release/gsr` in this repository after `cargo build --release`. The full reference is
+[build.md](build.md) and [stack-scheduling.md](stack-scheduling.md).
+
+## Source
+
+```
+param ROOT                                  # value from --param ROOT=0x…
+const LEVELS = 8
+
+fn parent(node, sibling, pos) -> node, pos:
+    bit  = pos : 1 AND
+    node = node sibling bit : ROLL CAT SHA256
+    pos  = pos : 1 RSHIFT
+
+in  path[LEVELS] leaf pos                   # witness, bottom of the stack first
+out ok
+node = leaf : SHA256
+for sibling in path:                        # one round per item, from the top
+    node, pos = parent(node, sibling, pos)
+drop pos
+ok = node ROOT : EQUAL
+```
+
+- An operation is `results = operands : instructions`. The operands are on top of the stack in the order written,
+  last on top. Instructions are opcode names without `OP_`, decimal numbers, and `0x…` data.
+- `= a b : EQUALVERIFY` (no results) is a rule that only has to run.
+- A name can be rebound: `node = node x : CAT SHA256`. `a, b = b, a` only renames.
+- `const` and `param` names work as operands, among instructions, as array lengths and as round counts. A literal
+  can be an operand: `ok = x 5000 : LESSTHAN`.
+- `fn name(values) -> results:` is inlined. A call with one result can stand where a value goes:
+  `node = thash(adrs(level, pos), node)`. A function sees only its values and the constants, and calls only
+  functions defined above it.
+- `repeat N:` runs N rounds. `for x in arr:` runs one round per item of an `in` array; `for a, b in arr:` takes
+  two per round.
+- In a loop, a name bound before the loop carries its new value to the next round and past the loop. A name first
+  bound inside the loop is gone after each round.
+
+## Commands
+
+```
+gsr build leaf.gsr --param ROOT=0x… -o leaf.hex   # compressed script, hex
+gsr build leaf.gsr … --trace      # each instruction with the named stack after it
+gsr build leaf.gsr … --program    # the expanded program the script is verified against
+gsr build leaf.gsr … --plain      # script before compression
+gsr build part.gsr --piece        # a part of a leaf: any stacks, e.g. `in a b | c`
+```
+
+The script goes to stdout or `-o`. A JSON summary goes to stderr: `bytes`, `plain_bytes`, `witness` (item names,
+first witness item first), `blocks` (bytes per stretch of code and per loop round) and the `check` report. Errors
+name the source line and exit non-zero.
+
+## Rules that will stop you
+
+- Indent with spaces. Names start with a letter. A constant cannot have an opcode's name (`DEPTH`, `SIZE`, `ADD`,
+  …).
+- Every result and every `in` item must be used, or named in `drop`. After a loop you usually need `drop` for a
+  counter or position that the last round still computes. Decide whether it should be checked instead of dropped.
+- A leaf starts with an empty altstack and `out` names exactly one item. Anything else needs `--piece`.
+- No branches, no loop inside a loop, no round count that depends on the witness.
+- Instructions must run straight through and reach only their operands: no `DEPTH`, `IFDUP`, `IF`, `1NEGATE`,
+  macros. `PICK` and `ROLL` with a computed index need a bound right before (`1 AND`, `<c> MIN`, `<c> MOD`, a
+  comparison). `TX` needs its 6-byte selector pushed right before it.
+- At most 128 operations between two loops.
+
+## Getting small scripts
+
+- One operation is atomic: the tool does not reorder inside it. Prefer one opcode group per line
+  (`s = a b : ADD`, then `t = s K : ADD`) over `t = a b K : ADD ADD`, unless you want that exact sequence.
+- The order of `in` is yours and it costs bytes. Put an array below the values its loop works on, and above the
+  arrays of later loops.
+- A constant read inside a loop costs its bytes once: the round becomes a macro.
+- Compare variants by `bytes` in the summary; a build takes well under a second.
+
+## What the check does and does not prove
+
+Proven: the script leaves exactly `out` and applies exactly the opcodes of the expanded source, to the same
+operands, before and after compression.
+
+Not proven: that your source says what the protocol needs, what the opcodes compute, varops, stack and item size
+limits. Still run the leaf on the consensus implementation with valid and invalid witnesses.
+
+## Report back
+
+Say what you had to work around: missing language features, errors that were hard to act on, and bytes you could
+only save by hand.
