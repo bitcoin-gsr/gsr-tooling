@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gsr::{
-    anchor, anchor_auto, attribute, check, compress, disasm, info, lower_bounds, near_duplicates, schedule, unroll,
-    Attribution, LabelledRange, NearDuplicate, Program, Report, Severity, Start, DEFAULT_BEAMS,
+    anchor, anchor_auto, attribute, build, check, compress, disasm, info, lower_bounds, near_duplicates, schedule,
+    unroll, Attribution, LabelledRange, NearDuplicate, Options, Program, Report, Severity, Start, DEFAULT_BEAMS,
 };
 
 #[derive(Parser)]
@@ -120,7 +120,8 @@ enum Command {
     /// The program names the stack before and after (`in a b | alt`, `out c | alt`, bottom to top) and lists
     /// operations, `results = operands : instructions`, written as disasm lists them. Chooses their order and the
     /// copies and moves between them, and checks the result by running it on the named inputs. Writes the script,
-    /// and a JSON summary to stderr. With --verify, checks a script against the program instead.
+    /// and a JSON summary to stderr. With --verify, checks a script against the program instead. With --trace,
+    /// writes the script as a listing with the named stack after every instruction.
     Schedule {
         /// The program (default: stdin)
         input: Option<PathBuf>,
@@ -136,6 +137,38 @@ enum Command {
         /// Check that this script (hex) computes the program, instead of searching
         #[arg(long, value_name = "SCRIPT")]
         verify: Option<PathBuf>,
+        /// Write a listing: each instruction with the stack after it, by the program's names
+        #[arg(long, conflicts_with = "asm")]
+        trace: bool,
+    },
+    /// Build a whole leaf from source with constants, functions and loops, checked against the source
+    ///
+    /// Schedules the code, joins and compresses it, verifies the script against the expanded source and runs
+    /// `check` on it. docs/build.md has the language.
+    Build {
+        /// The source (default: stdin)
+        input: Option<PathBuf>,
+        /// Output file (default: stdout)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// The value of a `param` of the source: a number or 0x hex
+        #[arg(long, value_name = "NAME=VALUE")]
+        param: Vec<String>,
+        /// The source is a part of a leaf: any stacks before and after, and `check` errors do not fail the build
+        #[arg(long)]
+        piece: bool,
+        /// Write the script before compression, every round of a loop written out
+        #[arg(long)]
+        plain: bool,
+        /// Write the expanded program the script is verified against, instead of the script
+        #[arg(long, conflicts_with = "trace")]
+        program: bool,
+        /// Write a listing of the uncompressed script: each instruction with the named stack after it
+        #[arg(long)]
+        trace: bool,
+        /// States kept per script size; give several to try each (default: 300, 1000 and 3000)
+        #[arg(long, value_name = "N", value_delimiter = ',')]
+        beam: Vec<usize>,
     },
     /// Write the script a macro-compressed script runs
     Unroll {
@@ -476,17 +509,22 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 print!("{}", near_text(&found));
             }
         }
-        Command::Schedule { input, output, asm, beam, verify } => {
+        Command::Schedule { input, output, asm, beam, verify, trace } => {
             let program = Program::parse(&read_text(&input)?)?;
             if let Some(script) = verify {
                 let script = read_script(&Some(script))?;
+                if trace {
+                    write_text(&output, &program.trace(&script)?)?;
+                }
                 program.verify(&script)?;
                 eprintln!("{}", json(&[("bytes", script.len().to_string()), ("verified", "true".into())]));
                 return Ok(ExitCode::SUCCESS);
             }
             let t0 = Instant::now();
             let found = schedule(&program, if beam.is_empty() { &DEFAULT_BEAMS } else { &beam })?;
-            if asm {
+            if trace {
+                write_text(&output, &program.trace(&found.script)?)?;
+            } else if asm {
                 write_text(&output, &format!("{}\n", found.text()))?;
             } else {
                 write_script(&output, &found.script)?;
@@ -500,6 +538,38 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     ("operations", program.operations().to_string()),
                     ("plain_bytes", found.plain_bytes.to_string()),
                     ("tried", json(&tried)),
+                    ("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())),
+                ])
+            );
+        }
+        Command::Build { input, output, param, piece, plain, program, trace, beam } => {
+            let pair = |p: &String| {
+                let (name, value) = p.split_once('=').ok_or(format!("--param {p}: expected NAME=VALUE"))?;
+                Ok((name.trim().to_string(), value.trim().to_string()))
+            };
+            let params = param.iter().map(pair).collect::<Result<Vec<_>, String>>()?;
+            let t0 = Instant::now();
+            let built = build(&read_text(&input)?, &Options { params, beams: beam, piece })?;
+            if program {
+                write_text(&output, &built.program)?;
+            } else if trace {
+                write_text(&output, &Program::parse(&built.program)?.trace(&built.plain)?)?;
+            } else {
+                write_script(&output, if plain { &built.plain } else { &built.script })?;
+            }
+            let block = |b: &gsr::Block| {
+                json(&[("line", b.line.to_string()), ("rounds", b.rounds.to_string()), ("bytes", b.bytes.to_string())])
+            };
+            let list = |items: Vec<String>| format!("[{}]", items.join(", "));
+            eprintln!(
+                "{}",
+                json(&[
+                    ("bytes", built.script.len().to_string()),
+                    ("plain_bytes", built.plain.len().to_string()),
+                    ("operations", built.operations.to_string()),
+                    ("witness", list(built.witness.iter().map(|w| json_str(w)).collect())),
+                    ("blocks", list(built.blocks.iter().map(block).collect())),
+                    ("check", report_json(&built.report)),
                     ("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())),
                 ])
             );

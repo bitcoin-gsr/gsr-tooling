@@ -7,9 +7,10 @@
 //! transaction. That leaves out what depends on where an instruction stands (`OP_DEPTH`, `OP_CODESEPARATOR`) and
 //! what does not run straight through (conditionals, `OP_IFDUP`, macros, OP_SUCCESSx), which are refused.
 //!
-//! Two things are known about the opcodes beyond their stack effect:
+//! Three things are known about the opcodes beyond their stack effect:
 //!
 //! - the operands of [`COMMUTATIVE`] opcodes are unordered;
+//! - `OP_CAT` is associative: `CAT(CAT(a, b), c)` and `CAT(a, CAT(b, c))` are the one term `CAT(a, b, c)`;
 //! - `OP_PICK` and `OP_ROLL` with a computed index are functions of the index and the items it can reach, when
 //!   the index has an upper bound: `<c> OP_AND`, `<c> OP_MIN`, `<c> OP_MOD`, a comparison or a constant.
 
@@ -38,6 +39,8 @@ pub(crate) type Application = (u8, Vec<TermId>);
 /// `OP_NUMEQUAL`, `OP_NUMEQUALVERIFY`, `OP_NUMNOTEQUAL`, `OP_MIN`, `OP_MAX`.
 pub(crate) const COMMUTATIVE: [u8; 14] =
     [0x93, 0x95, 0x84, 0x85, 0x86, 0x87, 0x88, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0xa3, 0xa4];
+
+pub(crate) const OP_CAT: u8 = 0x7e;
 
 /// Opcodes that leave 0 or 1: `OP_EQUAL`, `OP_NOT`, `OP_0NOTEQUAL`, `OP_BOOLAND`, `OP_BOOLOR`, the numeric
 /// comparisons, `OP_WITHIN`, `OP_CHECKSIG`, `OP_CHECKSIGFROMSTACK`.
@@ -93,9 +96,10 @@ impl Terms {
         }
         match self.get(id) {
             Term::Input(name) => name.clone(),
-            // a number without trailing zero bytes reads as the number
+            // a number without trailing zero bytes reads as the number; long data as its length
             Term::Const(data) => match le_number(data) {
                 Some(n) if data.last() != Some(&0) => n.to_string(),
+                _ if data.len() > 8 => format!("<{}B>", data.len()),
                 _ => format!("0x{}", data.iter().map(|b| format!("{b:02x}")).collect::<String>()),
             },
             Term::App { op, args, out } => {
@@ -169,6 +173,14 @@ impl<'a> Machine<'a> {
         if COMMUTATIVE.contains(&op) {
             args.sort_unstable();
         }
+        if op == OP_CAT {
+            // one concatenation of all the parts, however they were grouped
+            let parts = |&a: &TermId| match self.terms.get(a) {
+                Term::App { op: OP_CAT, args, .. } => args.clone(),
+                _ => vec![a],
+            };
+            args = args.iter().flat_map(parts).collect();
+        }
         for out in 0..results {
             let id = self.terms.intern(Term::App { op, args: args.clone(), out });
             self.stack.push(id);
@@ -176,7 +188,7 @@ impl<'a> Machine<'a> {
         self.applied.insert((op, args));
     }
 
-    fn step(&mut self, instruction: &[u8]) -> Result<(), String> {
+    pub(crate) fn step(&mut self, instruction: &[u8]) -> Result<(), String> {
         let op = Opcode::from_u8(instruction[0]);
         let byte = op.to_u8();
         match op.class() {

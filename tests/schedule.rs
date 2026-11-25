@@ -64,9 +64,10 @@ fn verify_compares_what_a_script_computes() {
     let err = |text: &str| program.verify(&script(text)).unwrap_err();
     // the node before the step number
     assert!(err("2 PICK ROT CAT OVER CAT SHA256 16 LEFT SWAP 1ADD").contains("leaves the stack"));
-    // OP_CAT is not known to be associative
-    assert!(err("SWAP 2DUP CAT 3 PICK SWAP CAT SHA256 16 LEFT NIP SWAP 1ADD")
-        .contains("leaves the stack [prefix LEFT(SHA256(CAT(prefix, CAT(j, node))), 16) j2], not [prefix next j2]"));
+    // concatenations may be grouped differently, but not join other parts
+    program.verify(&script("SWAP 2DUP CAT 3 PICK SWAP CAT SHA256 16 LEFT NIP SWAP 1ADD")).unwrap();
+    assert!(err("OVER 3 PICK SWAP CAT DROP 2 PICK OVER CAT ROT CAT SHA256 16 LEFT SWAP 1ADD")
+        .contains("computes CAT(prefix, node), which the program does not"));
     // an item too many, an operation too few, one too many, an item from below
     assert!(err(&format!("{ok} DUP")).contains("leaves the stack [prefix next j2 j2]"));
     assert!(err("2 PICK OVER CAT ROT CAT SHA256 16 LEFT SWAP").contains("leaves the stack [prefix next j]"));
@@ -110,6 +111,14 @@ rest = size n : SUB
     // OP_TX takes what its selector says: here the amount of output <i>
     let text = "in i\nout amount\namount = i : 0x000000030001 TX";
     schedule(&Program::parse(text).unwrap(), &[50]).unwrap();
+    // a result that is meant to go unused, and a second name for a value
+    let text = "in a\nout b\nb = a : SHA256\nc = b : SHA1";
+    assert!(Program::parse(text).err().unwrap().contains("line 4: c is never used"));
+    let program = Program::parse(&format!("{text}\ndrop c")).unwrap();
+    assert_eq!(schedule(&program, &[50]).unwrap().text(), "SHA256 DUP SHA1 DROP");
+    let program = Program::parse("in a\nout b c\nb = a : SHA256\nc = b").unwrap();
+    assert_eq!((program.operations(), schedule(&program, &[50]).unwrap().text()), (1, "SHA256 DUP".into()));
+    assert_eq!(Program::parse("in a\nout b\nb = z").err().unwrap(), "line 3: z is not defined");
     // two operations that compute the same give one value
     let text = "in a b\nout x y\nx = a b : ADD\ny = b a : ADD";
     let program = Program::parse(text).unwrap();
@@ -134,4 +143,46 @@ fn refuses_what_it_cannot_schedule() {
     // a computed index needs a bound
     assert!(err("in a b i\nout c\nc = a b i : ROLL CAT").contains("computed index that has no known bound"));
     assert!(err("in a i\nout c\nj = i : 3 AND\nc = a j : PICK").contains("OP_PICK can reach below the stack"));
+}
+
+#[test]
+fn verifies_whole_scripts() {
+    // a chain of 200 steps is too long to schedule, but not to verify
+    let mut text = String::from("in prefix n0\nout prefix n200\n");
+    let mut code = Vec::new();
+    for i in 0..200 {
+        text += &format!("a{i} = prefix n{i} : CAT\nn{} = a{i} : SHA256\n", i + 1);
+        code.extend(script("OVER SWAP CAT SHA256"));
+    }
+    let program = Program::parse(&text).unwrap();
+    assert_eq!(program.operations(), 400);
+    assert!(schedule(&program, &[50]).unwrap_err().contains("400 operations and 402 values"));
+    program.verify(&code).unwrap();
+    // with the step as a macro, which is unrolled
+    let (compressed, _) = gsr::compress(&code, 0).unwrap();
+    assert!(compressed.len() < 100 && compressed[0] == 0xd0);
+    program.verify(&compressed).unwrap();
+    // one step too few
+    assert!(program.verify(&code[4..]).unwrap_err().contains("leaves the stack"));
+}
+
+#[test]
+fn traces_the_named_stack() {
+    let program = Program::parse(LEVEL).unwrap();
+    let found = schedule(&program, &[50]).unwrap();
+    let expected = "
+              node sibling pos | root
+DUP           node sibling pos pos | root
+TOALTSTACK    node sibling pos | root pos
+1             node sibling pos 1 | root pos
+AND           node sibling bit | root pos
+ROLL          ROLL(bit, node, sibling) ROLL#1(bit, node, sibling) | root pos
+CAT           pair | root pos
+SHA256        parent | root pos
+FROMALTSTACK  parent pos | root
+1             parent pos 1 | root
+RSHIFT        parent pos2 | root
+";
+    assert_eq!(program.trace(&found.script).unwrap(), expected[1..]);
+    assert!(program.trace(&script("2DROP 2DROP")).unwrap_err().contains("byte 1: OP_2DROP reaches below the stack"));
 }

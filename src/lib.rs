@@ -6,6 +6,8 @@
 //! - [`anchor`]: bottom-anchored stack addressing, a rewrite that makes deep reads repeat so they compress;
 //! - [`schedule`]: stack code for straight-line code over named values ([`Program`]), checked by running it on
 //!   terms;
+//! - [`build()`]: a whole leaf from one source with constants, functions and loops, scheduled, compressed and
+//!   verified against the source;
 //! - [`disasm`]: a readable listing; [`attribute`]: a compressed script's bytes by labelled part of its source;
 //!   [`near_duplicates`]: sequences that would compress if a pushed number agreed.
 //!
@@ -33,6 +35,7 @@
 mod anchor;
 mod attribute;
 mod bound;
+mod build;
 mod check;
 mod disasm;
 mod grammar;
@@ -50,6 +53,7 @@ use std::fmt;
 
 pub use anchor::{anchor, anchor_auto, Anchored, Tried, CANDIDATE_MIN_DEPTHS};
 pub use attribute::{attribute, Attribution, LabelBytes, LabelledRange};
+pub use build::{build, Block, Built, Options};
 pub use check::{check, Decoding, Diagnostic, Report, Rule, Severity};
 pub use disasm::{disasm, instruction_text};
 pub use grammar::Start;

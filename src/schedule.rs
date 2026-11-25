@@ -20,7 +20,7 @@ use std::hash::{Hash, Hasher};
 use crate::disasm::instruction_text;
 use crate::opcodes::Opcode;
 use crate::script::{decode, minimal_push, Token};
-use crate::symbolic::{assemble, Application, Machine, Term, TermId, Terms};
+use crate::symbolic::{assemble, Application, Machine, Term, TermId, Terms, OP_CAT};
 
 /// The beam widths [`schedule`] tries by default.
 pub const DEFAULT_BEAMS: [usize; 3] = [300, 1000, 3000];
@@ -45,15 +45,24 @@ const RANKINGS: [(u32, u32); 2] = [(5, 10), (0, 10)];
 /// next = b        : SHA256 16 LEFT
 /// j2   = j        : 1ADD
 ///      = next j2  : EQUALVERIFY   (an operation without results only has to run)
+/// drop j2                   # a result that is meant to go unused
+/// start = node              # another name for a value
 /// ```
 ///
 /// Instructions are written as [`disasm`](crate::disasm) lists them: opcode names with or without `OP_`, numbers
 /// in decimal, data as `0x…`. They may reach only their operands and must run straight through (no `OP_DEPTH`,
-/// conditionals or macros); every result must be used. `docs/stack-scheduling.md` has the rules in full.
+/// conditionals or macros); every result must be used or named in a `drop` line. `docs/stack-scheduling.md` has
+/// the rules in full.
 #[derive(Clone)]
 pub struct Program {
     terms: Terms,
     names: HashMap<TermId, String>,
+    /// The terms on the stack and altstack before and after.
+    before: (Vec<TermId>, Vec<TermId>),
+    after: (Vec<TermId>, Vec<TermId>),
+    operations: usize,
+    /// Why the program can be verified but not scheduled, if it is too large.
+    too_large: Option<String>,
     /// The term of each value; stacks and operations hold indices into it.
     values: Vec<TermId>,
     input: (Vec<u8>, Vec<u8>),
@@ -112,21 +121,22 @@ impl Program {
 
     /// The number of operations.
     pub fn operations(&self) -> usize {
-        self.lines.len()
+        self.operations
     }
 
     /// Checks that `script`, run on the program's inputs, leaves exactly its outputs and applies exactly the
-    /// opcodes its operations apply, to the same operands.
+    /// opcodes its operations apply, to the same operands. A script with macros is unrolled first. Concatenations
+    /// may be grouped differently: every `OP_CAT` of the one must be part of an `OP_CAT` of the other.
     pub fn verify(&self, script: &[u8]) -> Result<(), String> {
+        let script = decode(script).map_err(|e| e.to_string())?.unroll();
         let mut terms = self.terms.clone();
-        let of = |side: &[u8]| side.iter().map(|&v| self.values[v as usize]).collect::<Vec<_>>();
-        let mut m = Machine::new(&mut terms, of(&self.input.0), of(&self.input.1));
-        m.run(script)?;
+        let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
+        m.run(&script)?;
         let (stack, alt, applied) = (m.stack, m.alt, m.applied);
         let show = |items: &[TermId]| items.iter().map(|&t| terms.show(t, &self.names)).collect::<Vec<_>>().join(" ");
-        for (what, got, want) in [("stack", stack, of(&self.output.0)), ("altstack", alt, of(&self.output.1))] {
+        for (what, got, want) in [("stack", &stack, &self.after.0), ("altstack", &alt, &self.after.1)] {
             if got != want {
-                return Err(format!("the script leaves the {what} [{}], not [{}]", show(&got), show(&want)));
+                return Err(format!("the script leaves the {what} [{}], not [{}]", show(got), show(want)));
             }
         }
         let application = |(op, args): &Application| {
@@ -134,13 +144,44 @@ impl Program {
             let args: Vec<String> = args.iter().map(|&a| terms.show(a, &self.names)).collect();
             format!("{}({})", name.strip_prefix("OP_").unwrap_or(name), args.join(", "))
         };
-        if let Some(a) = self.applications.difference(&applied).next() {
+        // a concatenation fails only when it is too long, so not if one it is part of succeeds
+        let within = |a: &Application, others: &BTreeSet<Application>| {
+            let part_of = |b: &Application| b.0 == OP_CAT && b.1.windows(a.1.len()).any(|w| w == a.1);
+            others.contains(a) || (a.0 == OP_CAT && others.iter().any(part_of))
+        };
+        if let Some(a) = self.applications.iter().find(|a| !within(a, &applied)) {
             return Err(format!("the script never computes {}", application(a)));
         }
-        if let Some(a) = applied.difference(&self.applications).next() {
+        if let Some(a) = applied.iter().find(|a| !within(a, &self.applications)) {
             return Err(format!("the script computes {}, which the program does not", application(a)));
         }
         Ok(())
+    }
+}
+
+impl Program {
+    /// A listing of `script` run on the program's inputs: the stack before, then each instruction with the stack
+    /// after it, bottom to top and with the altstack after `|`. Values have the names the program gives them;
+    /// what it does not name is written out, as `SHA256(b)`. Stops with the error if the script cannot be run.
+    pub fn trace(&self, script: &[u8]) -> Result<String, String> {
+        let script = decode(script).map_err(|e| e.to_string())?.unroll();
+        let d = decode(&script).map_err(|e| e.to_string())?;
+        let mut terms = self.terms.clone();
+        let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
+        let stacks = |m: &Machine| {
+            let show =
+                |items: &[TermId]| items.iter().map(|&t| m.terms.show(t, &self.names)).collect::<Vec<_>>().join(" ");
+            let alt = if m.alt.is_empty() { String::new() } else { format!(" | {}", show(&m.alt)) };
+            show(&m.stack) + &alt
+        };
+        let mut rows = vec![(String::new(), stacks(&m))];
+        for &(t, at) in &d.main {
+            let Token::Op(instruction) = t else { unreachable!("unrolled") };
+            m.step(instruction).map_err(|e| format!("byte {at}: {e}"))?;
+            rows.push((instruction_text(instruction, false), stacks(&m)));
+        }
+        let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
+        Ok(rows.iter().map(|(i, s)| format!("{i:width$}  {s}\n")).collect())
     }
 }
 
@@ -152,6 +193,8 @@ struct Parser {
     output: Option<(Vec<String>, Vec<String>, usize)>,
     lines: Vec<Parsed>,
     applications: BTreeSet<Application>,
+    /// The values a `drop` line names: results that may go unused.
+    dropped: Vec<TermId>,
 }
 
 /// An operation as read: its terms, its line in the text, and the operand orders that compute the same.
@@ -214,9 +257,28 @@ impl Parser {
             self.input = Some(sides);
             return Ok(());
         }
+        if word == "drop" && !line.contains('=') {
+            for n in rest.split_whitespace() {
+                self.dropped.push(self.env.get(n).copied().ok_or(format!("{n} is not defined"))?);
+            }
+            return Ok(());
+        }
         let (results, rest) = line.split_once('=').ok_or("expected `results = operands : instructions`")?;
-        let (operands, tokens) = rest.split_once(':').ok_or("expected `:` before the instructions")?;
         let (results, none) = layout(results)?;
+        let Some((operands, tokens)) = rest.split_once(':') else {
+            // `a = b`: another name for a value
+            let values = rest.split_whitespace().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
+            let values = values.collect::<Result<Vec<_>, _>>()?;
+            if values.len() != results.len() || values.is_empty() || !none.is_empty() {
+                return Err("expected `results = operands : instructions`, or `name = value`".into());
+            }
+            for (name, t) in results.into_iter().zip(values) {
+                if self.env.insert(name.clone(), t).is_some_and(|before| before != t) {
+                    return Err(format!("{name} already names another value"));
+                }
+            }
+            return Ok(());
+        };
         let (names, none2) = layout(operands)?;
         if !none.is_empty() || !none2.is_empty() {
             return Err("operations take from and leave on the stack, not the altstack".into());
@@ -280,21 +342,56 @@ impl Parser {
             terms.collect::<Result<Vec<_>, _>>().map_err(|e| format!("line {out_line}: {e}"))
         };
         let output = (side(&out_stack)?, side(&out_alt)?);
-        if self.lines.len() > MAX_LINES {
-            return Err(format!("more than {MAX_LINES} operations"));
-        }
         // every result is used, so no operation is left out
         let used = |t: TermId| {
-            output.0.contains(&t) || output.1.contains(&t) || self.lines.iter().any(|l| l.operands.contains(&t))
+            output.0.contains(&t)
+                || output.1.contains(&t)
+                || self.dropped.contains(&t)
+                || self.lines.iter().any(|l| l.operands.contains(&t))
         };
         for line in &self.lines {
             if let Some(&t) = line.results.iter().find(|&&t| !line.operands.contains(&t) && !used(t)) {
                 let name = self.env.iter().filter(|(_, &v)| v == t).map(|(n, _)| n.as_str()).min();
                 let (name, number) = (name.unwrap_or("a result"), line.number);
                 return Err(format!(
-                    "line {number}: {name} is never used; drop it in the operation or list it in `out`"
+                    "line {number}: {name} is never used; list it in `out`, or say `drop {name}` if that is meant"
                 ));
             }
+        }
+        // each value's first name, for messages
+        let mut names: Vec<(&String, TermId)> = self.env.iter().map(|(n, &t)| (n, t)).collect();
+        names.sort();
+        let mut by_term = HashMap::new();
+        for (name, t) in names {
+            by_term.entry(t).or_insert_with(|| name.clone());
+        }
+        let mut program = Program {
+            terms: self.terms,
+            names: by_term,
+            before: input.clone(),
+            after: output.clone(),
+            operations: self.lines.len(),
+            too_large: None,
+            values: Vec::new(),
+            input: Default::default(),
+            output: Default::default(),
+            lines: Vec::new(),
+            applications: self.applications,
+            repeatable: Vec::new(),
+        };
+        // the search holds values and operations in bytes and bits
+        let mut all: Vec<TermId> = input.0.iter().chain(&input.1).chain(&output.0).chain(&output.1).copied().collect();
+        all.extend(self.lines.iter().flat_map(|l| l.operands.iter().chain(&l.results)));
+        all.sort_unstable();
+        all.dedup();
+        if self.lines.len() > MAX_LINES || all.len() > MAX_VALUES {
+            program.too_large = Some(format!(
+                "{} operations and {} values: more than {MAX_LINES} operations or {MAX_VALUES} values can be \
+                 verified, but not scheduled",
+                self.lines.len(),
+                all.len()
+            ));
+            return Ok(program);
         }
         let mut values: Vec<TermId> = Vec::new();
         let mut index = |terms: &[TermId]| {
@@ -328,31 +425,14 @@ impl Parser {
             });
         }
         let output = (index(&output.0), index(&output.1));
-        if values.len() > MAX_VALUES {
-            return Err(format!("more than {MAX_VALUES} values"));
-        }
-        // each value's first name, for messages
-        let mut names: Vec<(&String, TermId)> = self.env.iter().map(|(n, &t)| (n, t)).collect();
-        names.sort();
-        let mut by_term = HashMap::new();
-        for (name, t) in names {
-            by_term.entry(t).or_insert_with(|| name.clone());
-        }
         let repeatable = |v: u8| lines.iter().any(|l| l.repeatable && l.results[0] == v);
-        Ok(Program {
-            repeatable: (0..values.len() as u8).map(repeatable).collect(),
-            terms: self.terms,
-            names: by_term,
-            values,
-            input,
-            output,
-            lines,
-            applications: self.applications,
-        })
+        program.repeatable = (0..values.len() as u8).map(repeatable).collect();
+        (program.values, program.input, program.output, program.lines) = (values, input, output, lines);
+        Ok(program)
     }
 }
 
-fn permutations(n: usize) -> Vec<Vec<usize>> {
+pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
     if n == 0 {
         return vec![Vec::new()];
     }
@@ -368,8 +448,12 @@ fn permutations(n: usize) -> Vec<Vec<usize>> {
 }
 
 /// Finds stack code for `program`, trying each beam width in `beams` with each of two rankings (in parallel) and
-/// keeping the smallest result, the first on a tie. Fails only if the result does not pass [`Program::verify`].
+/// keeping the smallest result, the first on a tie. Fails if the program is too large (128 operations, 250
+/// values), or if the result does not pass [`Program::verify`], which would be an error of this function.
 pub fn schedule(program: &Program, beams: &[usize]) -> Result<Scheduled, String> {
+    if let Some(why) = &program.too_large {
+        return Err(why.clone());
+    }
     let plain = program.plain();
     let plain_bytes = program.code(&plain).len();
     program.verify(&program.code(&plain)).map_err(|e| format!("internal error, the plain schedule is wrong: {e}"))?;

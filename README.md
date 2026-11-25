@@ -22,6 +22,10 @@ implemented by [jmoik/bitcoin `gsr`](https://github.com/jmoik/bitcoin/tree/gsr) 
   stack code of few bytes, choosing the order of the operations and the copies and moves between them. The result
   is checked by running it on the named inputs as terms, independently of the search; the same check verifies
   hand-written code against a program. See [docs/stack-scheduling.md](docs/stack-scheduling.md).
+- **Building a leaf** (`gsr build`): one source text with constants, functions and loops with a fixed number of
+  rounds, over the programs of `gsr schedule`. One call schedules the code, joins and compresses it (the rounds of
+  a loop become one macro), verifies the script against the source and runs `gsr check` on it: a Merkle path of
+  eight levels is 13 lines and 63 bytes. See [docs/build.md](docs/build.md).
 - **Analysis**: `gsr disasm` lists a script readably; `gsr attribute` splits a compressed script's bytes over
   labelled parts of the plain script it was made from; `gsr near-duplicates` finds sequences that repeat except
   for a pushed number or two (a depth, an offset), which would compress if the numbers agreed.
@@ -46,6 +50,8 @@ gsr disasm out.hex                      # one instruction per line with its offs
 gsr attribute out.hex --plain script.hex --labels ranges.txt   # bytes per label (lines `start end label`), JSON
 gsr near-duplicates anchored.hex        # repeats that differ in a pushed number, by estimated saving
 gsr schedule piece.txt --asm            # stack code for named straight-line code; --verify s.hex checks a script
+gsr schedule piece.txt --trace          # the same as a listing, with the named stack after every instruction
+gsr build leaf.gsr --param KEY=0x… -o leaf.hex   # a whole leaf from source, verified and checked; --trace lists it
 ```
 
 ## Library
@@ -69,6 +75,8 @@ let info = gsr::info(&out)?;                              // declarations, unrol
 let program = gsr::Program::parse("in a b\nout c b\nc = a b : CAT SHA256")?;
 let found = gsr::schedule(&program, &gsr::DEFAULT_BEAMS)?; // TUCK CAT SHA256 SWAP
 program.verify(&found.script)?;                           // what it computes, compared with the program
+
+let built = gsr::build(&source, &gsr::Options::default())?; // a leaf from source: script, witness order, report
 ```
 
 `compress` runs six search configurations in parallel; a 160 kB script takes 2–30 s, an anchored one up to two

@@ -144,9 +144,41 @@ fn schedule_writes_and_verifies() {
         assert!(String::from_utf8(out.stderr).unwrap().contains(verdict));
     }
     std::fs::remove_dir_all(&dir).unwrap();
+    let out = gsr(&["schedule", "--trace", "--beam", "50"], program);
+    let listing = "        a b\nTUCK    b a b\nCAT     b CAT(a, b)\nSHA256  b c\nSWAP    c b\n";
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), listing);
     let out = gsr(&["schedule"], b"in a\nout b\nb = a : DEPTH ADD\n");
     assert!(!out.status.success());
     assert!(String::from_utf8(out.stderr)
         .unwrap()
         .contains("line 3: byte 0: OP_DEPTH depends on more than its operands"));
+}
+
+#[test]
+fn build_writes_a_checked_leaf() {
+    let source = b"param K\nin x[3] acc\nout acc\nfor item in x:\n    acc = acc item K : ADD ADD\n";
+    let out = gsr(&["build", "--param", "K=5", "--beam", "50"], source);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let script = String::from_utf8(out.stdout).unwrap();
+    let summary = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        summary.contains(&format!("\"bytes\": {}, \"plain_bytes\": 12, \"operations\": 4", script.trim().len() / 2))
+    );
+    assert!(summary.contains("\"witness\": [\"x[2]\", \"x[1]\", \"x[0]\", \"acc\"]"), "{summary}");
+    assert!(summary.contains("\"blocks\": [{\"line\": 4, \"rounds\": 3, \"bytes\": 4}]"), "{summary}");
+    assert!(summary.contains("\"errors\": 0") && summary.contains("\"witness_items\": [4]"), "{summary}");
+    let out = gsr(&["build", "--param", "K=5", "--beam", "50", "--plain"], source);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "7c5593937c5593937c559393\n");
+    let out = gsr(&["build", "--param", "K=5", "--beam", "50", "--program"], source);
+    let program = "in x'3 x'2 x acc | \nout acc'4 | \nK = : 5\nacc'2 = acc x K : ADD ADD\n\
+                   acc'3 = acc'2 x'2 K : ADD ADD\nacc'4 = acc'3 x'3 K : ADD ADD\n";
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), program);
+    let out = gsr(&["build", "--param", "K=5", "--beam", "50", "--trace"], source);
+    let listing = String::from_utf8(out.stdout).unwrap();
+    assert!(listing.starts_with("      x'3 x'2 x acc\nSWAP  x'3 x'2 acc x\n5     x'3 x'2 acc x K\n"), "{listing}");
+    let out = gsr(&["build"], source);
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("line 1: param K has no value"));
+    let out = gsr(&["build", "--param", "K"], source);
+    assert!(String::from_utf8(out.stderr).unwrap().contains("--param K: expected NAME=VALUE"));
 }

@@ -4,9 +4,10 @@ A script computes with values it cannot name: an operation takes the top items o
 be copied or moved to the top when it is needed. `gsr schedule` takes code that names its values and writes the
 stack code: it chooses the order of the operations and the copies and moves between them, for the fewest bytes.
 What it writes is checked by running it on the named inputs (`Program::verify`), independently of the search.
+The scheduler keeps the grouping of concatenations as written; only the check knows that it does not matter.
 
-It handles straight-line code: no loops or branches, and no source language. Bytes are the only objective; varops
-are not counted.
+It handles straight-line code, without loops or branches. [`gsr build`](build.md) adds constants, functions and
+loops on top and builds a whole leaf from one source. Bytes are the only objective; varops are not counted.
 
 ## Programs
 
@@ -29,7 +30,9 @@ pos2   = pos              : 1 RSHIFT
   `OP_CODESEPARATOR`, conditionals, macros or OP_SUCCESSx. `OP_TX` needs its selector pushed right before it.
   `OP_PICK` and `OP_ROLL` may take a computed index if it has a bound: the result of `<c> OP_AND`, `<c> OP_MIN`,
   `<c> OP_MOD` or a comparison. Then every item the index can reach must be an operand.
-- Every result must be used, by an operation or as an output, so that no operation is left out.
+- Every result must be used, by an operation or as an output, so that no operation is left out. `drop name`
+  says that a result is meant to go unused; the code then drops it.
+- `name = value` gives a value another name.
 - `#` starts a comment.
 
 What an operation computes is found by running its instructions on terms. So nothing has to be declared about it:
@@ -52,11 +55,35 @@ Then the script computes the same outputs as the program read line by line, and 
 each opcode gets the same operands in both, whatever it does with them. The only facts used about opcodes are
 their stack effects (`gsr::opcodes`), that the operands of fourteen opcodes are unordered (`OP_ADD`, `OP_MUL`,
 `OP_AND`, `OP_OR`, `OP_XOR`, `OP_EQUAL`, `OP_EQUALVERIFY`, `OP_BOOLAND`, `OP_BOOLOR`, `OP_NUMEQUAL`,
-`OP_NUMEQUALVERIFY`, `OP_NUMNOTEQUAL`, `OP_MIN`, `OP_MAX`), and the bounds above. Nothing else: `CAT(CAT(a, b), c)`
-and `CAT(a, CAT(b, c))` are different terms, and a script that computes one does not pass for the other.
+`OP_NUMEQUALVERIFY`, `OP_NUMNOTEQUAL`, `OP_MIN`, `OP_MAX`), the bounds above, and that `OP_CAT` is associative:
+`CAT(CAT(a, b), c)` and `CAT(a, CAT(b, c))` are the one term `CAT(a, b, c)`. So a script may group concatenations
+differently from the program; for rule 2, each `OP_CAT` of the one must then be part of an `OP_CAT` of the other
+(`OP_CAT` has no failure of its own, and a part is never longer than the whole).
 
 `gsr schedule` returns only scripts that pass. `gsr schedule --verify script.hex program` checks any script, for
-example one written by hand, against a program.
+example one written by hand, against a program. A script with macros is unrolled first, and a program that is
+only verified may be of any size (the search takes at most 128 operations and 250 values). So a whole script
+without branches can be checked against a generated program that writes its loops out, whatever macros the
+script uses for them.
+
+`gsr schedule --trace` writes the script as a listing instead: each instruction with the stack after it, every
+value by the name the program gives it and the altstack after `|`. With `--verify script.hex` it lists that
+script. The generated code is not meant to be read (the search runs operations in whatever order is shortest),
+so the program is the source to keep and the listing is how to follow what the code does with it:
+
+```
+              node sibling pos | root
+DUP           node sibling pos pos | root
+TOALTSTACK    node sibling pos | root pos
+1             node sibling pos 1 | root pos
+AND           node sibling bit | root pos
+ROLL          ROLL(bit, node, sibling) ROLL#1(bit, node, sibling) | root pos
+CAT           pair | root pos
+SHA256        parent | root pos
+FROMALTSTACK  parent pos | root
+1             parent pos 1 | root
+RSHIFT        parent pos2 | root
+```
 
 The check does not cover:
 
