@@ -389,7 +389,7 @@ impl Parser {
             }
             return Ok(());
         };
-        let (names, none2) = layout(operands)?;
+        let (names, none2) = layout(&self.literals(operands, number)?)?;
         if !none.is_empty() || !none2.is_empty() {
             return Err("operations take from and leave on the stack, not the altstack".into());
         }
@@ -440,6 +440,24 @@ impl Parser {
         Ok(())
     }
 
+    /// The operands with each number and `0x…` among them replaced by a name for it: `240` is the value of
+    /// `_240 = : 240`, and `0x0102` that of `_x0102`.
+    fn literals(&mut self, operands: &str, number: usize) -> Result<String, String> {
+        let mut names = Vec::new();
+        for word in operands.split_whitespace() {
+            if !word.starts_with(|c: char| c.is_ascii_digit()) {
+                names.push(word.to_string());
+                continue;
+            }
+            let name = format!("_{}", word.strip_prefix('0').filter(|r| r.starts_with('x')).unwrap_or(word));
+            if !self.env.contains_key(&name) {
+                self.line(&format!("{name} = : {word}"), number)?;
+            }
+            names.push(name);
+        }
+        Ok(names.join(" "))
+    }
+
     fn bind(&mut self, name: &str, t: TermId) -> Result<(), String> {
         if self.env.insert(name.to_string(), t).is_some_and(|before| before != t) {
             return Err(format!("{name} already names another value"));
@@ -463,7 +481,7 @@ impl Parser {
         let (results, rest) = line.split_once('=').ok_or(expected)?;
         let (operands, tokens) = rest.split_once(':').ok_or(expected)?;
         let (results, sizes) = sized(results);
-        let ((results, none), (names, none2)) = (layout(&results)?, layout(operands)?);
+        let ((results, none), (names, none2)) = (layout(&results)?, layout(&self.literals(operands, number)?)?);
         if !none.is_empty() || !none2.is_empty() {
             return Err("operations take from and leave on the stack, not the altstack".into());
         }

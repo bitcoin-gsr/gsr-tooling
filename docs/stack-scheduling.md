@@ -31,6 +31,8 @@ pos2   = pos              : 1 RSHIFT
   `"…"` (the shortest push of the bytes). `gsr asm` turns such text into a script, so what `--asm` writes can be
   changed by hand and checked with `--verify`.
 - An operation without results only has to run: `= parent root : EQUALVERIFY`.
+- A number or `0x…` may be written where an operand goes: `= sum 240 : NUMEQUALVERIFY`. It is the value of an
+  operation of its own, `_240 = : 240`, which the search places like any other.
 - The instructions may reach only their operands and must run straight through: no `OP_DEPTH`, `OP_IFDUP`,
   `OP_CODESEPARATOR`, conditionals, macros or OP_SUCCESSx. `OP_TX` needs its selector pushed right before it.
   `OP_PICK` and `OP_ROLL` may take a computed index if it has a bound: the result of `<c> OP_AND`, `<c> OP_MIN`,

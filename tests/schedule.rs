@@ -242,6 +242,22 @@ fn random_program(seed: u64) -> String {
 
 /// Programs on which the schedule that runs the lines as written used to fail: operands on the altstack below
 /// other items, and a value that one line uses up and a later one reads.
+/// A number or `0x…` among the operands is a constant, as in `gsr build`.
+#[test]
+fn takes_literals_as_operands() {
+    let program = Program::parse("in sum a\nout c\n= sum 240 : NUMEQUALVERIFY\nc = a 0x0102 240 : CAT CAT").unwrap();
+    let found = schedule(&program, &[300]).unwrap();
+    assert_eq!(found.text(), "513 ROT 240 TUCK NUMEQUALVERIFY CAT CAT");
+    program.verify(&found.script).unwrap();
+    // the same value as a constant that the program names
+    let named = "in sum a\nout c\nk = : 240\nd = : 0x0102\n= sum k : NUMEQUALVERIFY\nc = a d k : CAT CAT";
+    Program::parse(named).unwrap().verify(&found.script).unwrap();
+    assert_eq!(program.sizes()[2], ("_240".to_string(), "the number 240".to_string()));
+    let wrong = |text: &str| Program::parse(text).err().unwrap();
+    assert_eq!(wrong("in a\nout c\nc = a 0xzz : CAT"), "line 3: 0xzz: not hex");
+    assert!(wrong("in a\nout c\nc = a 12ab : CAT").starts_with("line 3: 12ab: not an opcode"));
+}
+
 #[test]
 fn schedules_from_the_altstack() {
     for (text, expected) in [

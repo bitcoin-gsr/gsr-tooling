@@ -51,7 +51,9 @@ Merkle paths, signature schemes) do not belong here. The language lives in this 
      scripts around the tool: 15 bytes on a script of 943), with an `out` whose order is left open;
    - the layouts chosen for the size after compression, where a byte in a round is paid once;
    - the order of the witness proposed by the build, where the author does not fix it;
-   - a value pushed in two stretches of code is pushed twice.
+   - a value pushed in two stretches of code is pushed twice;
+   - the values a loop carries between its rounds on the altstack, where that is shorter: a Merkle level is 31
+     bytes from `gsr build` and 29 by hand with the altstack.
 4. **The weight of the spend as the objective.** A spend weighs max(bytes, (varops + 500,000) / 10,000)
    (`docs/macro-optimization.md`), and the tools minimize bytes. For a spend limited by its varops that is the
    wrong target: `gsr compress` took one script from 2,547 to 2,271 bytes and made its spend about 107 WU
@@ -118,6 +120,13 @@ Also open: `gsr anchor` as a step of `gsr build` (the check does not follow `OP_
   values: script-level tricks stay visible, and a protocol cannot be written as its specification reads. Asked
   for: value sizes (item 2), functions and loops with a fixed number of rounds (done). The check only proves that
   code matches program; someone still compares the program with the specification.
+
+- **The same verifier, on `gsr build`** (2026-11-26, on the version before branches): what it had to work around,
+  the most costly first: loop values never go on the altstack (item 3); no branches, so a 15-step walk went in
+  as a stand-in that nothing checks (item 1: `if`, and `raw` for code declared by what it takes and leaves, both
+  done; a reference to a macro defined elsewhere is open); no loops inside loops (done); long code is weak, 178
+  bytes in one piece against 168 cut by hand (items 1 and 9); a literal operand worked in `gsr build` and not in
+  `gsr schedule` (fixed).
 
 - **A vault** (2026-11-25): useful as a design and checking tool more than as an optimizer. The search saved 3 and
   1 bytes on two leaves and nothing on the short ones (3 WU of 2,254 on the full path), and a beam of 10,000 at
