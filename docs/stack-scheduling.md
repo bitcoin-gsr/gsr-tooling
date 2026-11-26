@@ -67,8 +67,8 @@ A generator in Rust records a program instead of writing its text: `Program::bui
 sizes taken as given; `apply("ROLL CAT", &[node, sibling, bit])` runs instructions on values and returns what
 they leave (`.one()`, or `.take::<2>()` for `SIZE`), `apply_code` the same with the instructions as bytes and
 `apply_sized` with sizes on the results; `literal("240")` is a number or data pushed; `name` gives a value a name,
-`size` declares one that is checked, `drop` marks results meant to go unused, and `output` and `alt_output` give
-the stacks at the end. `finish` returns the `Program`, and `to_text` the program as text, which `Program::parse`
+`size` declares one that is checked, `drop` marks results meant to go unused, `hint` declares a
+[hint](#hints), and `output` and `alt_output` give the stacks at the end. `finish` returns the `Program`, and `to_text` the program as text, which `Program::parse`
 reads as the same program: the same sizes, the same checks, the same scripts; `gsr schedule --verify` and
 `--trace` take it.
 
@@ -79,6 +79,58 @@ An error names the call (`operation 2 (CAT): …`, `the size of parent: …`) wh
 after one the builder returns it for every call. Branches and `raw` lines are not recorded: the builder is for
 straight-line code. A program of 10,000 operations is recorded in about a tenth of a second, about twice the
 time of reading its text.
+
+## Hints
+
+A verifier takes many values from the witness that the script only checks: a quotient, an inverse, a
+decomposition. Where they lie at the start does not matter to the program, so it declares them as hints instead of
+inputs, and the scheduler chooses their places:
+
+```text
+in   p:<256 x:<256 y:<256
+out  m
+hint q:<65536 m:<256      # names with sizes, taken as given like those of inputs; several lines add up
+r = x y : MUL
+t = q p : MUL
+u = t m : ADD
+  = u r : NUMEQUALVERIFY
+  = m p : LESSTHAN VERIFY
+```
+
+The hints wait on the altstack above its inputs, in a queue: the hint read first is on top, so that reading one
+is a single `OP_FROMALTSTACK` (1 byte, 523 varops) and the main stack stays shallow. Once their order is chosen,
+the program is an ordinary one with more altstack inputs: the search, the windows and the check see nothing new.
+A hint must be read by an operation, may not also be an input, and is declared once. `ProgramBuilder::hint`
+declares one, also after operations.
+
+The order is the one the schedule reads them in. The greedy scheduler takes a hint off the altstack where a tree
+first reads it, whichever hint that is; the cheapest of its schedules, and of the plain schedule with the hints in
+the order the operations as written read them, gives the order. Above the limits of the search the greedy script
+is then improved window by window. Within them, the search runs with that order, and at most twice more, with the
+order its best schedule so far first reads the hints in and with that of the operations as written, keeping the
+cheapest. The result is deterministic.
+
+`Scheduled::hints` lists the order, the first read first, and `gsr schedule` adds it to its summary as
+`"hints": ["q", "m"]`. `Program::with_hints(&order)` is the program with the hints placed: `verify` and `trace`
+take only that (`gsr schedule --verify script.hex --hints q,m`), and fail on a program whose hints are not placed.
+At the start of a leaf the witness is on the main stack: the witness ends with the hints in that order, the first
+read deepest, and the leaf begins with one `OP_TOALTSTACK` for each (`Scheduled::hint_prologue`), which the
+scheduled script does not include. Altstack inputs that the program declares go onto the altstack before them.
+`gsr build` does not take hints yet.
+
+On rounds of the program above (5 operations and 2 hints a round), by bytes, then varops:
+
+| Operations | Hints as inputs, at the bottom | On top, as declared | On top, first read on top | Hints |
+|---|---|---|---|---|
+| 25 | 77 / 52,192 | 73 / 49,609 | 69 / 45,728 | 64 / 36,084 |
+| 1,000 | 3,055 / 2,068,483 | 4,379 / 2,874,347 | 3,962 / 2,451,418 | 2,634 / 1,556,085 |
+| 10,000 | 30,355 / 20,583,133 | 47,579 / 29,024,747 | 43,562 / 24,879,418 | 26,334 / 15,568,785 |
+
+The queue takes 7% to 14% of the bytes and 21% to 25% of the varops off the best of the other placements; for
+the fewest varops, the hints at the bottom come to 27,029 bytes and 15,758,863 varops at 10,000 operations, the
+queue to 26,334 and 15,568,785. Inputs on top bury the values the rounds work on. Where the program reads an
+altstack input between hints, the queue fits badly: every hint still waiting comes off the altstack before it.
+With `y` of the rounds on the altstack, 1,000 operations take 4,469 bytes instead of 2,634.
 
 ## The check
 

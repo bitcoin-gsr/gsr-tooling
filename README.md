@@ -188,12 +188,15 @@ pos2      = pos              : 1 RSHIFT
 | `gsr schedule piece.txt --verify hand.hex --trace` | Lists that script, right or wrong: a value the program does not name shows as its term, `RSHIFT(pos, 2)` |
 | `gsr schedule piece.txt --beam 5000` | Searches wider than the default `300,1000,3000` |
 | `gsr schedule piece.txt --cost varops` | The fewest varops for the copies and moves, not the fewest bytes, for a spend its varops limit |
+| `gsr schedule piece.txt --verify hand.hex --hints q,m` | Checks a script of a program with [hints](docs/stack-scheduling.md#hints), placed in that order |
 | `gsr schedule piece.txt --greedy` | The greedy scheduler alone, without the search: `ROT ROT 2 PICK 2 MOD ROLL CAT SHA256 SWAP 1 RSHIFT`, 12 bytes |
 
 The summary: `{"bytes": 10, "operations": 4, "plain_bytes": 18, "varops": 2202, "tried": {"300": 10, "1000": 10,
 "3000": 10}}`. `plain_bytes` is the size without a search, every operand fetched with `OP_PICK` or `OP_ROLL`;
 `varops` is what the copies, moves and pushes cost by BIP 440 ([varops](docs/stack-scheduling.md#varops)); `tried`
-has the size each beam width found.
+has the size each beam width found. A program with `hint` lines, values from the witness that the script only
+checks, gets `"hints": [...]` too: the order the scheduler placed them in on the altstack, the first read on top
+([hints](docs/stack-scheduling.md#hints)).
 
 `--trace`:
 
@@ -478,6 +481,8 @@ let text = b.to_text();                                       // the program as 
 let program = b.finish()?;                                    // the program `Program::parse(&text)` reads
 let found = gsr::schedule(&program, &gsr::DEFAULT_BEAMS)?;
 assert_eq!(found.text(), "DUP TOALTSTACK 2 MOD ROLL CAT SHA256 FROMALTSTACK 1 RSHIFT");
+// b.hint("q", Some("32"))? declares a value from the witness whose place the scheduler chooses: found.hints is
+// the order, found.hint_prologue() the code that puts them on the altstack, program.with_hints(..) the program
 
 // checks
 let report = gsr::check(&built.script);

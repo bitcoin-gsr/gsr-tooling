@@ -91,6 +91,7 @@ fn shift(entries: u64) -> u64 {
 ///      = next j2  : EQUALVERIFY   (an operation without results only has to run)
 /// drop j2                   # a result that is meant to go unused
 /// start = node              # another name for a value
+/// hint q:32                 # a value from the witness whose place the scheduler chooses
 /// ```
 ///
 /// Instructions are written as [`disasm`](crate::disasm) lists them: opcode names with or without `OP_`, numbers
@@ -118,6 +119,13 @@ pub struct Program {
     sizes: Vec<(String, String)>,
     /// The sizes declared for inputs that no rule of the program establishes, as written.
     given: Vec<String>,
+    /// The hints, in the order declared, with their terms; and once they are placed, their order on the altstack
+    /// from its top: the order they are read in.
+    hints: Vec<String>,
+    hint_terms: Vec<TermId>,
+    placed: Option<Vec<String>>,
+    /// The altstack inputs below the hints.
+    alt_inputs: usize,
 }
 
 /// A program as the search takes it: values as `u8` indices, at most 128 operations and 250 values, and nothing
@@ -212,9 +220,19 @@ pub struct Scheduled {
     /// The varops of the copies, moves and pushes the script runs, by BIP 440 with the most bytes of each value
     /// (32 where nothing bounds its length). The other operations cost the same in every schedule.
     pub varops: u64,
+    /// The hints in the order the script reads them, the first on top of the altstack: empty for a program
+    /// without hints. [`hint_prologue`](Self::hint_prologue) puts them there.
+    pub hints: Vec<String>,
 }
 
 impl Scheduled {
+    /// The code that puts the hints on the altstack at the start of a leaf: one `OP_TOALTSTACK` for each. The
+    /// witness ends with the hints in the order [`hints`](Self::hints) lists them, the first one read deepest,
+    /// so that it ends up on top of the altstack; altstack inputs the program declares go there before.
+    pub fn hint_prologue(&self) -> Vec<u8> {
+        vec![OP_TOALTSTACK; self.hints.len()]
+    }
+
     /// The script's instructions on one line, as a program writes them.
     pub fn text(&self) -> String {
         text(&self.script)
@@ -253,6 +271,70 @@ impl Program {
         self.compact.is_some()
     }
 
+    /// The hints the program declares, in the order declared: inputs whose place on the altstack the scheduler
+    /// chooses.
+    pub fn hints(&self) -> &[String] {
+        &self.hints
+    }
+
+    /// The program with its hints placed: on the altstack above its altstack inputs, `order[0]` on top, so that
+    /// they are read in that order. Every hint comes once in `order`. [`verify`](Self::verify) and
+    /// [`trace`](Self::trace) take only a program whose hints are placed.
+    pub fn with_hints(&self, order: &[&str]) -> Result<Program, String> {
+        let at = |name: &str| self.hints.iter().position(|h| h == name);
+        let mut seen = vec![false; self.hints.len()];
+        for name in order {
+            let k = at(name).ok_or(format!("{name} is not a hint of the program"))?;
+            if std::mem::replace(&mut seen[k], true) {
+                return Err(format!("the hint {name} is placed twice"));
+            }
+        }
+        if let Some(k) = seen.iter().position(|s| !s) {
+            return Err(format!("the hint {} is not placed", self.hints[k]));
+        }
+        let mut placed = self.clone();
+        let ks: Vec<usize> = order.iter().rev().map(|name| at(name).expect("checked")).collect();
+        placed.before.1.truncate(self.alt_inputs);
+        placed.before.1.extend(ks.iter().map(|&k| self.hint_terms[k]));
+        if let Some(wide) = placed.wide.as_deref_mut() {
+            let values: Vec<u32> = wide.input.1[self.alt_inputs..].to_vec();
+            let by_hint: Vec<u32> = match &self.placed {
+                // the values of the hints, in the order declared
+                None => values,
+                Some(before) => {
+                    let mut by_hint = vec![0; values.len()];
+                    for (name, &v) in before.iter().rev().zip(&values) {
+                        by_hint[at(name).expect("a hint")] = v;
+                    }
+                    by_hint
+                }
+            };
+            wide.input.1.truncate(self.alt_inputs);
+            wide.input.1.extend(ks.iter().map(|&k| by_hint[k]));
+            wide.hints.clear();
+            placed.compact = Compact::of(wide).map(Box::new);
+        }
+        placed.placed = Some(order.iter().map(|n| n.to_string()).collect());
+        Ok(placed)
+    }
+
+    /// The hints in the order the program reads them, once placed; empty for a program without hints.
+    pub(crate) fn queue(&self) -> &[String] {
+        self.placed.as_deref().unwrap_or_default()
+    }
+
+    /// Whether the program has hints that are not placed yet.
+    pub(crate) fn unplaced(&self) -> bool {
+        !self.hints.is_empty() && self.placed.is_none()
+    }
+
+    fn placed_or_err(&self) -> Result<(), String> {
+        match self.unplaced() {
+            true => Err("the program has hints: place them first (`Program::with_hints`, `--hints`)".into()),
+            false => Ok(()),
+        }
+    }
+
     /// Every name with the size of its value in words (`32 bytes`, `a number below 256`), in the order the
     /// program names them. A size holds in every run that passes, if the inputs have the sizes declared for them.
     pub fn sizes(&self) -> &[(String, String)] {
@@ -269,6 +351,7 @@ impl Program {
     /// opcodes its operations apply, to the same operands. A script with macros is unrolled first. Concatenations
     /// may be grouped differently: every `OP_CAT` of the one must be part of an `OP_CAT` of the other.
     pub fn verify(&self, script: &[u8]) -> Result<(), String> {
+        self.placed_or_err()?;
         let script = decode(script).map_err(|e| e.to_string())?.unroll();
         let mut terms = self.terms.clone();
         let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
@@ -318,6 +401,7 @@ impl Program {
     /// after it, bottom to top and with the altstack after `|`. Values have the names the program gives them;
     /// what it does not name is written out, as `SHA256(b)`. Stops with the error if the script cannot be run.
     pub fn trace(&self, script: &[u8]) -> Result<String, String> {
+        self.placed_or_err()?;
         let script = decode(script).map_err(|e| e.to_string())?.unroll();
         let mut terms = self.terms.clone();
         let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
@@ -365,6 +449,8 @@ pub(crate) struct Parser {
     declared_out: Vec<(String, String)>,
     /// The line of each opcode applied, by opcode and operands.
     applied_at: HashMap<(u8, Vec<TermId>), usize>,
+    /// The hints, with the line of each.
+    hints: Vec<(String, TermId, usize)>,
     /// What each line number stands for in messages, where it is not a line of text: the calls of a
     /// [`ProgramBuilder`](crate::ProgramBuilder).
     pub(crate) labels: Vec<String>,
@@ -464,6 +550,15 @@ impl Parser {
             }
             return self.inputs(stack, alt, sizes, number);
         }
+        if word == "hint" && !line.contains('=') {
+            self.closed = None;
+            let (rest, sizes) = sized(rest);
+            let (names, alt) = layout(&rest)?;
+            if !alt.is_empty() || names.is_empty() {
+                return Err("expected `hint name name:size …`".into());
+            }
+            return self.hint(names, sizes, number);
+        }
         if word == "raw" && rest.contains('=') {
             self.closed = None;
             return self.raw(rest, number);
@@ -515,6 +610,9 @@ impl Parser {
         sizes: Vec<(String, String)>,
         number: usize,
     ) -> Result<(), String> {
+        if let Some(n) = stack.iter().chain(&alt).find(|n| self.hints.iter().any(|h| &h.0 == *n)) {
+            return Err(format!("{n} is a hint, not an input"));
+        }
         let mut side = |names: Vec<String>| {
             let terms = names.into_iter().map(|n| {
                 let t = self.terms.intern(Term::Input(n.clone()));
@@ -526,6 +624,28 @@ impl Parser {
         };
         let sides = (side(stack), side(alt));
         self.input = Some(sides);
+        for (name, size) in sizes {
+            self.declare(&name, &size, number, true)?;
+        }
+        Ok(())
+    }
+
+    /// `hint q r:32`: inputs whose place on the altstack the scheduler chooses, with sizes taken as given.
+    pub(crate) fn hint(
+        &mut self,
+        names: Vec<String>,
+        sizes: Vec<(String, String)>,
+        number: usize,
+    ) -> Result<(), String> {
+        for name in names {
+            if self.env.contains_key(&name) {
+                return Err(format!("{name} already names a value: a hint is a value of its own"));
+            }
+            let t = self.terms.intern(Term::Input(name.clone()));
+            self.named.push((name.clone(), t));
+            self.env.insert(name.clone(), t);
+            self.hints.push((name, t, number));
+        }
         for (name, size) in sizes {
             self.declare(&name, &size, number, true)?;
         }
@@ -804,6 +924,11 @@ impl Parser {
         if let Some((_, name, number)) = self.merged.iter().find(|m| !used(m.0)) {
             return Err(format!("{}: {name} is never used", place(*number)));
         }
+        for (name, t, number) in &self.hints {
+            if !self.lines.iter().any(|l| l.operands.contains(t)) {
+                return Err(format!("{}: the hint {name} is never read by an operation", place(*number)));
+            }
+        }
         for line in &self.lines {
             if let Some(&t) = line.results.iter().find(|&&t| !line.operands.contains(&t) && !used(t)) {
                 let name = self.named.iter().find(|(_, v)| *v == t).map(|(n, _)| n.as_str());
@@ -832,6 +957,10 @@ impl Parser {
             blocks: self.blocks.clone(),
             sizes: Vec::new(),
             given: Vec::new(),
+            hints: self.hints.iter().map(|h| h.0.clone()).collect(),
+            hint_terms: self.hints.iter().map(|h| h.1).collect(),
+            placed: None,
+            alt_inputs: input.1.len(),
         };
         // the sizes: no opcode that cannot pass, and every value of the size declared for it
         for (name, size) in std::mem::take(&mut self.declared_out) {
@@ -888,7 +1017,10 @@ impl Parser {
             program.unschedulable = Some(why.into());
             return Ok(program);
         }
-        let wide = wide(&self.lines, &input, &output, &of);
+        // the hints wait on the altstack above its inputs, in the order declared until they are placed
+        let hinted = (input.0.clone(), [&input.1[..], &program.hint_terms].concat());
+        let mut wide = wide(&self.lines, &hinted, &output, &of);
+        wide.hints = wide.input.1[input.1.len()..].to_vec();
         program.compact = Compact::of(&wide).map(Box::new);
         program.wide = Some(Box::new(wide));
         Ok(program)
@@ -949,7 +1081,7 @@ fn wide(
     for line in lines.iter_mut().filter(|l| l.repeatable) {
         line.varops = BASE + write(spans[line.results[0] as usize]);
     }
-    Wide { input, output, lines, repeatable, spans }
+    Wide { input, output, lines, repeatable, spans, hints: Vec::new() }
 }
 
 pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
@@ -995,6 +1127,20 @@ pub(crate) fn schedule_charged(
     if let Some(why) = &program.unschedulable {
         return Err(why.clone());
     }
+    let found = match program.unplaced() {
+        true => crate::hints::schedule_hinted(program, beams, cost, substituted, false),
+        false => schedule_moves(program, beams, cost, substituted),
+    };
+    found.map(|(found, charged, _)| (found, charged))
+}
+
+/// [`schedule_charged`] for a program without hints to place, with the moves of the result.
+pub(crate) fn schedule_moves(
+    program: &Program,
+    beams: &[usize],
+    cost: Cost,
+    substituted: u64,
+) -> Result<(Scheduled, u64, Vec<Move>), String> {
     let Some(compact) = program.compact.as_deref() else {
         return crate::window::schedule_long(program, cost, substituted);
     };
@@ -1045,7 +1191,8 @@ pub(crate) fn schedule_charged(
     let moves = best.map_or(plain, |b| b.1);
     let (script, varops) = (compact.code(&moves), compact.varops(&moves, 0));
     program.verify(&script).map_err(|e| format!("internal error, the schedule is wrong: {e}"))?;
-    Ok((Scheduled { script, plain_bytes, tried, varops }, compact.varops(&moves, substituted)))
+    let charged = compact.varops(&moves, substituted);
+    Ok((Scheduled { script, plain_bytes, tried, varops, hints: program.queue().to_vec() }, charged, moves))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

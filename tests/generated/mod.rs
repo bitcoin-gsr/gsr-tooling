@@ -54,3 +54,20 @@ pub fn verifier(operations: usize) -> String {
     text += &format!("g = x{} : SHA256\nacc0 = g : SHA256\n", rounds + 6);
     text + &body(fanout(count))
 }
+
+/// `rounds` rounds of a product checked against a quotient and a remainder that the witness provides: as hints,
+/// or with `as_inputs` as inputs at the bottom of the stack in the order declared. Each remainder is below `p`
+/// and is the next round's value. 5 operations a round.
+pub fn remainders(rounds: usize, as_inputs: bool) -> String {
+    let hints: Vec<String> = (0..rounds).flat_map(|i| [format!("q{i}:<65536"), format!("m{i}:<256")]).collect();
+    let mut text = match as_inputs {
+        true => format!("in {} p:<256 x0:<256 y:<256\n", hints.join(" ")),
+        false => format!("in p:<256 x0:<256 y:<256\nhint {}\n", hints.join(" ")),
+    };
+    text += &format!("out x{rounds}\n");
+    for i in 0..rounds {
+        text += &format!("r{i} = x{i} y : MUL\nt{i} = q{i} p : MUL\nu{i} = t{i} m{i} : ADD\n");
+        text += &format!("= u{i} r{i} : NUMEQUALVERIFY\n= m{i} p : LESSTHAN VERIFY\nx{} = m{i}\n", i + 1);
+    }
+    text
+}

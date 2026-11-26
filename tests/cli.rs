@@ -278,3 +278,27 @@ fn schedule_greedy_on_request() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "DUP TOALTSTACK 2 MOD ROLL CAT SHA256 FROMALTSTACK 1 RSHIFT\n");
     assert!(!gsr(&["schedule", "--greedy", "--beam", "50"], program).status.success());
 }
+
+/// A program with hints: the summary lists them in the order the script reads them, and `--verify` and `--trace`
+/// take the script with `--hints` in that order, and only then.
+#[test]
+fn schedule_places_hints() {
+    let program = b"in a:8 b:8\nout c\nhint q:8 r:<256\np = a b : MUL\nt = q b : MUL\nu = t r : ADD\n\
+                    = u p : EQUALVERIFY\nc = q r : CAT\n";
+    let out = gsr(&["schedule", "--beam", "300"], program);
+    let summary = String::from_utf8(out.stderr).unwrap();
+    assert!(summary.contains("\"tried\": {\"300\": 11}, \"hints\": [\"q\", \"r\"], \"seconds\""), "{summary}");
+    let dir = std::env::temp_dir().join(format!("gsr-cli-hints-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.hex");
+    std::fs::write(&script, out.stdout).unwrap();
+    let verify = |hints: &[&str]| gsr(&[&["schedule", "--verify", script.to_str().unwrap()], hints].concat(), program);
+    let out = verify(&["--hints", "q,r"]);
+    assert!(out.status.success() && String::from_utf8(out.stderr).unwrap().contains("\"verified\": true"));
+    let out = verify(&["--hints", "q,r", "--trace"]);
+    assert!(String::from_utf8(out.stdout).unwrap().starts_with("              a b | r q\nFROMALTSTACK  a b q | r\n"));
+    let out = verify(&[]);
+    assert!(!out.status.success() && String::from_utf8(out.stderr).unwrap().contains("place them first"));
+    assert!(!verify(&["--hints", "r,q"]).status.success());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -57,6 +57,8 @@ enum Record {
     Alias { name: Option<String>, value: Value, size: Option<String> },
     /// `drop values`.
     Drop(Vec<Value>),
+    /// `hint name:size`.
+    Hint(Value, Option<String>),
 }
 
 /// Records a straight-line [`Program`] from host code: inputs, operations over value handles, and outputs, as the
@@ -155,6 +157,21 @@ impl ProgramBuilder {
     /// An input on the altstack, as [`input`](Self::input).
     pub fn alt_input(&mut self, name: &str, size: Option<&str>) -> Result<Value, String> {
         self.add_input(1, name, size)
+    }
+
+    /// A hint: an input whose place on the altstack the scheduler chooses, with its size if one is given (taken
+    /// as given). Unlike inputs, hints may be declared anywhere, also after operations; an operation must read
+    /// each.
+    pub fn hint(&mut self, name: &str, size: Option<&str>) -> Result<Value, String> {
+        self.start()?;
+        self.check_name(name)?;
+        let number = self.label(format!("the hint {name}"));
+        let sizes: Vec<(String, String)> = size.map(|s| (name.to_string(), s.to_string())).into_iter().collect();
+        self.attempt(|b| b.parser.hint(vec![name.to_string()], sizes, number))?;
+        let t = self.parser.value_of(name).expect("just named");
+        let value = self.new_value(t, name.to_string(), false);
+        self.records.push(Record::Hint(value, size.map(str::to_string)));
+        Ok(value)
     }
 
     /// Runs `instructions`, written as in the text (`ROLL CAT`, `2 MOD`, `0x0102 CAT`), on `operands`, the last
@@ -306,6 +323,10 @@ impl ProgramBuilder {
                     format!("{named}{size} = {own}\n")
                 }
                 Record::Drop(values) => format!("drop {}\n", names(values).join(" ")),
+                Record::Hint(value, size) => {
+                    let size = size.as_ref().map_or(String::new(), |s| format!(":{s}"));
+                    format!("hint {}{size}\n", self.names[value.index as usize])
+                }
             };
         }
         text

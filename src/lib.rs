@@ -45,6 +45,7 @@ mod disasm;
 mod expr;
 mod grammar;
 mod greedy;
+mod hints;
 mod irr;
 mod near;
 pub mod opcodes;

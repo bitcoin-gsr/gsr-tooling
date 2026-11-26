@@ -39,6 +39,9 @@ pub(crate) struct Wide {
     pub(crate) repeatable: Vec<bool>,
     /// Per value: the bytes of the 64-bit words that hold it, at most, for its varops.
     pub(crate) spans: Vec<u64>,
+    /// The hints not placed yet, in the order declared: the last altstack inputs, which the greedy takes off
+    /// in whatever order it reads them.
+    pub(crate) hints: Vec<u32>,
 }
 
 /// Finds stack code for `program` of any length, for the least `cost`, in about linear time: 100,000 operations
@@ -52,6 +55,9 @@ pub(crate) struct Wide {
 /// raw instructions, or if the result does not pass [`Program::verify`], which would be an error of this
 /// function.
 pub fn schedule_greedy(program: &Program, cost: Cost) -> Result<Scheduled, String> {
+    if program.unplaced() {
+        return crate::hints::schedule_hinted(program, &[], cost, 0, true).map(|(found, _, _)| found);
+    }
     let wide = program.wide()?;
     let best = greedy(wide, cost, 0);
     let script = wide.code(&best);
@@ -61,6 +67,21 @@ pub fn schedule_greedy(program: &Program, cost: Cost) -> Result<Scheduled, Strin
         script,
         plain_bytes: wide.code(&wide.plain()).len(),
         tried: Vec::new(),
+        hints: program.queue().to_vec(),
+    })
+}
+
+/// For a program whose hints are not placed: the moves of the greedy schedule in each order for either cost,
+/// each with the hints in the order it reads them, which is the order to place them in for those moves.
+pub(crate) fn greedy_reading(wide: &Wide) -> Vec<(Vec<Move>, Vec<u32>)> {
+    let trees = Trees::new(wide);
+    std::thread::scope(|s| {
+        let trees = &trees;
+        let runs: Vec<_> = [Cost::Bytes, Cost::Varops]
+            .into_iter()
+            .flat_map(|each| ORDERS.map(|order| s.spawn(move || Greedy::new(wide, trees, each).run_reading(order))))
+            .collect();
+        runs.into_iter().map(|run| run.join().expect("greedy thread panicked")).collect()
     })
 }
 
@@ -219,6 +240,11 @@ struct Stacks<'a> {
     copies: Vec<u32>,
     on_alt: Vec<u32>,
     moves: Vec<Move>,
+    /// The hints not read yet, which wait above the altstack, each marked while it waits; and those read, in
+    /// the order read.
+    pool: Vec<u32>,
+    waiting: Vec<bool>,
+    read: Vec<u32>,
 }
 
 impl<'a> Stacks<'a> {
@@ -230,8 +256,14 @@ impl<'a> Stacks<'a> {
         for &v in &wide.input.1 {
             on_alt[v as usize] += 1;
         }
-        let (stack, alt) = wide.input.clone();
-        Stacks { wide, fixed: vec![false; stack.len()], stack, alt, copies, on_alt, moves: Vec::new() }
+        let (stack, mut alt) = wide.input.clone();
+        alt.truncate(alt.len() - wide.hints.len());
+        let mut waiting = vec![false; wide.values()];
+        for &v in &wide.hints {
+            waiting[v as usize] = true;
+        }
+        let (pool, read, moves) = (wide.hints.clone(), Vec::new(), Vec::new());
+        Stacks { wide, fixed: vec![false; stack.len()], stack, alt, copies, on_alt, moves, pool, waiting, read }
     }
 
     fn on_stack(&self, v: u32) -> u32 {
@@ -294,6 +326,28 @@ impl<'a> Stacks<'a> {
             }
         }
         self.moves.push(mv);
+    }
+
+    /// Takes a hint that waits off the altstack: one `OP_FROMALTSTACK`, as the hints will be placed in the order
+    /// they are taken.
+    fn take_hint(&mut self, v: u32) {
+        self.waiting[v as usize] = false;
+        self.on_alt[v as usize] -= 1;
+        self.stack.push(v);
+        self.fixed.push(false);
+        self.moves.push(Move::Op(OP_FROMALTSTACK));
+        self.read.push(v);
+    }
+
+    /// Takes the top of the altstack off: the hints that still wait first, as they lie above it.
+    fn pop_alt(&mut self) {
+        for k in 0..self.pool.len() {
+            let v = self.pool[k];
+            if self.waiting[v as usize] {
+                self.take_hint(v);
+            }
+        }
+        self.apply(Move::Op(OP_FROMALTSTACK));
     }
 
     fn apply_some(&mut self, mv: Option<Move>) {
@@ -560,7 +614,12 @@ impl<'a> Greedy<'a> {
     }
 
     /// The moves: every tree, in `order`, then the outputs put in place.
-    fn run(mut self, order: Order) -> Vec<Move> {
+    fn run(self, order: Order) -> Vec<Move> {
+        self.run_reading(order).0
+    }
+
+    /// [`run`](Self::run), with the hints in the order the moves take them off the altstack.
+    fn run_reading(mut self, order: Order) -> (Vec<Move>, Vec<u32>) {
         self.drop_dead();
         while let Some(root) = self.choose(order) {
             self.tree(root);
@@ -572,7 +631,14 @@ impl<'a> Greedy<'a> {
         }
         debug_assert!(self.done.iter().zip(&self.wide().lines).all(|(&d, l)| d || l.repeatable));
         self.finish();
-        tighten(std::mem::take(&mut self.st.moves))
+        // hints that nothing took, which only the outputs want
+        for k in 0..self.st.pool.len() {
+            let v = self.st.pool[k];
+            if self.st.waiting[v as usize] {
+                self.st.read.push(v);
+            }
+        }
+        (tighten(std::mem::take(&mut self.st.moves)), std::mem::take(&mut self.st.read))
     }
 
     fn measure(&self, bytes: u64, varops: u64) -> (u64, u64) {
@@ -695,8 +761,13 @@ impl<'a> Greedy<'a> {
     fn tree(&mut self, root: u32) {
         let trees = self.trees;
         let external = &trees.external[root as usize];
+        for &v in external {
+            if self.st.waiting[v as usize] && self.st.on_stack(v) == 0 {
+                self.st.take_hint(v);
+            }
+        }
         while external.iter().any(|&v| self.st.on_alt[v as usize] > 0 && self.st.on_stack(v) == 0) {
-            self.st.apply(Move::Op(OP_FROMALTSTACK));
+            self.st.pop_alt();
         }
         for &v in external {
             let p = self.trees.producer[v as usize];
@@ -919,7 +990,7 @@ impl<'a> Greedy<'a> {
             }
         }
         while self.st.alt.len() > keep {
-            self.st.apply(Move::Op(OP_FROMALTSTACK));
+            self.st.pop_alt();
         }
         let mut at = self.st.stack.len();
         while at > 0 {

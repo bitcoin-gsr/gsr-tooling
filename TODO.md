@@ -125,9 +125,11 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     varops; branches and `raw` lines in long code; windows that let the stacks at their ends change;
     `--start code.hex --improve` for a script given. Done for generators: `ProgramBuilder`, a program recorded
     from Rust over value handles, read by the parser's own code for each line and written back as text
-    (`to_text`). Open next in that line: witness hints whose place the compiler chooses, with the order
-    returned; pinned tables with a pick at a computed depth; raw blocks and branches in long programs; a C or
-    Python binding, only on request. Every user cut their script at each branch and joined the pieces with raw
+    (`to_text`). Done next: hints in `gsr schedule` and the builder, values from the witness that wait on the
+    altstack in the order the schedule reads them, the order returned (13% of the bytes and a quarter of the
+    varops off hints declared as inputs at the bottom, on 10,000 operations). Open next in that line: hints in
+    `gsr build` sources and inside its loops, where each round would read its own; tables read at a computed
+    depth; raw blocks and branches in long programs; a C or Python binding, only on request. Every user cut their script at each branch and joined the pieces with raw
     opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
     the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
     branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`
@@ -386,6 +388,9 @@ as a library, so that a project does not format them by hand.
 - `gsr asm`: the script of instructions written as text. Decimal numbers of any size.
 - `gsr schedule` for programs of any length: a greedy scheduler above the limits of the search, `--greedy` for any
   program (`docs/stack-scheduling.md`).
+- Hints: values from the witness whose place on the altstack the scheduler chooses (`hint` lines,
+  `ProgramBuilder::hint`, `Scheduled::hints`, `Program::with_hints`, `gsr schedule --hints`;
+  `docs/stack-scheduling.md#hints`).
 - `ProgramBuilder`: a straight-line program recorded from Rust, the same as its text (`to_text`)
   (`docs/stack-scheduling.md#from-rust`).
 - The greedy script of a long program improved window by window with the search, by `gsr schedule` and by

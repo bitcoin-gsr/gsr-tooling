@@ -680,6 +680,51 @@ fn windowed_scripts_compute_long_programs() {
     }
 }
 
+/// The shortest encoding of a non-negative number on the stack.
+fn number(n: u64) -> Vec<u8> {
+    let mut bytes: Vec<u8> = n.to_le_bytes().into_iter().rev().skip_while(|&b| b == 0).collect();
+    bytes.reverse();
+    if bytes.last().is_some_and(|&b| b & 0x80 != 0) {
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// With the hints put on the altstack by the prologue, from the end of the witness in the order the summary
+/// gives, the scripts of a program with hints leave what the script of the same program leaves with the hints as
+/// inputs at the bottom of the stack, on concrete quotients and remainders; for a program the search takes and
+/// one above its limits.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn hinted_scripts_compute_with_the_prologue() {
+    let core = Core::new();
+    for rounds in [5, 200] {
+        let (p, y, x0) = (251u64, 233u64, 7u64);
+        let (mut x, mut values) = (x0, HashMap::new());
+        for i in 0..rounds {
+            let r = x * y;
+            values.insert(format!("q{i}"), number(r / p));
+            values.insert(format!("m{i}"), number(r % p));
+            x = r % p;
+        }
+        let given = [number(p), number(x0), number(y)];
+        let as_inputs = Program::parse(&generated::remainders(rounds, true)).unwrap();
+        let plain = schedule(&as_inputs, &[50]).unwrap();
+        let order = (0..rounds).flat_map(|i| [format!("q{i}"), format!("m{i}")]);
+        let witness: Vec<Vec<u8>> = order.map(|n| values[&n].clone()).chain(given.clone()).collect();
+        let wanted = core.run(&plain.script, &witness).expect("the script with the hints as inputs runs");
+        assert_eq!(wanted, [number(x)]);
+        let hinted = Program::parse(&generated::remainders(rounds, false)).unwrap();
+        for cost in [Cost::Bytes, Cost::Varops] {
+            let found = schedule_for(&hinted, &[50], cost).unwrap();
+            let witness: Vec<Vec<u8>> =
+                given.iter().cloned().chain(found.hints.iter().map(|h| values[h].clone())).collect();
+            let script = [found.hint_prologue(), found.script.clone()].concat();
+            assert_eq!(core.run(&script, &witness).as_ref(), Ok(&wanted), "{rounds} {cost:?}");
+        }
+    }
+}
+
 /// The opcode table has the interpreter's OP_SUCCESSx and stack effects.
 #[test]
 #[ignore = "needs GSR_BITCOIN_UTIL"]

@@ -27,21 +27,36 @@ pub(crate) const BEAM: usize = 30;
 const FRAME: usize = 48;
 
 /// [`schedule_greedy`](crate::schedule_greedy) improved window by window, for the least `cost` with `substituted`
-/// varops more for every instruction; with the varops of the copies, moves and pushes, that charge included.
-/// Falls back to the greedy result if the improved one does not pass [`Program::verify`].
-pub(crate) fn schedule_long(program: &Program, cost: Cost, substituted: u64) -> Result<(Scheduled, u64), String> {
+/// varops more for every instruction; with the varops of the copies, moves and pushes, that charge included, and
+/// the moves. Falls back to the greedy result if the improved one does not pass [`Program::verify`].
+pub(crate) fn schedule_long(
+    program: &Program,
+    cost: Cost,
+    substituted: u64,
+) -> Result<(Scheduled, u64, Vec<Move>), String> {
+    let first = greedy(program.wide()?, cost, substituted);
+    improve_greedy(program, first, cost, substituted)
+}
+
+/// `first`, moves of `program`, improved window by window, as [`schedule_long`] does.
+pub(crate) fn improve_greedy(
+    program: &Program,
+    first: Vec<Move>,
+    cost: Cost,
+    substituted: u64,
+) -> Result<(Scheduled, u64, Vec<Move>), String> {
     let wide = program.wide()?;
-    let first = greedy(wide, cost, substituted);
     let improved = improve(wide, &first, cost, substituted, WINDOW, BEAM);
     let plain_bytes = wide.code(&wide.plain()).len();
-    let scheduled = |moves: &[Move]| {
-        let script = wide.code(moves);
+    let scheduled = |moves: Vec<Move>| {
+        let script = wide.code(&moves);
         program.verify(&script)?;
-        let found = Scheduled { varops: wide.varops(moves, 0), script, plain_bytes, tried: Vec::new() };
-        Ok::<_, String>((found, wide.varops(moves, substituted)))
+        let hints = program.queue().to_vec();
+        let found = Scheduled { varops: wide.varops(&moves, 0), script, plain_bytes, tried: Vec::new(), hints };
+        Ok::<_, String>((found, wide.varops(&moves, substituted), moves))
     };
-    scheduled(&improved)
-        .or_else(|_| scheduled(&first))
+    scheduled(improved)
+        .or_else(|_| scheduled(first))
         .map_err(|e| format!("internal error, the greedy schedule is wrong: {e}"))
 }
 
@@ -242,6 +257,7 @@ impl Window {
             lines: renumbered,
             repeatable: values.iter().map(|&v| wide.repeatable[v as usize]).collect(),
             spans: values.iter().map(|&v| wide.spans[v as usize]).collect(),
+            hints: Vec::new(),
         };
         let program = Compact::of(&part)?;
         let local = |i: u32| lines.iter().position(|&l| l == i).expect("an operation of the window") as u32;

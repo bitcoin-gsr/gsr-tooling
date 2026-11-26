@@ -178,6 +178,10 @@ enum Command {
         /// otherwise has the greedy result searched window by window
         #[arg(long, conflicts_with = "beam")]
         greedy: bool,
+        /// With --verify or --trace of a script given: the order of the program's hints on the altstack, the
+        /// first read on top, as the summary of the schedule lists them
+        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+        hints: Vec<String>,
     },
     /// Build a whole leaf from source with constants, functions, branches and loops, checked against the source
     ///
@@ -575,11 +579,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 print!("{}", near_text(&found));
             }
         }
-        Command::Schedule { input, output, asm, beam, cost, verify, trace, sizes, greedy } => {
-            let program = Program::parse(&read_text(&input)?)?;
+        Command::Schedule { input, output, asm, beam, cost, verify, trace, sizes, greedy, hints } => {
+            let mut program = Program::parse(&read_text(&input)?)?;
             if sizes {
                 write_text(&output, &sizes_text(&program))?;
                 return Ok(ExitCode::SUCCESS);
+            }
+            if !hints.is_empty() {
+                program = program.with_hints(&hints.iter().map(String::as_str).collect::<Vec<_>>())?;
             }
             if let Some(script) = verify {
                 let script = read_script(&Some(script))?;
@@ -596,7 +603,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 false => schedule_for(&program, if beam.is_empty() { &DEFAULT_BEAMS } else { &beam }, cost.into())?,
             };
             if trace {
-                write_text(&output, &program.trace(&found.script)?)?;
+                let placed = match found.hints.is_empty() {
+                    true => program.clone(),
+                    false => program.with_hints(&found.hints.iter().map(String::as_str).collect::<Vec<_>>())?,
+                };
+                write_text(&output, &placed.trace(&found.script)?)?;
             } else if asm {
                 write_text(&output, &format!("{}\n", found.text()))?;
             } else {
@@ -604,17 +615,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             let tried: Vec<(String, String)> = found.tried.iter().map(|&(b, n)| (b.to_string(), json_opt(n))).collect();
             let tried: Vec<(&str, String)> = tried.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-            eprintln!(
-                "{}",
-                json(&[
-                    ("bytes", found.script.len().to_string()),
-                    ("operations", program.operations().to_string()),
-                    ("plain_bytes", found.plain_bytes.to_string()),
-                    ("varops", found.varops.to_string()),
-                    ("tried", json(&tried)),
-                    ("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())),
-                ])
-            );
+            let mut fields = vec![
+                ("bytes", found.script.len().to_string()),
+                ("operations", program.operations().to_string()),
+                ("plain_bytes", found.plain_bytes.to_string()),
+                ("varops", found.varops.to_string()),
+                ("tried", json(&tried)),
+            ];
+            if !found.hints.is_empty() {
+                let names: Vec<String> = found.hints.iter().map(|h| format!("\"{h}\"")).collect();
+                fields.push(("hints", format!("[{}]", names.join(", "))));
+            }
+            fields.push(("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())));
+            eprintln!("{}", json(&fields));
         }
         Command::Build { input, output, param, piece, plain, program, trace, sizes, varops, weight, beam, cost } => {
             let pair = |p: &String| {

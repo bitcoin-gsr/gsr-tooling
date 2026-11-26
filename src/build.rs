@@ -332,6 +332,9 @@ fn statement(text: &str) -> Result<Stmt, String> {
     if let Some(rest) = keyword(text, "drop") {
         return Ok(Stmt::Drop(names(rest)?));
     }
+    if keyword(text, "hint").is_some() && !text.contains('=') {
+        return Err("`hint` is for `gsr schedule` and `ProgramBuilder`: `gsr build` does not take hints yet".into());
+    }
     if let Some(rest) = keyword(text, "raw") {
         return match statement(rest)? {
             Stmt::Op { results, operands, code, sizes, .. } => {
