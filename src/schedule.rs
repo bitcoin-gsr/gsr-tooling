@@ -11,13 +11,15 @@
 //! the bytes of the operations still to run, the copies missing or in surplus, and the items that are not in the
 //! order they are due in: on top what the next operation takes, at the bottom the outputs. The search is not
 //! exhaustive: a wider beam can find a shorter script, and a program of more than about fifteen operations comes
-//! out a few bytes shorter when it is scheduled in pieces with the stacks between them fixed.
+//! out a few bytes shorter when it is scheduled in pieces with the stacks between them fixed. A program above the
+//! limits of the search is scheduled by [`schedule_greedy`](crate::schedule_greedy) (`src/greedy.rs`).
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use crate::disasm::instruction_text;
+use crate::greedy::Wide;
 use crate::script::{decode, minimal_push, Token};
 use crate::sizes::{sizes, Size, Wrong};
 use crate::symbolic::{
@@ -27,7 +29,7 @@ use crate::symbolic::{
 /// The beam widths [`schedule`] tries by default.
 pub const DEFAULT_BEAMS: [usize; 3] = [300, 1000, 3000];
 
-/// The most operations and values a program may have.
+/// The most operations and values a program may have for the search.
 const MAX_LINES: usize = 128;
 const MAX_VALUES: usize = 250;
 /// An operation without operands of at most this many bytes may run again instead of being copied.
@@ -49,7 +51,7 @@ pub enum Cost {
 
 // The BIP 440 prices of what the search chooses (`src/script/varops.h` of the gsr branch).
 /// Every opcode.
-const BASE: u64 = 300;
+pub(crate) const BASE: u64 = 300;
 /// The length a value is priced at when nothing bounds it.
 const UNSIZED_BYTES: u64 = 32;
 /// The span of a depth for `OP_PICK` and `OP_ROLL`: one word.
@@ -61,7 +63,7 @@ fn span(bytes: Option<u32>) -> u64 {
 }
 
 /// A value written to the stack: a push or a copy.
-fn write(span: u64) -> u64 {
+pub(crate) fn write(span: u64) -> u64 {
     800 + 7 * span
 }
 
@@ -102,9 +104,14 @@ pub struct Program {
     before: (Vec<TermId>, Vec<TermId>),
     after: (Vec<TermId>, Vec<TermId>),
     operations: usize,
-    /// Why the program can be verified but not scheduled, if it is too large.
+    /// Why the program can be verified but not scheduled: it has branches or raw instructions.
+    unschedulable: Option<String>,
+    /// Why the search does not take the program, if it is too large for it.
     too_large: Option<String>,
-    /// The term of each value; stacks and operations hold indices into it.
+    /// The values and operations with indices of any size, for any program that can be scheduled.
+    pub(crate) wide: Option<Box<Wide>>,
+    /// The term of each value; stacks and operations hold indices into it. Empty where the program is too large
+    /// for the search.
     values: Vec<TermId>,
     input: (Vec<u8>, Vec<u8>),
     output: (Vec<u8>, Vec<u8>),
@@ -122,21 +129,39 @@ pub struct Program {
     spans: Vec<u64>,
 }
 
+/// An operation, with values as indices: `u8` for the search, `u32` for the [`Wide`] form.
 #[derive(Clone)]
-struct Line {
-    code: Vec<u8>,
+pub(crate) struct Line<I = u8> {
+    pub(crate) code: Vec<u8>,
     /// What the search counts for it in varops: 300 for each instruction, and for one that runs wherever its
     /// value is wanted the writing of that value.
-    varops: u64,
+    pub(crate) varops: u64,
     instructions: u64,
-    operands: Vec<u8>,
-    results: Vec<u8>,
+    pub(crate) operands: Vec<I>,
+    pub(crate) results: Vec<I>,
     /// The orders (bottom to top) of the operands that give the same results, the written one first.
-    arrangements: Vec<Vec<u8>>,
+    pub(crate) arrangements: Vec<Vec<I>>,
     /// The copies of each value it removes: its operands less the ones it leaves.
-    consumes: Vec<(u8, u8)>,
+    pub(crate) consumes: Vec<(I, I)>,
     /// Runs wherever its value is wanted, not once.
-    repeatable: bool,
+    pub(crate) repeatable: bool,
+}
+
+impl Line<u32> {
+    /// The line with the indices of the search, which the caller has checked to fit.
+    fn narrow(&self) -> Line {
+        let narrow = |items: &[u32]| items.iter().map(|&v| v as u8).collect::<Vec<u8>>();
+        Line {
+            code: self.code.clone(),
+            varops: self.varops,
+            instructions: self.instructions,
+            operands: narrow(&self.operands),
+            results: narrow(&self.results),
+            arrangements: self.arrangements.iter().map(|a| narrow(a)).collect(),
+            consumes: self.consumes.iter().map(|&(v, k)| (v as u8, k as u8)).collect(),
+            repeatable: self.repeatable,
+        }
+    }
 }
 
 /// What [`schedule`] found.
@@ -178,6 +203,18 @@ impl Program {
     /// The number of operations.
     pub fn operations(&self) -> usize {
         self.operations
+    }
+
+    /// The program with indices of any size, or why it cannot be scheduled.
+    pub(crate) fn wide(&self) -> Result<&Wide, String> {
+        self.wide.as_deref().ok_or_else(|| self.unschedulable.clone().unwrap_or_default())
+    }
+
+    /// Whether the search of [`schedule`] takes the program: at most 128 operations and 250 values, without
+    /// branches and raw instructions. [`schedule_greedy`](crate::schedule_greedy) takes any program without
+    /// branches and raw instructions.
+    pub fn searchable(&self) -> bool {
+        self.unschedulable.is_none() && self.too_large.is_none()
     }
 
     /// Every name with the size of its value in words (`32 bytes`, `a number below 256`), in the order the
@@ -649,13 +686,10 @@ impl Parser {
         };
         let output = (side(&out_stack)?, side(&out_alt)?);
         // every result is used, so no operation is left out
-        let used = |t: TermId| {
-            output.0.contains(&t)
-                || output.1.contains(&t)
-                || self.dropped.contains(&t)
-                || self.read.contains(&t)
-                || self.lines.iter().any(|l| l.operands.contains(&t))
-        };
+        let mut read: HashSet<TermId> =
+            output.0.iter().chain(&output.1).chain(&self.dropped).chain(&self.read).copied().collect();
+        read.extend(self.lines.iter().flat_map(|l| l.operands.iter().copied()));
+        let used = |t: TermId| read.contains(&t);
         if let Some((_, name, number)) = self.merged.iter().find(|m| !used(m.0)) {
             return Err(format!("line {number}: {name} is never used"));
         }
@@ -679,7 +713,9 @@ impl Parser {
             before: input.clone(),
             after: output.clone(),
             operations: self.lines.len(),
+            unschedulable: None,
             too_large: None,
+            wide: None,
             values: Vec::new(),
             input: Default::default(),
             output: Default::default(),
@@ -736,74 +772,92 @@ impl Parser {
         if !self.blocks.is_empty() {
             let why = "a program with raw instructions can be verified, but not scheduled: `gsr build` schedules \
                        the code around them";
-            program.too_large = Some(why.into());
+            program.unschedulable = Some(why.into());
             return Ok(program);
         }
         if self.branches {
             let why = "a program with branches can be verified, but not scheduled: `gsr build` schedules its parts";
-            program.too_large = Some(why.into());
+            program.unschedulable = Some(why.into());
             return Ok(program);
         }
+        let (values, wide) = wide(&self.lines, &input, &output, &of);
         // the search holds values and operations in bytes and bits
-        let mut all: Vec<TermId> = input.0.iter().chain(&input.1).chain(&output.0).chain(&output.1).copied().collect();
-        all.extend(self.lines.iter().flat_map(|l| l.operands.iter().chain(&l.results)));
-        all.sort_unstable();
-        all.dedup();
-        if self.lines.len() > MAX_LINES || all.len() > MAX_VALUES {
+        if self.lines.len() > MAX_LINES || values.len() > MAX_VALUES {
             program.too_large = Some(format!(
-                "{} operations and {} values: more than {MAX_LINES} operations or {MAX_VALUES} values can be \
-                 verified, but not scheduled",
+                "{} operations and {} values: the search takes at most {MAX_LINES} operations and {MAX_VALUES} \
+                 values; `schedule_greedy` takes any number",
                 self.lines.len(),
-                all.len()
+                values.len()
             ));
+            program.wide = Some(Box::new(wide));
             return Ok(program);
         }
-        let mut values: Vec<TermId> = Vec::new();
-        let mut index = |terms: &[TermId]| {
-            let ids = terms.iter().map(|t| {
-                values.iter().position(|v| v == t).unwrap_or_else(|| {
-                    values.push(*t);
-                    values.len() - 1
-                }) as u8
-            });
-            ids.collect::<Vec<u8>>()
-        };
-        let input = (index(&input.0), index(&input.1));
-        let mut lines = Vec::with_capacity(self.lines.len());
-        for Parsed { operands, results, code, orders, .. } in &self.lines {
-            let (operands, results) = (index(operands), index(results));
-            let mut consumes: Vec<(u8, u8)> = Vec::new();
-            for &v in &operands {
-                let taken = operands.iter().filter(|&&o| o == v).count();
-                let left = results.iter().filter(|&&r| r == v).count();
-                if taken > left && consumes.iter().all(|c| c.0 != v) {
-                    consumes.push((v, (taken - left) as u8));
-                }
-            }
-            let repeatable = operands.is_empty() && results.len() == 1 && code.len() <= REPEAT_BYTES;
-            // a repeatable one is priced below, as a push of its value
-            let instructions = decode(code).map_or(code.len(), |d| d.main.len()).max(1) as u64;
-            lines.push(Line {
-                arrangements: orders.iter().map(|o| o.iter().map(|&i| operands[i]).collect()).collect(),
-                repeatable,
-                varops: BASE * instructions,
-                instructions,
-                code: code.clone(),
-                consumes,
-                operands,
-                results,
-            });
-        }
-        let output = (index(&output.0), index(&output.1));
-        let repeatable = |v: u8| lines.iter().any(|l| l.repeatable && l.results[0] == v);
-        program.repeatable = (0..values.len() as u8).map(repeatable).collect();
-        program.spans = values.iter().map(|&t| span(of[t as usize].most_bytes())).collect();
-        for line in lines.iter_mut().filter(|l| l.repeatable) {
-            line.varops = BASE + write(program.spans[line.results[0] as usize]);
-        }
-        (program.values, program.input, program.output, program.lines) = (values, input, output, lines);
+        let narrow = |items: &[u32]| items.iter().map(|&v| v as u8).collect::<Vec<u8>>();
+        program.input = (narrow(&wide.input.0), narrow(&wide.input.1));
+        program.output = (narrow(&wide.output.0), narrow(&wide.output.1));
+        program.lines = wide.lines.iter().map(Line::narrow).collect();
+        (program.repeatable, program.spans) = (wide.repeatable.clone(), wide.spans.clone());
+        program.values = values;
+        program.wide = Some(Box::new(wide));
         Ok(program)
     }
+}
+
+/// The terms of the values, in the order they are first named (inputs, operations, outputs), and the program with
+/// them as indices. `of` has the size of every term.
+fn wide(
+    parsed: &[Parsed],
+    input: &(Vec<TermId>, Vec<TermId>),
+    output: &(Vec<TermId>, Vec<TermId>),
+    of: &[Size],
+) -> (Vec<TermId>, Wide) {
+    let mut values: Vec<TermId> = Vec::new();
+    let mut known: HashMap<TermId, u32> = HashMap::new();
+    let mut index = |terms: &[TermId]| {
+        let ids = terms.iter().map(|&t| {
+            *known.entry(t).or_insert_with(|| {
+                values.push(t);
+                values.len() as u32 - 1
+            })
+        });
+        ids.collect::<Vec<u32>>()
+    };
+    let input = (index(&input.0), index(&input.1));
+    let mut lines = Vec::with_capacity(parsed.len());
+    for Parsed { operands, results, code, orders, .. } in parsed {
+        let (operands, results) = (index(operands), index(results));
+        let mut consumes: Vec<(u32, u32)> = Vec::new();
+        for &v in &operands {
+            let taken = operands.iter().filter(|&&o| o == v).count();
+            let left = results.iter().filter(|&&r| r == v).count();
+            if taken > left && consumes.iter().all(|c| c.0 != v) {
+                consumes.push((v, (taken - left) as u32));
+            }
+        }
+        let repeatable = operands.is_empty() && results.len() == 1 && code.len() <= REPEAT_BYTES;
+        // a repeatable one is priced below, as a push of its value
+        let instructions = decode(code).map_or(code.len(), |d| d.main.len()).max(1) as u64;
+        lines.push(Line {
+            arrangements: orders.iter().map(|o| o.iter().map(|&i| operands[i]).collect()).collect(),
+            repeatable,
+            varops: BASE * instructions,
+            instructions,
+            code: code.clone(),
+            consumes,
+            operands,
+            results,
+        });
+    }
+    let output = (index(&output.0), index(&output.1));
+    let mut repeatable = vec![false; values.len()];
+    for line in lines.iter().filter(|l| l.repeatable) {
+        repeatable[line.results[0] as usize] = true;
+    }
+    let spans: Vec<u64> = values.iter().map(|&t| span(of[t as usize].most_bytes())).collect();
+    for line in lines.iter_mut().filter(|l| l.repeatable) {
+        line.varops = BASE + write(spans[line.results[0] as usize]);
+    }
+    (values, Wide { input, output, lines, repeatable, spans })
 }
 
 pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
@@ -822,8 +876,9 @@ pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
 }
 
 /// Finds stack code for `program`, trying each beam width in `beams` with each of two rankings (in parallel) and
-/// keeping the smallest result, the first on a tie. Fails if the program is too large (128 operations, 250
-/// values), or if the result does not pass [`Program::verify`], which would be an error of this function.
+/// keeping the smallest result, the first on a tie. Fails if the program is too large for the search (128
+/// operations, 250 values: [`schedule_greedy`](crate::schedule_greedy) takes those), or if the result does not
+/// pass [`Program::verify`], which would be an error of this function.
 pub fn schedule(program: &Program, beams: &[usize]) -> Result<Scheduled, String> {
     schedule_for(program, beams, Cost::Bytes)
 }
@@ -843,7 +898,7 @@ pub(crate) fn schedule_charged(
     cost: Cost,
     substituted: u64,
 ) -> Result<(Scheduled, u64), String> {
-    if let Some(why) = &program.too_large {
+    if let Some(why) = program.unschedulable.as_ref().or(program.too_large.as_ref()) {
         return Err(why.clone());
     }
     let plain = program.plain();
@@ -896,15 +951,15 @@ pub(crate) fn schedule_charged(
     Ok((Scheduled { script, plain_bytes, tried, varops }, program.varops(&moves, substituted)))
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Move {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Move {
     /// An operation.
-    Line(u8),
+    Line(u32),
     /// An opcode that copies or moves items.
     Op(u8),
     /// `<d> OP_PICK`, `<d> OP_ROLL`.
-    Pick(u8),
-    Roll(u8),
+    Pick(u32),
+    Roll(u32),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -948,23 +1003,23 @@ impl Counts {
     }
 }
 
-const OP_TOALTSTACK: u8 = 0x6b;
-const OP_FROMALTSTACK: u8 = 0x6c;
-const OP_2DROP: u8 = 0x6d;
-const OP_2DUP: u8 = 0x6e;
-const OP_3DUP: u8 = 0x6f;
-const OP_2OVER: u8 = 0x70;
-const OP_2ROT: u8 = 0x71;
-const OP_2SWAP: u8 = 0x72;
-const OP_DROP: u8 = 0x75;
-const OP_DUP: u8 = 0x76;
-const OP_NIP: u8 = 0x77;
-const OP_OVER: u8 = 0x78;
+pub(crate) const OP_TOALTSTACK: u8 = 0x6b;
+pub(crate) const OP_FROMALTSTACK: u8 = 0x6c;
+pub(crate) const OP_2DROP: u8 = 0x6d;
+pub(crate) const OP_2DUP: u8 = 0x6e;
+pub(crate) const OP_3DUP: u8 = 0x6f;
+pub(crate) const OP_2OVER: u8 = 0x70;
+pub(crate) const OP_2ROT: u8 = 0x71;
+pub(crate) const OP_2SWAP: u8 = 0x72;
+pub(crate) const OP_DROP: u8 = 0x75;
+pub(crate) const OP_DUP: u8 = 0x76;
+pub(crate) const OP_NIP: u8 = 0x77;
+pub(crate) const OP_OVER: u8 = 0x78;
 const OP_PICK: u8 = 0x79;
 const OP_ROLL: u8 = 0x7a;
-const OP_ROT: u8 = 0x7b;
-const OP_SWAP: u8 = 0x7c;
-const OP_TUCK: u8 = 0x7d;
+pub(crate) const OP_ROT: u8 = 0x7b;
+pub(crate) const OP_SWAP: u8 = 0x7c;
+pub(crate) const OP_TUCK: u8 = 0x7d;
 
 /// Ranks are in twentieths of a byte.
 const UNIT: u32 = 20;
@@ -972,33 +1027,84 @@ const UNIT: u32 = 20;
 impl State {
     /// Applies a copy or a move.
     fn shuffle(&mut self, mv: Move) {
-        let stack = &mut self.stack;
-        let n = stack.len();
-        let copy = |stack: &mut Vec<u8>, depth: usize, count: usize| {
-            for _ in 0..count {
-                stack.push(stack[stack.len() - 1 - depth]);
-            }
-        };
-        match mv {
-            Move::Pick(d) => copy(stack, d as usize, 1),
-            Move::Roll(d) => stack[n - 1 - d as usize..].rotate_left(1),
-            Move::Op(OP_DUP) => copy(stack, 0, 1),
-            Move::Op(OP_OVER) => copy(stack, 1, 1),
-            Move::Op(OP_2DUP) => copy(stack, 1, 2),
-            Move::Op(OP_3DUP) => copy(stack, 2, 3),
-            Move::Op(OP_2OVER) => copy(stack, 3, 2),
-            Move::Op(OP_TUCK) => stack.insert(n - 2, stack[n - 1]),
-            Move::Op(OP_SWAP) => stack.swap(n - 1, n - 2),
-            Move::Op(OP_ROT) => stack[n - 3..].rotate_left(1),
-            Move::Op(OP_2SWAP) => stack[n - 4..].rotate_left(2),
-            Move::Op(OP_2ROT) => stack[n - 6..].rotate_left(2),
-            Move::Op(OP_DROP) => stack.truncate(n - 1),
-            Move::Op(OP_2DROP) => stack.truncate(n - 2),
-            Move::Op(OP_NIP) => drop(stack.remove(n - 2)),
-            Move::Op(OP_TOALTSTACK) => self.alt.push(stack.pop().expect("an item")),
-            Move::Op(OP_FROMALTSTACK) => stack.push(self.alt.pop().expect("an item")),
-            Move::Op(_) | Move::Line(_) => unreachable!("not a copy or a move"),
+        shuffle_items(&mut self.stack, &mut self.alt, mv);
+    }
+}
+
+/// Applies a copy or a move to a stack and an altstack of any items.
+pub(crate) fn shuffle_items<T: Copy>(stack: &mut Vec<T>, alt: &mut Vec<T>, mv: Move) {
+    let n = stack.len();
+    let copy = |stack: &mut Vec<T>, depth: usize, count: usize| {
+        for _ in 0..count {
+            stack.push(stack[stack.len() - 1 - depth]);
         }
+    };
+    match mv {
+        Move::Pick(d) => copy(stack, d as usize, 1),
+        Move::Roll(d) => stack[n - 1 - d as usize..].rotate_left(1),
+        Move::Op(OP_DUP) => copy(stack, 0, 1),
+        Move::Op(OP_OVER) => copy(stack, 1, 1),
+        Move::Op(OP_2DUP) => copy(stack, 1, 2),
+        Move::Op(OP_3DUP) => copy(stack, 2, 3),
+        Move::Op(OP_2OVER) => copy(stack, 3, 2),
+        Move::Op(OP_TUCK) => stack.insert(n - 2, stack[n - 1]),
+        Move::Op(OP_SWAP) => stack.swap(n - 1, n - 2),
+        Move::Op(OP_ROT) => stack[n - 3..].rotate_left(1),
+        Move::Op(OP_2SWAP) => stack[n - 4..].rotate_left(2),
+        Move::Op(OP_2ROT) => stack[n - 6..].rotate_left(2),
+        Move::Op(OP_DROP) => stack.truncate(n - 1),
+        Move::Op(OP_2DROP) => stack.truncate(n - 2),
+        Move::Op(OP_NIP) => drop(stack.remove(n - 2)),
+        Move::Op(OP_TOALTSTACK) => alt.push(stack.pop().expect("an item")),
+        Move::Op(OP_FROMALTSTACK) => stack.push(alt.pop().expect("an item")),
+        Move::Op(_) | Move::Line(_) => unreachable!("not a copy or a move"),
+    }
+}
+
+/// The varops of a copy or a move by BIP 440: `copied(depth)` is what writing the item `depth` below the top
+/// costs.
+pub(crate) fn shuffle_varops(mv: Move, copied: impl Fn(usize) -> u64) -> u64 {
+    let depth = BASE + write(DEPTH_SPAN) + read(DEPTH_SPAN);
+    BASE + match mv {
+        Move::Pick(d) => depth + copied(d as usize),
+        Move::Roll(d) => depth + shift(d as u64 + 1),
+        Move::Op(OP_DUP) => copied(0),
+        Move::Op(OP_OVER) => copied(1),
+        Move::Op(OP_2DUP) => copied(1) + copied(0),
+        Move::Op(OP_3DUP) => copied(2) + copied(1) + copied(0),
+        Move::Op(OP_2OVER) => copied(3) + copied(2),
+        Move::Op(OP_TUCK) => copied(0) + shift(2),
+        Move::Op(OP_SWAP | OP_NIP) => shift(2),
+        Move::Op(OP_ROT) => shift(3),
+        Move::Op(OP_2SWAP) => shift(4),
+        Move::Op(OP_2ROT) => shift(6),
+        Move::Op(OP_TOALTSTACK | OP_FROMALTSTACK) => shift(1),
+        Move::Op(_) | Move::Line(_) => 0,
+    }
+}
+
+/// The script of `moves`, with `code(i)` the instructions of operation `i`.
+pub(crate) fn emit<'a>(moves: &[Move], code: impl Fn(u32) -> &'a [u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &mv in moves {
+        match mv {
+            Move::Line(i) => out.extend(code(i)),
+            Move::Op(op) => out.push(op),
+            Move::Pick(d) | Move::Roll(d) => {
+                out.extend(minimal_push(d as u64));
+                out.push(if matches!(mv, Move::Pick(_)) { OP_PICK } else { OP_ROLL });
+            }
+        }
+    }
+    out
+}
+
+/// The bytes of a copy or a move.
+pub(crate) fn move_bytes(mv: Move) -> usize {
+    match mv {
+        Move::Pick(d) | Move::Roll(d) => minimal_push(d as u64).len() + 1,
+        Move::Op(_) => 1,
+        Move::Line(_) => unreachable!("not a copy or a move"),
     }
 }
 
@@ -1128,7 +1234,7 @@ impl Program {
             }
             let mut next = st.clone();
             self.run(&mut next, i);
-            out.push((line.code.len(), Move::Line(i as u8), next));
+            out.push((line.code.len(), Move::Line(i as u32), next));
         }
         let top = |count: usize| &stk[n - count..];
         let mut shuffle = |bytes: usize, mv: Move| {
@@ -1167,10 +1273,10 @@ impl Program {
         for d in 2..n.min(256) {
             let bytes = minimal_push(d as u64).len() + 1;
             if c.room(&[stk[n - 1 - d]]) {
-                shuffle(bytes, Move::Pick(d as u8));
+                shuffle(bytes, Move::Pick(d as u32));
             }
             if d > 2 {
-                shuffle(bytes, Move::Roll(d as u8));
+                shuffle(bytes, Move::Roll(d as u32));
             }
         }
     }
@@ -1179,24 +1285,9 @@ impl Program {
     /// schedule, and counts 300 for each instruction.
     fn price(&self, st: &State, mv: Move) -> u64 {
         let (stk, n) = (&st.stack, st.stack.len());
-        let copied = |depth: usize| write(self.spans[stk[n - 1 - depth] as usize]);
-        let depth = BASE + write(DEPTH_SPAN) + read(DEPTH_SPAN);
-        BASE + match mv {
-            Move::Line(i) => return self.lines[i as usize].varops,
-            Move::Pick(d) => depth + copied(d as usize),
-            Move::Roll(d) => depth + shift(d as u64 + 1),
-            Move::Op(OP_DUP) => copied(0),
-            Move::Op(OP_OVER) => copied(1),
-            Move::Op(OP_2DUP) => copied(1) + copied(0),
-            Move::Op(OP_3DUP) => copied(2) + copied(1) + copied(0),
-            Move::Op(OP_2OVER) => copied(3) + copied(2),
-            Move::Op(OP_TUCK) => copied(0) + shift(2),
-            Move::Op(OP_SWAP | OP_NIP) => shift(2),
-            Move::Op(OP_ROT) => shift(3),
-            Move::Op(OP_2SWAP) => shift(4),
-            Move::Op(OP_2ROT) => shift(6),
-            Move::Op(OP_TOALTSTACK | OP_FROMALTSTACK) => shift(1),
-            Move::Op(_) => 0,
+        match mv {
+            Move::Line(i) => self.lines[i as usize].varops,
+            _ => shuffle_varops(mv, |depth| write(self.spans[stk[n - 1 - depth] as usize])),
         }
     }
 
@@ -1211,7 +1302,7 @@ impl Program {
 
     /// The varops of the copies, moves and pushes of `moves` from the start, with `substituted` more for each of
     /// their instructions.
-    fn varops(&self, moves: &[Move], substituted: u64) -> u64 {
+    pub(crate) fn varops(&self, moves: &[Move], substituted: u64) -> u64 {
         let mut st = self.start();
         let mut total = 0;
         for &mv in moves {
@@ -1314,7 +1405,7 @@ impl Program {
 
     /// The schedule that runs the operations as written: each operand is fetched with a copy or a move, and the
     /// outputs are put in place at the end.
-    fn plain(&self) -> Vec<Move> {
+    pub(crate) fn plain(&self) -> Vec<Move> {
         let target = self.target();
         let mut st = self.start();
         let mut moves = Vec::new();
@@ -1339,7 +1430,7 @@ impl Program {
                 self.fetch(&mut st, &mut moves, v, placed, needed(i, v));
             }
             self.run(&mut st, i);
-            moves.push(Move::Line(i as u8));
+            moves.push(Move::Line(i as u32));
         }
         // everything onto the stack, then what is not wanted off it
         while !st.alt.is_empty() {
@@ -1374,7 +1465,7 @@ impl Program {
             shuffle(st, moves, Some(pick(n - 1 - at)));
         } else if let Some(line) = self.lines.iter().position(|l| l.repeatable && l.results[0] == v) {
             self.run(st, line);
-            moves.push(Move::Line(line as u8));
+            moves.push(Move::Line(line as u32));
         } else {
             unreachable!("the plain schedule takes a value from the altstack before it fetches it");
         }
@@ -1391,18 +1482,7 @@ impl Program {
     }
 
     fn code(&self, moves: &[Move]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for &mv in moves {
-            match mv {
-                Move::Line(i) => out.extend(&self.lines[i as usize].code),
-                Move::Op(op) => out.push(op),
-                Move::Pick(d) | Move::Roll(d) => {
-                    out.extend(minimal_push(d as u64));
-                    out.push(if matches!(mv, Move::Pick(_)) { OP_PICK } else { OP_ROLL });
-                }
-            }
-        }
-        out
+        emit(moves, |i| &self.lines[i as usize].code)
     }
 }
 
@@ -1415,21 +1495,21 @@ fn shuffle(st: &mut State, moves: &mut Vec<Move>, mv: Option<Move>) {
 }
 
 /// The move that copies the item `depth` below the top to the top.
-fn pick(depth: usize) -> Move {
+pub(crate) fn pick(depth: usize) -> Move {
     match depth {
         0 => Move::Op(OP_DUP),
         1 => Move::Op(OP_OVER),
-        d => Move::Pick(d as u8),
+        d => Move::Pick(d as u32),
     }
 }
 
 /// The move that brings the item `depth` below the top to the top; none for the top itself.
-fn roll(depth: usize) -> Option<Move> {
+pub(crate) fn roll(depth: usize) -> Option<Move> {
     match depth {
         0 => None,
         1 => Some(Move::Op(OP_SWAP)),
         2 => Some(Move::Op(OP_ROT)),
-        d => Some(Move::Roll(d as u8)),
+        d => Some(Move::Roll(d as u32)),
     }
 }
 

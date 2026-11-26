@@ -10,12 +10,13 @@
 //! `src/symbolic.rs`).
 
 mod evalscript;
+mod generated;
 
 use std::collections::HashMap;
 
 use evalscript::{each, Core, Random};
 use gsr::opcodes::Opcode;
-use gsr::{assemble, build, compress_for, info, schedule, Options, Program, Spend};
+use gsr::{assemble, build, compress_for, info, schedule, schedule_greedy, Cost, Options, Program, Spend};
 
 const OP_IF: u8 = 0x63;
 const OP_ELSE: u8 = 0x67;
@@ -575,6 +576,82 @@ fn a_leaf_built_for_varops_passes_and_runs_with_fewer() {
             verdict.varops
         });
         assert!(varops[1] <= varops[0], "{varops:?}");
+    }
+}
+
+/// A program compiled as a library without a scheduler does: the operations as written, each operand copied with
+/// `OP_PICK` while it is read again and moved with `OP_ROLL` at its last read, then the outputs moved to the top and
+/// everything below them dropped. For programs without the altstack, branches or `raw` lines.
+fn last_use(program: &str) -> Vec<u8> {
+    let lines: Vec<&str> = program.lines().map(|l| l.split('#').next().unwrap().trim()).collect();
+    let operations: Vec<(Vec<&str>, Vec<&str>, &str)> = lines
+        .iter()
+        .filter_map(|l| l.split_once('='))
+        .map(|(results, rest)| {
+            let (operands, code) = rest.split_once(':').expect("an operation");
+            (results.split_whitespace().map(bare).collect(), operands.split_whitespace().collect(), code)
+        })
+        .collect();
+    let (input, output) = (stacks(program, "in").0, stacks(program, "out").0);
+    let mut reads: HashMap<&str, usize> = HashMap::new();
+    for name in operations.iter().flat_map(|o| &o.1).chain(&output) {
+        *reads.entry(bare(name)).or_default() += 1;
+    }
+    let (mut stack, mut code): (Vec<&str>, Vec<u8>) = (input.into_iter().map(bare).collect(), Vec::new());
+    let mut fetch = |stack: &mut Vec<&'_ str>, name: &str, code: &mut Vec<u8>| {
+        let Some(at) = stack.iter().rposition(|n| *n == name) else {
+            // a number or data written in its place
+            code.extend(assemble(name).unwrap());
+            return;
+        };
+        let left = reads.get_mut(name).unwrap();
+        *left -= 1;
+        let depth = stack.len() - 1 - at;
+        code.extend(assemble(&format!("{depth} {}", if *left > 0 { "PICK" } else { "ROLL" })).unwrap());
+        if *left == 0 {
+            stack.remove(at);
+        }
+    };
+    for (results, operands, instructions) in &operations {
+        for name in operands {
+            fetch(&mut stack, name, &mut code);
+            stack.push(name);
+        }
+        code.extend(assemble(instructions).unwrap());
+        stack.truncate(stack.len() - operands.len());
+        stack.extend(results);
+    }
+    for name in &output {
+        fetch(&mut stack, bare(name), &mut code);
+        stack.push(bare(name));
+    }
+    for _ in output.len()..stack.len() {
+        code.extend(assemble(&format!("{} ROLL DROP", output.len())).unwrap());
+    }
+    code
+}
+
+/// The greedy scheduler's scripts for generated programs of about 1,000 operations compute them: on values they
+/// leave what the operations run as written leave, and built for varops they run with no more varops.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn greedy_scripts_compute_long_programs() {
+    let core = Core::new();
+    for text in [generated::verifier(1000), generated::merkle(250), generated::mix(333)] {
+        let program = Program::parse(&text).unwrap();
+        assert!(program.operations() > 900 && !program.searchable());
+        let plain = last_use(&text);
+        let found = [Cost::Bytes, Cost::Varops].map(|cost| schedule_greedy(&program, cost).unwrap().script);
+        let mut random = Random::new(text.len() as u64);
+        for _ in 0..3 {
+            let items = inputs(&text, &mut random);
+            let wanted = core.run(&plain, &items).expect("the plain script runs");
+            for script in &found {
+                assert_eq!(core.run(script, &items).as_ref(), Ok(&wanted));
+            }
+            let varops = [&plain, &found[1]].map(|script| core.varops(script, &items).expect("it runs"));
+            assert!(varops[1] <= varops[0], "{varops:?}");
+        }
     }
 }
 

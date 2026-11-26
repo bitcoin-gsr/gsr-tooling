@@ -6,7 +6,8 @@ stack code: it chooses the order of the operations and the copies and moves betw
 What it writes is checked by running it on the named inputs (`Program::verify`), independently of the search.
 The scheduler keeps the grouping of concatenations as written; only the check knows that it does not matter.
 
-It schedules straight-line code, without loops or branches; the check also takes branches.
+It schedules straight-line code, without loops or branches; the check also takes branches. A program of more
+than 128 operations or 250 values goes to a [greedy scheduler](#programs-of-any-length) instead of the search.
 [`gsr build`](build.md) adds constants, functions, branches and loops on top and builds a whole leaf from one
 source. The objective is the fewest bytes, or with `--cost varops` the fewest [varops](#varops) for the copies and
 moves. Every program is also read for the [sizes](#sizes) of its values, which finds opcodes that cannot pass.
@@ -110,7 +111,8 @@ not checked.
 
 `gsr schedule` returns only scripts that pass. `gsr schedule --verify script.hex program` checks any script, for
 example one written by hand, against a program. A script with macros is unrolled first, and a program that is
-only verified may be of any size (the search takes at most 128 operations and 250 values). So a whole script
+only verified may be of any size (the search takes at most 128 operations and 250 values, the greedy scheduler
+any number). So a whole script
 can be checked against a generated program that writes its loops out, whatever macros the script uses for
 them.
 
@@ -243,6 +245,61 @@ against 163 bytes piece by piece and 167 bytes by hand, and take half a minute.
 
 Bytes are the size before `gsr compress`. A piece that repeats should be scheduled once and reused, with the same
 stack layout before and after each repetition, so that the repetitions are identical and become one macro.
+
+## Programs of any length
+
+A program of more than 128 operations or 250 values is scheduled by a greedy scheduler (`schedule_greedy`),
+which takes any length in about linear time: 100,000 operations in under a second, the check of the result
+included. `gsr schedule --greedy` uses it for a smaller program too, to compare it with the search. The summary
+has the same fields; `tried` is empty.
+
+- **Trees.** An operation whose one result is read once, by one operation, and is no output runs right before
+  that operation, so that its result lands where the operand goes (the treegraphs of Park et al., 2011). Every
+  other operation is the root of a tree. Where the result is the first operand and the other operands come later
+  in the order written than the tree would start, the operation is a root of its own: a Merkle path, whose node
+  is the first operand of the next level, would otherwise be one tree that waits for every position.
+- **Constants.** A tree that reads only constants (a push of more than 2 bytes, or what is computed from such
+  pushes) runs where its value is first read. A constant of at most 2 bytes is pushed wherever it is read.
+- **Order.** The trees run forward over the stack, in three orders: as written; as written, but first a tree
+  that takes the last copy of one of the top four items; and the tree whose first four operands are cheapest to
+  bring to the top (the greedy of SuperStack, Albert et al., 2024). The last two look only at the readers of the
+  top four items and at the first two trees in the order written, a bounded number of trees a step.
+- **Fetches.** Each operand is copied while other operations still read it and moved at its last read:
+  `OP_DUP`, `OP_OVER` or `<d> OP_PICK`, `OP_SWAP`, `OP_ROT` or `<d> OP_ROLL`, in the arrangement of the operands
+  that costs least. Runs that one opcode does become that opcode: `OVER OVER` is `2DUP`, `2 PICK 2 PICK 2 PICK`
+  is `3DUP`, `3 PICK 3 PICK` is `2OVER`, `SWAP OVER` is `TUCK`, `3 ROLL 3 ROLL` is `2SWAP`, `5 ROLL 5 ROLL` is
+  `2ROT`, `SWAP DROP` is `NIP`.
+- **Dead values** are dropped when they are one of the top two items, the others at the end.
+- **The altstack.** An input there is taken off when a tree reads it; the outputs for it are put there at the
+  end. Nothing else is parked there.
+- **The end.** The longest part of the outputs that is in order on the stack stays; the rest is fetched.
+
+Each order runs for both costs, and the cheapest of the six schedules and the plain one, by the cost asked for,
+is kept and checked with `Program::verify`. `plain_bytes` is the size of the plain schedule: the operations as
+written, each operand copied while it is read again and moved at its last read, the outputs put in place at the
+end. The greedy result is never worse by the cost asked for.
+
+On the thirteen small programs of the tests and of these pages, together, the greedy scripts take 135 bytes,
+the search 112 and the plain schedule 166; a Merkle level 12, 10 and 18. A permutation of five inputs into eight
+outputs, without operations, takes 14 bytes against the search's 8. On generated programs, by bytes:
+
+| Program | Operations | Plain | Greedy | Most items |
+|---|---|---|---|---|
+| A Merkle path, the position read at each level | 100,000 | 325,001 | 300,001 | 25,003 |
+| Rounds that each read the rounds 1, 3 and 7 back and a key | 99,999 | 366,656 | 366,654 | 10 |
+| One value read by 40,000 operations, each with a constant | 120,000 | 442,106 | 282,398 | 4 |
+| The three in one program | 100,001 | 353,364 | 308,994 | 8,343 |
+
+At 1,000 and 10,000 operations the ratios are the same. The scheduling of the 100,000 operations took 0.1 to 0.4
+seconds and reading the program 0.35 to 0.7; by varops the greedy saves 12% to 73% of the plain schedule's,
+except on the rounds (0.3%). The rounds are where it is weakest: the search finds 50 bytes for six of them,
+the greedy 58 and the plain schedule 59, as the search keeps the key and the last value where `2OVER` and
+`3DUP` reach them.
+
+Not done: an improvement window by window with the search, from the greedy result; the weight of the spend as the
+objective; values parked on the altstack; a copy and a later drop instead of a deep move where that costs fewer
+varops; branches and `raw` lines in a large program (`gsr build` schedules the code around them in pieces the
+search takes).
 
 ## Varops
 

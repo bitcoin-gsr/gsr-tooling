@@ -238,3 +238,43 @@ fn asm_takes_numbers_of_any_size() {
     let out = gsr(&["asm"], b"18446744073709563904 18446744073709551615");
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "0900300000000000000108ffffffffffffffff\n");
 }
+
+/// A program above the limits of the search (128 operations) is scheduled by the greedy scheduler.
+#[test]
+fn schedule_takes_programs_of_any_length() {
+    let mut program = String::from("in prefix n0\nout prefix n65\n");
+    for i in 0..65 {
+        program += &format!("a{i} = prefix n{i} : CAT\nn{} = a{i} : SHA256\n", i + 1);
+    }
+    let out = gsr(&["schedule"], program.as_bytes());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let summary = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        summary.contains("\"operations\": 130, \"plain_bytes\": 262") && summary.contains("\"tried\": {}"),
+        "{summary}"
+    );
+    let dir = std::env::temp_dir().join(format!("gsr-cli-greedy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.hex");
+    std::fs::write(&script, out.stdout).unwrap();
+    let out = gsr(&["schedule", "--verify", script.to_str().unwrap()], program.as_bytes());
+    assert!(out.status.success() && String::from_utf8(out.stderr).unwrap().contains("\"verified\": true"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--greedy` schedules a small program as a large one is, to compare with the search.
+#[test]
+fn schedule_greedy_on_request() {
+    let program = b"in node sibling pos | root\nout parent pos2 | root\nbit = pos : 2 MOD\n\
+                    pair = node sibling bit : ROLL CAT\nparent = pair : SHA256\npos2 = pos : 1 RSHIFT\n";
+    let out = gsr(&["schedule", "--asm", "--greedy"], program);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "ROT ROT 2 PICK 2 MOD ROLL CAT SHA256 SWAP 1 RSHIFT\n");
+    let summary = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        summary.contains("\"bytes\": 12, \"operations\": 4, \"plain_bytes\": 18, ")
+            && summary.contains("\"tried\": {}")
+    );
+    let out = gsr(&["schedule", "--asm"], program);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "DUP TOALTSTACK 2 MOD ROLL CAT SHA256 FROMALTSTACK 1 RSHIFT\n");
+    assert!(!gsr(&["schedule", "--greedy", "--beam", "50"], program).status.success());
+}

@@ -7,7 +7,7 @@ a command line tool and a library.
 | Command | What it does | In full |
 |---|---|---|
 | [`gsr build`](#gsr-build-a-leaf-from-source) | A whole leaf from one source with constants, functions, branches and loops | [docs/build.md](docs/build.md) |
-| [`gsr schedule`](#gsr-schedule-stack-code-for-named-values) | Stack code of few bytes for straight-line code over named values; verifies and traces scripts | [docs/stack-scheduling.md](docs/stack-scheduling.md) |
+| [`gsr schedule`](#gsr-schedule-stack-code-for-named-values) | Stack code of few bytes for straight-line code over named values, of any length; verifies and traces scripts | [docs/stack-scheduling.md](docs/stack-scheduling.md) |
 | [`--sizes`](#sizes-of-values) | The size of every value, and opcodes that cannot pass | [docs/stack-scheduling.md](docs/stack-scheduling.md#sizes) |
 | [`gsr asm`](#gsr-asm-a-script-from-text) | The script of instructions written as text | |
 | [`gsr check`](#gsr-check-errors-warnings-and-lints) | Consensus errors, policy warnings and lints, without executing | |
@@ -188,6 +188,7 @@ pos2      = pos              : 1 RSHIFT
 | `gsr schedule piece.txt --verify hand.hex --trace` | Lists that script, right or wrong: a value the program does not name shows as its term, `RSHIFT(pos, 2)` |
 | `gsr schedule piece.txt --beam 5000` | Searches wider than the default `300,1000,3000` |
 | `gsr schedule piece.txt --cost varops` | The fewest varops for the copies and moves, not the fewest bytes, for a spend its varops limit |
+| `gsr schedule piece.txt --greedy` | The greedy scheduler instead of the search: `ROT ROT 2 PICK 2 MOD ROLL CAT SHA256 SWAP 1 RSHIFT`, 12 bytes |
 
 The summary: `{"bytes": 10, "operations": 4, "plain_bytes": 18, "varops": 2202, "tried": {"300": 10, "1000": 10,
 "3000": 10}}`. `plain_bytes` is the size without a search, every operand fetched with `OP_PICK` or `OP_ROLL`;
@@ -215,7 +216,9 @@ gsr: the script leaves the stack [parent RSHIFT(pos, 2)], not [parent pos2]
 The check runs the script on the named inputs as terms. A script passes if it leaves exactly the outputs and
 applies exactly the program's opcodes to the same operands; macros are unrolled first. A program that is only
 verified may be of any size and may hold branches (`if value`, `else`, `end`, then `name = a else b`) and `raw`
-lines; the search takes at most 128 operations and neither branches nor `raw` lines. To change a script by hand:
+lines; the search takes at most 128 operations and 250 values, and a larger program goes to a greedy scheduler
+that takes any length (100,000 operations in under a second, about 20% longer than the search on small
+programs); neither takes branches or `raw` lines. To change a script by hand:
 write it with `--asm`, edit the text, turn it into hex with [`gsr asm`](#gsr-asm-a-script-from-text) and check
 it with `--verify`. [docs/stack-scheduling.md](docs/stack-scheduling.md) has the format, the check and the
 search in full.

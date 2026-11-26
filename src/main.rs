@@ -8,8 +8,8 @@ use std::time::Instant;
 use clap::{Parser, Subcommand, ValueEnum};
 use gsr::{
     anchor, anchor_auto, attribute, build, check, compress_for, disasm, expand_source, info, lower_bounds,
-    near_duplicates, schedule_for, unroll, Attribution, Cost, LabelledRange, NearDuplicate, Options, Program, Report,
-    Severity, Spend, Start, DEFAULT_BEAMS,
+    near_duplicates, schedule_for, schedule_greedy, unroll, Attribution, Cost, LabelledRange, NearDuplicate, Options,
+    Program, Report, Severity, Spend, Start, DEFAULT_BEAMS,
 };
 
 /// `--cost`.
@@ -146,7 +146,8 @@ enum Command {
     /// operations, `results = operands : instructions`, written as disasm lists them. Chooses their order and the
     /// copies and moves between them, and checks the result by running it on the named inputs. Writes the script,
     /// and a JSON summary to stderr. With --verify, checks a script against the program instead. With --trace,
-    /// writes the script as a listing with the named stack after every instruction.
+    /// writes the script as a listing with the named stack after every instruction. A program of more than 128
+    /// operations or 250 values is scheduled by the greedy scheduler instead of the search.
     Schedule {
         /// The program (default: stdin)
         input: Option<PathBuf>,
@@ -172,6 +173,9 @@ enum Command {
         /// Write every named value with its size (`32 bytes`, `a number below 256`), instead of searching
         #[arg(long, conflicts_with_all = ["asm", "trace", "verify"])]
         sizes: bool,
+        /// Schedule with the greedy scheduler, as a program above the limits of the search is, instead of searching
+        #[arg(long, conflicts_with = "beam")]
+        greedy: bool,
     },
     /// Build a whole leaf from source with constants, functions, branches and loops, checked against the source
     ///
@@ -569,7 +573,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 print!("{}", near_text(&found));
             }
         }
-        Command::Schedule { input, output, asm, beam, cost, verify, trace, sizes } => {
+        Command::Schedule { input, output, asm, beam, cost, verify, trace, sizes, greedy } => {
             let program = Program::parse(&read_text(&input)?)?;
             if sizes {
                 write_text(&output, &sizes_text(&program))?;
@@ -585,7 +589,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             let t0 = Instant::now();
-            let found = schedule_for(&program, if beam.is_empty() { &DEFAULT_BEAMS } else { &beam }, cost.into())?;
+            let found = match greedy || !program.searchable() {
+                true => schedule_greedy(&program, cost.into())?,
+                false => schedule_for(&program, if beam.is_empty() { &DEFAULT_BEAMS } else { &beam }, cost.into())?,
+            };
             if trace {
                 write_text(&output, &program.trace(&found.script)?)?;
             } else if asm {

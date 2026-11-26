@@ -5,8 +5,8 @@
 //! - [`compress`], [`unroll`], [`info`], [`lower_bounds`]: macro compression and its measures;
 //! - [`anchor`]: bottom-anchored stack addressing, a rewrite that makes deep reads repeat so they compress;
 //! - [`schedule`]: stack code for straight-line code over named values ([`Program`]), checked by running it on
-//!   terms, with the sizes of the values followed through the opcodes ([`Program::sizes`]); [`assemble`]: the
-//!   script of instructions written as text;
+//!   terms, with the sizes of the values followed through the opcodes ([`Program::sizes`]); [`schedule_greedy`]
+//!   for programs of any length; [`assemble`]: the script of instructions written as text;
 //! - [`build()`]: a whole leaf from one source with constants, functions, branches and loops, scheduled, compressed and
 //!   verified against the source;
 //! - [`disasm`]: a readable listing; [`attribute`]: a compressed script's bytes by labelled part of its source;
@@ -42,6 +42,7 @@ mod check;
 mod disasm;
 mod expr;
 mod grammar;
+mod greedy;
 mod irr;
 mod near;
 pub mod opcodes;
@@ -68,6 +69,7 @@ pub use check::{check, Decoding, Diagnostic, Report, Rule, Severity};
 pub use disasm::{disasm, instruction_text};
 pub use grammar::Start;
 use grammar::{encode, evaluate, from_script, in_declaration_order, Grammar};
+pub use greedy::schedule_greedy;
 pub use near::{near_duplicates, NearDuplicate, Varying};
 pub use schedule::{schedule, schedule_for, Cost, Program, Scheduled, DEFAULT_BEAMS};
 use script::{decode, Token};
