@@ -144,7 +144,7 @@ enum Command {
         #[arg(long, conflicts_with_all = ["asm", "trace", "verify"])]
         sizes: bool,
     },
-    /// Build a whole leaf from source with constants, functions and loops, checked against the source
+    /// Build a whole leaf from source with constants, functions, branches and loops, checked against the source
     ///
     /// Schedules the code, joins and compresses it, verifies the script against the expanded source and runs
     /// `check` on it. docs/build.md has the language.
@@ -154,7 +154,7 @@ enum Command {
         /// Output file (default: stdout)
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// The value of a `param` of the source: a number or 0x hex
+        /// The value of a `param` of the source: a number, 0x hex or "text"
         #[arg(long, value_name = "NAME=VALUE")]
         param: Vec<String>,
         /// The source is a part of a leaf: any stacks before and after, and `check` errors do not fail the build
