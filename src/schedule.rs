@@ -337,7 +337,7 @@ impl Program {
 }
 
 #[derive(Default)]
-struct Parser {
+pub(crate) struct Parser {
     terms: Terms,
     env: HashMap<String, TermId>,
     input: Option<(Vec<TermId>, Vec<TermId>)>,
@@ -365,6 +365,9 @@ struct Parser {
     declared_out: Vec<(String, String)>,
     /// The line of each opcode applied, by opcode and operands.
     applied_at: HashMap<(u8, Vec<TermId>), usize>,
+    /// What each line number stands for in messages, where it is not a line of text: the calls of a
+    /// [`ProgramBuilder`](crate::ProgramBuilder).
+    pub(crate) labels: Vec<String>,
 }
 
 /// A size declared for a value: `name:size`.
@@ -412,7 +415,12 @@ struct Parsed {
     orders: Vec<Vec<usize>>,
 }
 
-fn name_ok(name: &str) -> bool {
+/// The name of a number or `0x…` written as an operand: `_240`, `_x0102`.
+pub(crate) fn literal_name(word: &str) -> String {
+    format!("_{}", word.strip_prefix('0').filter(|r| r.starts_with('x')).unwrap_or(word))
+}
+
+pub(crate) fn name_ok(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
@@ -454,22 +462,7 @@ impl Parser {
             if self.input.is_some() || !self.lines.is_empty() {
                 return Err("`in` comes once, before the operations".into());
             }
-            // a name that comes twice is one value, there twice
-            let mut side = |names: Vec<String>| {
-                let terms = names.into_iter().map(|n| {
-                    let t = self.terms.intern(Term::Input(n.clone()));
-                    self.named.push((n.clone(), t));
-                    self.env.insert(n, t);
-                    t
-                });
-                terms.collect::<Vec<_>>()
-            };
-            let sides = (side(stack), side(alt));
-            self.input = Some(sides);
-            for (name, size) in sizes {
-                self.declare(&name, &size, number, true)?;
-            }
-            return Ok(());
+            return self.inputs(stack, alt, sizes, number);
         }
         if word == "raw" && rest.contains('=') {
             self.closed = None;
@@ -502,13 +495,7 @@ impl Parser {
             if values.len() != results.len() || values.is_empty() || !none.is_empty() {
                 return Err("expected `results = operands : instructions`, or `name = value`".into());
             }
-            for (name, t) in results.into_iter().zip(values) {
-                self.bind(&name, t)?;
-            }
-            for (name, size) in sizes {
-                self.declare(&name, &size, number, false)?;
-            }
-            return Ok(());
+            return self.alias(&results, sizes, &values, number);
         };
         let (names, none2) = layout(&self.literals(operands, number)?)?;
         if !none.is_empty() || !none2.is_empty() {
@@ -516,7 +503,61 @@ impl Parser {
         }
         let operands = names.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
         let operands = operands.collect::<Result<Vec<_>, _>>()?;
-        let code = assemble(tokens)?;
+        self.operation(&results, sizes, operands, assemble(tokens)?, number)
+    }
+
+    /// `in`: the inputs on the stack and the altstack, bottom to top, and the sizes declared for them. A name
+    /// that comes twice is one value, there twice.
+    pub(crate) fn inputs(
+        &mut self,
+        stack: Vec<String>,
+        alt: Vec<String>,
+        sizes: Vec<(String, String)>,
+        number: usize,
+    ) -> Result<(), String> {
+        let mut side = |names: Vec<String>| {
+            let terms = names.into_iter().map(|n| {
+                let t = self.terms.intern(Term::Input(n.clone()));
+                self.named.push((n.clone(), t));
+                self.env.insert(n, t);
+                t
+            });
+            terms.collect::<Vec<_>>()
+        };
+        let sides = (side(stack), side(alt));
+        self.input = Some(sides);
+        for (name, size) in sizes {
+            self.declare(&name, &size, number, true)?;
+        }
+        Ok(())
+    }
+
+    /// `a b = c d`: other names for values, with the sizes declared for them, which are checked.
+    pub(crate) fn alias(
+        &mut self,
+        names: &[String],
+        sizes: Vec<(String, String)>,
+        values: &[TermId],
+        number: usize,
+    ) -> Result<(), String> {
+        for (name, &t) in names.iter().zip(values) {
+            self.bind(name, t)?;
+        }
+        for (name, size) in sizes {
+            self.declare(&name, &size, number, false)?;
+        }
+        Ok(())
+    }
+
+    /// `results = operands : instructions`, with the operands as values and the instructions as code.
+    pub(crate) fn operation(
+        &mut self,
+        results: &[String],
+        sizes: Vec<(String, String)>,
+        operands: Vec<TermId>,
+        code: Vec<u8>,
+        number: usize,
+    ) -> Result<(), String> {
         if code.is_empty() {
             return Err("no instructions".into());
         }
@@ -570,13 +611,41 @@ impl Parser {
                 names.push(word.to_string());
                 continue;
             }
-            let name = format!("_{}", word.strip_prefix('0').filter(|r| r.starts_with('x')).unwrap_or(word));
+            let name = literal_name(word);
             if !self.env.contains_key(&name) {
                 self.line(&format!("{name} = : {word}"), number)?;
             }
             names.push(name);
         }
         Ok(names.join(" "))
+    }
+
+    /// Gives the value of `from` the name `to` instead, everywhere it was given: for a name that the program did
+    /// not choose.
+    pub(crate) fn rename(&mut self, from: &str, to: &str) {
+        let t = self.env.remove(from).expect("a name of the program");
+        self.env.insert(to.to_string(), t);
+        for (name, _) in self.named.iter_mut().filter(|(name, _)| name == from) {
+            *name = to.to_string();
+        }
+        for d in self.declared.iter_mut().filter(|d| d.name == from) {
+            d.name = to.to_string();
+        }
+    }
+
+    /// Values that are meant to go unused: `drop`.
+    pub(crate) fn unused(&mut self, values: &[TermId]) {
+        self.dropped.extend(values);
+    }
+
+    /// `out`: the names on the stack and the altstack at the end, looked up when the program is finished.
+    pub(crate) fn outputs(&mut self, stack: Vec<String>, alt: Vec<String>, number: usize) {
+        self.output = Some((stack, alt, number));
+    }
+
+    /// The value a name has, if any.
+    pub(crate) fn value_of(&self, name: &str) -> Option<TermId> {
+        self.env.get(name).copied()
     }
 
     fn bind(&mut self, name: &str, t: TermId) -> Result<(), String> {
@@ -700,7 +769,11 @@ impl Parser {
     }
 
     /// The items `code` leaves when run on `operands` alone, and what it applies.
-    fn run(&mut self, code: &[u8], operands: Vec<TermId>) -> Result<(Vec<TermId>, BTreeSet<Application>), String> {
+    pub(crate) fn run(
+        &mut self,
+        code: &[u8],
+        operands: Vec<TermId>,
+    ) -> Result<(Vec<TermId>, BTreeSet<Application>), String> {
         let mut m = Machine::new(&mut self.terms, operands, Vec::new());
         m.guard = self.guard.clone();
         m.run(code).map_err(|e| format!("{e} (an operation reaches only its operands)"))?;
@@ -710,15 +783,17 @@ impl Parser {
         Ok((m.stack, m.applied))
     }
 
-    fn finish(mut self) -> Result<Program, String> {
+    pub(crate) fn finish(mut self) -> Result<Program, String> {
         if !self.open.is_empty() {
             return Err("`if` without `end`".into());
         }
+        let labels = std::mem::take(&mut self.labels);
+        let place = |number: usize| labels.get(number).cloned().unwrap_or_else(|| format!("line {number}"));
         let input = self.input.take().unwrap_or_default();
         let (out_stack, out_alt, out_line) = self.output.take().ok_or("no `out` line")?;
         let side = |names: &[String]| {
             let terms = names.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
-            terms.collect::<Result<Vec<_>, _>>().map_err(|e| format!("line {out_line}: {e}"))
+            terms.collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", place(out_line)))
         };
         let output = (side(&out_stack)?, side(&out_alt)?);
         // every result is used, so no operation is left out
@@ -727,14 +802,15 @@ impl Parser {
         read.extend(self.lines.iter().flat_map(|l| l.operands.iter().copied()));
         let used = |t: TermId| read.contains(&t);
         if let Some((_, name, number)) = self.merged.iter().find(|m| !used(m.0)) {
-            return Err(format!("line {number}: {name} is never used"));
+            return Err(format!("{}: {name} is never used", place(*number)));
         }
         for line in &self.lines {
             if let Some(&t) = line.results.iter().find(|&&t| !line.operands.contains(&t) && !used(t)) {
                 let name = self.named.iter().find(|(_, v)| *v == t).map(|(n, _)| n.as_str());
                 let (name, number) = (name.unwrap_or("a result"), line.number);
                 return Err(format!(
-                    "line {number}: {name} is never used; list it in `out`, or say `drop {name}` if that is meant"
+                    "{}: {name} is never used; list it in `out`, or say `drop {name}` if that is meant",
+                    place(number)
                 ));
             }
         }
@@ -759,23 +835,25 @@ impl Parser {
         };
         // the sizes: no opcode that cannot pass, and every value of the size declared for it
         for (name, size) in std::mem::take(&mut self.declared_out) {
-            let term = self.env.get(&name).copied().ok_or(format!("line {out_line}: {name} is not defined"))?;
-            let size = Size::parse(&size).map_err(|e| format!("line {out_line}: {e}"))?;
+            let term = self.env.get(&name).copied().ok_or(format!("{}: {name} is not defined", place(out_line)))?;
+            let size = Size::parse(&size).map_err(|e| format!("{}: {e}", place(out_line)))?;
             self.declared.push(Declared { name, term, text: String::new(), size, line: out_line, given: false });
         }
         let mut given: HashMap<TermId, Size> = HashMap::new();
         for d in self.declared.iter().filter(|d| d.given) {
             let size = match given.get(&d.term) {
-                Some(other) => other
-                    .meet(&d.size)
-                    .ok_or(format!("line {}: {} has another size than was declared for it before", d.line, d.name))?,
+                Some(other) => other.meet(&d.size).ok_or(format!(
+                    "{}: {} has another size than was declared for it before",
+                    place(d.line),
+                    d.name
+                ))?,
                 None => d.size.clone(),
             };
             given.insert(d.term, size);
         }
         let name = |t: TermId| program.terms.show(t, &program.names);
         let located = |w: Wrong| match self.applied_at.get(&w.at) {
-            Some(line) => format!("line {line}: {}", w.message),
+            Some(&line) => format!("{}: {}", place(line), w.message),
             None => w.message,
         };
         let of = sizes(&program.terms, &given, &program.applications, &name).map_err(located)?;
@@ -783,7 +861,7 @@ impl Parser {
             let size = &of[d.term as usize];
             if !size.within(&d.size) {
                 let (line, name, size, declared) = (d.line, &d.name, size.show(), d.size.show());
-                return Err(format!("line {line}: {name} is {size}, not {declared} as declared"));
+                return Err(format!("{}: {name} is {size}, not {declared} as declared", place(line)));
             }
         }
         // a given size that the rules establish by themselves is not one to take on trust

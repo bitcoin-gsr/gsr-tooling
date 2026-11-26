@@ -60,6 +60,26 @@ What an operation computes is found by running its instructions on terms. So not
 - operations that compute the same give one value, which is then copied;
 - an operation without operands of at most 2 bytes (a small constant) is run again where a copy would cost more.
 
+## From Rust
+
+A generator in Rust records a program instead of writing its text: `Program::builder()` gives a
+`ProgramBuilder`, whose calls are the lines of the text. `input` and `alt_input` declare the inputs, with their
+sizes taken as given; `apply("ROLL CAT", &[node, sibling, bit])` runs instructions on values and returns what
+they leave (`.one()`, or `.take::<2>()` for `SIZE`), `apply_code` the same with the instructions as bytes and
+`apply_sized` with sizes on the results; `literal("240")` is a number or data pushed; `name` gives a value a name,
+`size` declares one that is checked, `drop` marks results meant to go unused, and `output` and `alt_output` give
+the stacks at the end. `finish` returns the `Program`, and `to_text` the program as text, which `Program::parse`
+reads as the same program: the same sizes, the same checks, the same scripts; `gsr schedule --verify` and
+`--trace` take it.
+
+Each call goes through the parser's own code for its kind of line, with the names and values already taken
+apart, so the two cannot read a program differently. A value the program does not name is called `_v1`, `_v2`
+and so on, and a literal `_240` or `_x0102`, as in the text; a name given to the builder may not begin with `_`.
+An error names the call (`operation 2 (CAT): …`, `the size of parent: …`) where the parser names a line, and
+after one the builder returns it for every call. Branches and `raw` lines are not recorded: the builder is for
+straight-line code. A program of 10,000 operations is recorded in about a tenth of a second, about twice the
+time of reading its text.
+
 ## The check
 
 `Program::verify(script)` runs the script on the inputs as terms. Copies and moves are executed exactly; every

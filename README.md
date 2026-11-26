@@ -461,6 +461,24 @@ let listing = program.trace(&found.script)?;                  // the named stack
 let sizes = program.sizes();                                  // (name, size) of every value; given() as well
 let script = gsr::assemble("TUCK CAT SHA256 SWAP")?;          // text to script
 
+// the same from Rust, without text: a generator records operations over values
+let mut b = gsr::Program::builder();
+let node = b.input("node", Some("32"))?;                      // on the stack, bottom to top in the order declared
+let sibling = b.input("sibling", Some("32"))?;
+let pos = b.input("pos", Some("<256"))?;
+let root = b.alt_input("root", Some("32"))?;                  // on the altstack
+let bit = b.apply("2 MOD", &[pos])?.one()?;                   // instructions as the text writes them
+let pair = b.apply("ROLL CAT", &[node, sibling, bit])?.one()?;
+let parent = b.apply("SHA256", &[pair])?.one()?;
+let pos2 = b.apply("1 RSHIFT", &[pos])?.one()?;
+b.name(parent, "parent")?;                                    // optional names, for messages and listings
+b.output(&[parent, pos2]);
+b.alt_output(&[root]);
+let text = b.to_text();                                       // the program as text, for `gsr schedule --verify`
+let program = b.finish()?;                                    // the program `Program::parse(&text)` reads
+let found = gsr::schedule(&program, &gsr::DEFAULT_BEAMS)?;
+assert_eq!(found.text(), "DUP TOALTSTACK 2 MOD ROLL CAT SHA256 FROMALTSTACK 1 RSHIFT");
+
 // checks
 let report = gsr::check(&built.script);
 assert_eq!(report.count(gsr::Severity::Error), 0);

@@ -6,7 +6,8 @@
 //! - [`anchor`]: bottom-anchored stack addressing, a rewrite that makes deep reads repeat so they compress;
 //! - [`schedule`]: stack code for straight-line code over named values ([`Program`]), checked by running it on
 //!   terms, with the sizes of the values followed through the opcodes ([`Program::sizes`]); [`schedule_greedy`]
-//!   for programs of any length; [`assemble`]: the script of instructions written as text;
+//!   for programs of any length; [`ProgramBuilder`] to record a program from Rust instead of writing its text;
+//!   [`assemble`]: the script of instructions written as text;
 //! - [`build()`]: a whole leaf from one source with constants, functions, branches and loops, scheduled, compressed and
 //!   verified against the source;
 //! - [`disasm`]: a readable listing; [`attribute`]: a compressed script's bytes by labelled part of its source;
@@ -38,6 +39,7 @@ mod anchor;
 mod attribute;
 mod bound;
 mod build;
+mod builder;
 mod check;
 mod disasm;
 mod expr;
@@ -66,6 +68,7 @@ use std::fmt;
 pub use anchor::{anchor, anchor_auto, Anchored, Tried, CANDIDATE_MIN_DEPTHS};
 pub use attribute::{attribute, Attribution, LabelBytes, LabelledRange};
 pub use build::{build, expand_source, Block, Built, Options};
+pub use builder::{ProgramBuilder, Results, Value};
 pub use check::{check, Decoding, Diagnostic, Report, Rule, Severity};
 pub use disasm::{disasm, instruction_text};
 pub use grammar::Start;
