@@ -21,7 +21,9 @@ implemented by [jmoik/bitcoin `gsr`](https://github.com/jmoik/bitcoin/tree/gsr) 
 - **Stack scheduling** (`gsr schedule`): turns straight-line code over named values (`c = a b : CAT SHA256`) into
   stack code of few bytes, choosing the order of the operations and the copies and moves between them. The result
   is checked by running it on the named inputs as terms, independently of the search; the same check verifies
-  hand-written code against a program. See [docs/stack-scheduling.md](docs/stack-scheduling.md).
+  hand-written code against a program. A program is also read for the sizes of its values (`leaf:116`,
+  `pos:<256`), by the length rules of the interpreter: a value of another size than declared and an opcode that
+  cannot pass are errors. See [docs/stack-scheduling.md](docs/stack-scheduling.md).
 - **Building a leaf** (`gsr build`): one source text with constants, functions, branches and loops with a fixed
   number of rounds, over the programs of `gsr schedule`. One call schedules the code, joins and compresses it (the rounds of
   a loop become one macro), verifies the script against the source and runs `gsr check` on it: a Merkle path of
@@ -51,6 +53,7 @@ gsr attribute out.hex --plain script.hex --labels ranges.txt   # bytes per label
 gsr near-duplicates anchored.hex        # repeats that differ in a pushed number, by estimated saving
 gsr schedule piece.txt --asm            # stack code for named straight-line code; --verify s.hex checks a script
 gsr schedule piece.txt --trace          # the same as a listing, with the named stack after every instruction
+gsr schedule piece.txt --sizes          # every named value with its size: bytes, or the range of a number
 gsr asm piece.asm -o piece.hex          # the script of instructions as text: the inverse of schedule --asm
 gsr build leaf.gsr --param KEY=0x… -o leaf.hex   # a whole leaf from source, verified and checked; --trace lists it
 ```

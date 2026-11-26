@@ -140,6 +140,9 @@ enum Command {
         /// Write a listing: each instruction with the stack after it, by the program's names
         #[arg(long, conflicts_with = "asm")]
         trace: bool,
+        /// Write every named value with its size (`32 bytes`, `a number below 256`), instead of searching
+        #[arg(long, conflicts_with_all = ["asm", "trace", "verify"])]
+        sizes: bool,
     },
     /// Build a whole leaf from source with constants, functions and loops, checked against the source
     ///
@@ -520,8 +523,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 print!("{}", near_text(&found));
             }
         }
-        Command::Schedule { input, output, asm, beam, verify, trace } => {
+        Command::Schedule { input, output, asm, beam, verify, trace, sizes } => {
             let program = Program::parse(&read_text(&input)?)?;
+            if sizes {
+                write_text(&output, &sizes_text(&program))?;
+                return Ok(ExitCode::SUCCESS);
+            }
             if let Some(script) = verify {
                 let script = read_script(&Some(script))?;
                 if trace {
@@ -616,6 +623,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Every named value of `program` with its size, one per line.
+fn sizes_text(program: &Program) -> String {
+    let width = program.sizes().iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    program.sizes().iter().map(|(name, size)| format!("{name:width$}  {size}\n")).collect()
 }
 
 fn main() -> ExitCode {

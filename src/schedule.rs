@@ -19,6 +19,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::disasm::instruction_text;
 use crate::script::{decode, minimal_push, Token};
+use crate::sizes::{sizes, Size, Wrong};
 use crate::symbolic::{
     assemble, listed, settle, Application, Block, Guard, Machine, Term, TermId, Terms, OP_CAT, OP_IF, RAW,
 };
@@ -74,6 +75,10 @@ pub struct Program {
     repeatable: Vec<bool>,
     /// The raw instructions of the program.
     blocks: Vec<Block>,
+    /// Every name with the size of its value, in words.
+    sizes: Vec<(String, String)>,
+    /// The sizes declared for inputs that no rule of the program establishes, as written.
+    given: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -125,6 +130,18 @@ impl Program {
     /// The number of operations.
     pub fn operations(&self) -> usize {
         self.operations
+    }
+
+    /// Every name with the size of its value in words (`32 bytes`, `a number below 256`), in the order the
+    /// program names them. A size holds in every run that passes, if the inputs have the sizes declared for them.
+    pub fn sizes(&self) -> &[(String, String)] {
+        &self.sizes
+    }
+
+    /// The sizes declared for inputs (`leaf:116`) that are taken as given: no rule of the program establishes
+    /// them, so whoever provides the input must.
+    pub fn given(&self) -> &[String] {
+        &self.given
     }
 
     /// Checks that `script`, run on the program's inputs, leaves exactly its outputs and applies exactly the
@@ -221,6 +238,39 @@ struct Parser {
     named: Vec<(String, TermId)>,
     branches: bool,
     blocks: Vec<Block>,
+    /// The sizes the program declares.
+    declared: Vec<Declared>,
+    /// Those of `out`, whose names are looked up at the end.
+    declared_out: Vec<(String, String)>,
+    /// The line of each opcode applied, by opcode and operands.
+    applied_at: HashMap<(u8, Vec<TermId>), usize>,
+}
+
+/// A size declared for a value: `name:size`.
+struct Declared {
+    name: String,
+    term: TermId,
+    /// As written.
+    text: String,
+    size: Size,
+    line: usize,
+    /// Taken as given, not checked: the size of an input, or of what raw instructions or `OP_TX` leave.
+    given: bool,
+}
+
+/// `names` without the sizes declared in it, and those: each name with its size as written.
+fn sized(names: &str) -> (String, Vec<(String, String)>) {
+    let (mut plain, mut sizes) = (Vec::new(), Vec::new());
+    for word in names.split_whitespace() {
+        match word.split_once(':') {
+            Some((name, size)) if word != "|" => {
+                plain.push(name);
+                sizes.push((name.to_string(), size.to_string()));
+            }
+            _ => plain.push(word),
+        }
+    }
+    (plain.join(" "), sizes)
 }
 
 /// An `if` of a program: its condition, the names before it and, once `else` came, the names of its first side.
@@ -271,11 +321,13 @@ impl Parser {
     fn line(&mut self, line: &str, number: usize) -> Result<(), String> {
         let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         if !line.contains('=') && matches!(word.trim_end_matches(':'), "in" | "out") {
-            let (stack, alt) = layout(rest)?;
+            let (rest, sizes) = sized(rest);
+            let (stack, alt) = layout(&rest)?;
             if word.starts_with("out") {
                 if self.output.replace((stack, alt, number)).is_some() {
                     return Err("a second `out`".into());
                 }
+                self.declared_out = sizes;
                 return Ok(());
             }
             if self.input.is_some() || !self.lines.is_empty() {
@@ -293,6 +345,9 @@ impl Parser {
             };
             let sides = (side(stack), side(alt));
             self.input = Some(sides);
+            for (name, size) in sizes {
+                self.declare(&name, &size, number, true)?;
+            }
             return Ok(());
         }
         if word == "raw" && rest.contains('=') {
@@ -301,7 +356,7 @@ impl Parser {
         }
         if !line.contains('=') && matches!(word, "if" | "else" | "end") {
             self.closed = None;
-            return self.branch(word, rest.trim());
+            return self.branch(word, rest.trim(), number);
         }
         if let Some((result, sides)) = line.split_once('=').filter(|(_, s)| s.contains(" else ") && !s.contains(':')) {
             return self.merge(result.trim(), sides, number);
@@ -317,7 +372,8 @@ impl Parser {
             return Ok(());
         }
         let (results, rest) = line.split_once('=').ok_or("expected `results = operands : instructions`")?;
-        let (results, none) = layout(results)?;
+        let (results, sizes) = sized(results);
+        let (results, none) = layout(&results)?;
         let Some((operands, tokens)) = rest.split_once(':') else {
             // `a = b`: another name for a value
             let values = rest.split_whitespace().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
@@ -327,6 +383,9 @@ impl Parser {
             }
             for (name, t) in results.into_iter().zip(values) {
                 self.bind(&name, t)?;
+            }
+            for (name, size) in sizes {
+                self.declare(&name, &size, number, false)?;
             }
             return Ok(());
         };
@@ -349,6 +408,14 @@ impl Parser {
         }
         for (name, &t) in results.iter().zip(&left) {
             self.bind(name, t)?;
+        }
+        // the size of what `OP_TX` leaves is not known here: it is taken as declared
+        for (name, size) in sizes {
+            let given = matches!(self.env.get(&name).map(|&t| self.terms.get(t)), Some(Term::App { op: 0xbf, .. }));
+            self.declare(&name, &size, number, given)?;
+        }
+        for a in &applied {
+            self.applied_at.entry((a.0, a.1.clone())).or_insert(number);
         }
         // an operation that computes nothing new only gives values more names
         let known = |t: &TermId| {
@@ -381,13 +448,22 @@ impl Parser {
         Ok(())
     }
 
+    /// `name:size`: the value has this size, which is checked unless it is `given`.
+    fn declare(&mut self, name: &str, size: &str, line: usize, given: bool) -> Result<(), String> {
+        let term = self.env.get(name).copied().ok_or(format!("{name} is not defined"))?;
+        let declared = Declared { name: name.into(), term, text: size.into(), size: Size::parse(size)?, line, given };
+        self.declared.push(declared);
+        Ok(())
+    }
+
     /// `raw results = operands : instructions`: instructions that are not run on terms. They are taken to compute
     /// the results from the operands, whatever they hold.
     fn raw(&mut self, line: &str, number: usize) -> Result<(), String> {
         let expected = "expected `raw results = operands : instructions`";
         let (results, rest) = line.split_once('=').ok_or(expected)?;
         let (operands, tokens) = rest.split_once(':').ok_or(expected)?;
-        let ((results, none), (names, none2)) = (layout(results)?, layout(operands)?);
+        let (results, sizes) = sized(results);
+        let ((results, none), (names, none2)) = (layout(&results)?, layout(operands)?);
         if !none.is_empty() || !none2.is_empty() {
             return Err("operations take from and leave on the stack, not the altstack".into());
         }
@@ -412,6 +488,10 @@ impl Parser {
         for (name, &t) in results.iter().zip(&made) {
             self.bind(name, t)?;
         }
+        // what raw instructions leave is as the line says
+        for (name, size) in sizes {
+            self.declare(&name, &size, number, true)?;
+        }
         let mut guard = self.guard.clone();
         guard.sort_unstable();
         guard.dedup();
@@ -422,10 +502,11 @@ impl Parser {
     }
 
     /// `if cond`, `else` and `end`. What a side names is gone at its end.
-    fn branch(&mut self, word: &str, rest: &str) -> Result<(), String> {
+    fn branch(&mut self, word: &str, rest: &str, number: usize) -> Result<(), String> {
         match word {
             "if" => {
                 let cond = self.env.get(rest).copied().ok_or(format!("{rest} is not defined"))?;
+                self.applied_at.entry((OP_IF, vec![cond])).or_insert(number);
                 let mut guard = self.guard.clone();
                 guard.sort_unstable();
                 guard.dedup();
@@ -463,11 +544,15 @@ impl Parser {
             names.get(n.trim()).copied().ok_or(format!("{} is not defined on that side", n.trim()))
         };
         let (then, other) = (value(closed.then.as_ref().expect("ended"), then)?, value(&closed.other, other)?);
+        let (name, size) = name.split_once(':').map_or((name, None), |(name, size)| (name, Some(size)));
         if !name_ok(name) {
             return Err(format!("{name} is not a name"));
         }
         let t = self.terms.select(closed.cond, then, other);
         self.bind(name, t)?;
+        if let Some(size) = size {
+            self.declare(name, size, number, false)?;
+        }
         self.read.extend([then, other]);
         if then != other {
             self.merged.push((t, name.to_string(), number));
@@ -536,7 +621,51 @@ impl Parser {
             applications: settle(self.applications),
             repeatable: Vec::new(),
             blocks: self.blocks.clone(),
+            sizes: Vec::new(),
+            given: Vec::new(),
         };
+        // the sizes: no opcode that cannot pass, and every value of the size declared for it
+        for (name, size) in std::mem::take(&mut self.declared_out) {
+            let term = self.env.get(&name).copied().ok_or(format!("line {out_line}: {name} is not defined"))?;
+            let size = Size::parse(&size).map_err(|e| format!("line {out_line}: {e}"))?;
+            self.declared.push(Declared { name, term, text: String::new(), size, line: out_line, given: false });
+        }
+        let mut given: HashMap<TermId, Size> = HashMap::new();
+        for d in self.declared.iter().filter(|d| d.given) {
+            let size = match given.get(&d.term) {
+                Some(other) => other
+                    .meet(&d.size)
+                    .ok_or(format!("line {}: {} has another size than was declared for it before", d.line, d.name))?,
+                None => d.size.clone(),
+            };
+            given.insert(d.term, size);
+        }
+        let name = |t: TermId| program.terms.show(t, &program.names);
+        let located = |w: Wrong| match self.applied_at.get(&w.at) {
+            Some(line) => format!("line {line}: {}", w.message),
+            None => w.message,
+        };
+        let of = sizes(&program.terms, &given, &program.applications, &name).map_err(located)?;
+        for d in self.declared.iter().filter(|d| !d.given) {
+            let size = &of[d.term as usize];
+            if !size.within(&d.size) {
+                let (line, name, size, declared) = (d.line, &d.name, size.show(), d.size.show());
+                return Err(format!("line {line}: {name} is {size}, not {declared} as declared"));
+            }
+        }
+        // a given size that the rules establish by themselves is not one to take on trust
+        let alone = sizes(&program.terms, &HashMap::new(), &program.applications, &name).ok();
+        let mut on_trust = Vec::new();
+        for d in self.declared.iter().filter(|d| d.given) {
+            let entry = format!("{}:{}", d.name, d.text);
+            if !alone.as_ref().is_some_and(|of| of[d.term as usize].within(&d.size)) && !on_trust.contains(&entry) {
+                on_trust.push(entry);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let named = self.named.iter().filter(|(name, _)| seen.insert(name.as_str()));
+        let shown: Vec<(String, String)> = named.map(|(name, t)| (name.clone(), of[*t as usize].show())).collect();
+        (program.sizes, program.given) = (shown, on_trust);
         if !self.blocks.is_empty() {
             let why = "a program with raw instructions can be verified, but not scheduled: `gsr build` schedules \
                        the code around them";

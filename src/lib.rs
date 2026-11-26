@@ -5,7 +5,8 @@
 //! - [`compress`], [`unroll`], [`info`], [`lower_bounds`]: macro compression and its measures;
 //! - [`anchor`]: bottom-anchored stack addressing, a rewrite that makes deep reads repeat so they compress;
 //! - [`schedule`]: stack code for straight-line code over named values ([`Program`]), checked by running it on
-//!   terms; [`assemble`]: the script of instructions written as text;
+//!   terms, with the sizes of the values followed through the opcodes ([`Program::sizes`]); [`assemble`]: the
+//!   script of instructions written as text;
 //! - [`build()`]: a whole leaf from one source with constants, functions, branches and loops, scheduled, compressed and
 //!   verified against the source;
 //! - [`disasm`]: a readable listing; [`attribute`]: a compressed script's bytes by labelled part of its source;
@@ -46,6 +47,7 @@ mod order;
 mod parse;
 mod schedule;
 mod script;
+mod sizes;
 mod suffix;
 mod symbolic;
 

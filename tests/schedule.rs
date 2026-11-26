@@ -395,3 +395,101 @@ fn verifies_raw_instructions() {
     let e = Program::parse(&twice).err().unwrap();
     assert_eq!(e, "line 5: the same raw instructions take or leave another number of items");
 }
+
+#[test]
+fn follows_sizes() {
+    let error = |text: &str| Program::parse(text).err().unwrap();
+    let sizes = |text: &str| {
+        let program = Program::parse(text).unwrap();
+        program.sizes().iter().map(|(name, size)| format!("{name}: {size}")).collect::<Vec<_>>().join("; ")
+    };
+    // from the opcodes and the sizes given for the inputs
+    let level = "
+in  node:32 sibling:32 pos:<256 | root:32
+out parent pos2 | root
+bit       = pos              : 2 MOD
+pair      = node sibling bit : ROLL CAT
+parent:32 = pair             : SHA256
+pos2      = pos              : 1 RSHIFT
+";
+    assert_eq!(
+        sizes(level),
+        "node: 32 bytes; sibling: 32 bytes; pos: a number below 256; root: 32 bytes; bit: 0 or 1; pair: 64 bytes; \
+         parent: 32 bytes; pos2: 0 to 1 bytes, as a number at most 127"
+    );
+    assert_eq!(Program::parse(level).unwrap().given(), ["node:32", "sibling:32", "pos:<256", "root:32"]);
+    // a declared size is checked
+    assert_eq!(error("in t:64\nout zero\nzero:32 = t : DUP XOR"), "line 3: zero is 64 bytes, not 32 bytes as declared");
+    assert_eq!(
+        error("in a:8 b:8\nout h:20\np = a b : MUL\nh = p : 3 LSHIFT 20 LEFT"),
+        "line 2: h is 1 to 17 bytes, as a number at most 2722258935367507707411848954274792865800, not 20 bytes as \
+         declared"
+    );
+    assert!(error("in x:3x\nout x").starts_with("line 1: 3x is not a size: "));
+    // from the rules: a length that is checked is known, and not taken as given
+    let checked = "
+in  x:32 sig
+out ok:32 sig
+x n   = x   : SIZE
+      = n   : 32 EQUALVERIFY
+sig m = sig : SIZE
+      = m   : 64 EQUALVERIFY
+ok    = x   : INVERT
+";
+    assert_eq!(sizes(checked), "x: 32 bytes; sig: 64 bytes; n: the number 32; m: the number 64; ok: 32 bytes");
+    assert!(Program::parse(checked).unwrap().given().is_empty());
+    let bounded = "
+in  a b:<1000
+out q:<10 r:<7 s:<1070
+= a : 70 LESSTHAN VERIFY
+q = a   : 7 DIV
+r = a   : 7 MOD
+s = a b : ADD
+";
+    assert!(sizes(bounded).starts_with("a: of any length, as a number at most 69; b: a number below 1000; q: "));
+    // a bound on the number is not one on the length: OP_AND leaves an item as long as its longer operand
+    assert_eq!(
+        error("in x\nout y\n= x : 256 LESSTHAN VERIFY\ny:..1 = x : 1 AND"),
+        "line 4: y is 1 byte or more, as a number at most 1, not 0 to 1 bytes as declared"
+    );
+    // an opcode that cannot pass
+    assert_eq!(
+        error("in a b\nout ok\nh = a : SHA256\nk = b : HASH160\nok = h k : EQUAL"),
+        "line 5: EQUAL is never true: h is 32 bytes and k is 20 bytes"
+    );
+    assert_eq!(
+        error("in a x:32\nout x\nh = a : HASH160\n= h x : EQUALVERIFY"),
+        "line 4: EQUALVERIFY always fails: x is 32 bytes and h is 20 bytes"
+    );
+    assert_eq!(
+        error("in a:<5\nout d\nd = a : 9 SUB"),
+        "line 3: SUB always fails: 9 is 1 byte and a is a number below 5"
+    );
+    // a zero that is not empty is no condition
+    let swapped = "in node sibling pos\nout l r\nbit = pos : 1 AND\nif bit\n  l r = sibling node\nelse\n  l r = node \
+                   sibling\nend\nl = l else l\nr = r else r";
+    assert_eq!(
+        error(swapped),
+        "line 4: the condition bit is never empty: it is 1 byte or more, as a number at most 1. OP_IF takes the \
+         empty item as false and fails on zero bytes; `0NOTEQUAL` turns them into it"
+    );
+    assert!(Program::parse(&swapped.replace("1 AND", "2 MOD")).is_ok());
+    assert_eq!(
+        error("in a b\nout c\nh = a : SHA256\nif h\nelse\nend\nc = b"),
+        "line 4: the condition h is never empty: it is 32 bytes. OP_IF takes the empty item as false and fails on \
+         zero bytes; `0NOTEQUAL` turns them into it"
+    );
+    // what raw instructions leave is as declared, and a merged value has the size of either side
+    let raw = "
+in  sample a:20 b:32
+out m:20..32
+raw ok:<2 = sample : DUP 0 GREATERTHAN IF 12289 LESSTHAN ENDIF
+if ok
+else
+end
+m = a else b
+";
+    assert_eq!(sizes(raw), "sample: of any length; a: 20 bytes; b: 32 bytes; ok: 0 or 1; m: 20 to 32 bytes");
+    // `ok` is 0 or 1 wherever the `if` passes: that is not taken as given
+    assert_eq!(Program::parse(raw).unwrap().given(), ["a:20", "b:32"]);
+}

@@ -41,7 +41,8 @@ ok = node ROOT : EQUAL
 - In a loop, a name bound before the loop carries its new value to the next round and past the loop. A name first
   bound inside the loop is gone after each round. Loops nest; only a loop at the top level takes an array.
 - `if value:` with an optional `else:` at the same indentation. The value must be 1 or empty (tapscript fails
-  the script on anything else). After the branch a name has the value of the side that ran, if both sides bind
+  the script on anything else). A comparison, `2 MOD` or `0NOTEQUAL` gives that; `1 AND` does not (it leaves
+  `0x00`), and the build refuses it. After the branch a name has the value of the side that ran, if both sides bind
   it or it was bound before; a name that only one side binds is gone. A rule in a side holds only where the
   side runs. A swap that depends on a bit is `if bit:` with `l, r = r, l` inside: it becomes `IF SWAP ENDIF`.
 

@@ -51,11 +51,13 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
   names is gone after it; a name of before the loop that the body rebinds carries its value to the next round
   and past the loop. Loops go inside loops, branches and functions; only a loop at the top level takes an array.
 - **Branches.** `if value:` runs its body where the value is 1 and the body of an `else:` at the same indentation
-  where it is empty (anything else fails the script: the rule of tapscript). A name that both sides bind, or
+  where it is empty (anything else fails the script: the rule of tapscript). A low bit is `pos : 2 MOD`, not
+  `pos : 1 AND`, which leaves `0x00` and not the empty item; the build refuses such a condition. A name that both sides bind, or
   that was bound before, has the value of the side that ran; a name only one side binds is gone after the
   branch. A rule in a side holds only where that side runs.
 
   ```
+  bit  = pos : 2 MOD
   l, r = sibling, node
   if bit:
       l, r = r, l          # compiles to IF SWAP ENDIF

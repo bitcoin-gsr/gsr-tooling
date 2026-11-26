@@ -8,7 +8,8 @@ The scheduler keeps the grouping of concatenations as written; only the check kn
 
 It schedules straight-line code, without loops or branches; the check also takes branches.
 [`gsr build`](build.md) adds constants, functions, branches and loops on top and builds a whole leaf from one
-source. Bytes are the only objective; varops are not counted.
+source. Bytes are the only objective; varops are not counted. Every program is also read for the
+[sizes](#sizes) of its values, which finds opcodes that cannot pass.
 
 ## Programs
 
@@ -37,6 +38,8 @@ pos2   = pos              : 1 RSHIFT
 - Every result must be used, by an operation or as an output, so that no operation is left out. `drop name`
   says that a result is meant to go unused; the code then drops it.
 - `name = value` gives a value another name.
+- `name:size` where a value is named declares its [size](#sizes): `leaf:116` is 116 bytes, `tag:..8` at most 8,
+  `pos:<256` a number below 256. On `in` a size is taken as given; anywhere else it is checked.
 - `if value`, `else` and `end`, each on a line of its own, make a branch: the operations of the first side run
   where the value is true, those of the second where it is not. What a side names is gone at `end`. Right after
   it, `name = a else b` names the value that is `a` of the first side or `b` of the second. A program with
@@ -133,6 +136,75 @@ The check does not cover:
 - the varops a spend pays, which depend on the schedule (`OP_ROLL` pays for the items it moves);
 - the limits on the number of stack items and on their total size, which the copies count towards;
 - which instruction a failing input fails at.
+
+## Sizes
+
+Terms say which opcodes a value comes from, not how long it is: `zero = t : DUP XOR` verifies whether `t` has 32
+bytes or 64. So every program is also read for the size of each value: its length in bytes and, as a number, its
+range. `gsr schedule --sizes` lists them.
+
+```
+in  node:32 sibling:32 pos:<256 | root:32
+out parent pos2 | root
+bit       = pos              : 2 MOD
+pair      = node sibling bit : ROLL CAT
+parent:32 = pair             : SHA256
+pos2      = pos              : 1 RSHIFT
+```
+
+```
+node     32 bytes
+sibling  32 bytes
+pos      a number below 256
+root     32 bytes
+bit      0 or 1
+pair     64 bytes
+parent   32 bytes
+pos2     0 to 1 bytes, as a number at most 127
+```
+
+A size is written after the name, where the name is given its value:
+
+| | |
+|---|---|
+| `x:32` | 32 bytes |
+| `x:16..32`, `x:..32`, `x:16..` | 16 to 32 bytes, at most 32, at least 16 |
+| `x:<256`, `x:<2^64` | a number below the bound, in its shortest encoding (0 is the empty item) |
+
+Where the sizes come from:
+
+- **The opcodes**, as the interpreter of Tapleaf 0xC2 runs them. Numbers are unsigned and little-endian, of any
+  length, and may end in zero bytes. Arithmetic (`OP_ADD`, `OP_MUL`, `OP_MOD`, `OP_MIN`, `OP_SIZE`, …) and the
+  comparisons leave the shortest encoding, where 0 is the empty item. `OP_AND`, `OP_OR` and `OP_XOR` leave an item
+  as long as their longer operand, `OP_INVERT` and `OP_RSHIFT` keep zero bytes, and `OP_LSHIFT` adds the bytes of
+  the shift whatever the value: `1 OP_LSHIFT` on `0x01` is `0x0200`. Hashes leave 20 or 32 bytes, `OP_CAT` the
+  sum, and `OP_SUBSTR`, `OP_LEFT` and `OP_RIGHT` what is there, never failing on a range.
+- **`in`**: a size on a name of `in` is taken as given. So is one on the results of a `raw` line and of
+  `OP_TX`, whose results are not followed.
+- **The rules**. A size holds in every run that passes, so an opcode that only passes on some values says
+  something about them: after `OP_EQUALVERIFY` both operands are of one size, after
+  `OP_SIZE 32 OP_EQUALVERIFY` the item has 32 bytes, after `256 OP_LESSTHAN OP_VERIFY` the number is below 256,
+  the condition of a branch is empty or 1, and what `OP_SUB` takes away is not the larger. Only rules outside
+  of branches count.
+
+What is reported, with the line:
+
+- a value that is not of the size declared for it: `zero is 64 bytes, not 32 bytes as declared`. The declared
+  size must hold for every value the analysis allows, so an input may need a size for a result to have one;
+- an opcode that cannot pass, or an `OP_EQUAL` that is never true: `EQUALVERIFY always fails: h is 20 bytes and
+  x is 32 bytes`;
+- a condition that `OP_IF` rejects on one side. `bit = pos : 1 AND` is `0x00` for an even `pos`, not the empty
+  item, and `OP_IF` fails on it: write `pos : 2 MOD` or `pos : 1 AND 0NOTEQUAL`. (`OP_PICK` and `OP_ROLL` take
+  any encoding of their index.)
+
+`Program::given` lists the sizes of `in` that no rule establishes: whoever provides those inputs must see to
+them. A size of the witness that the script does not check is only safe where something else fixes it: a hash
+of the item that is compared with a committed value, for one.
+
+A number that takes more than 128 bytes is known by its length only. The sizes do not cover the total size of
+the stack, and they say nothing of two values together (that two items add up to 64 bytes, say). A bound on the
+number is not one on the length: an input below 256 may still be `0x0500`, unless it is declared `<256` or its
+`OP_SIZE` is checked.
 
 ## The search
 

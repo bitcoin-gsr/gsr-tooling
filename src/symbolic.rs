@@ -75,7 +75,8 @@ pub(crate) fn listed(code: &[u8]) -> String {
 
 /// Opcodes that leave 0 or 1: `OP_EQUAL`, `OP_NOT`, `OP_0NOTEQUAL`, `OP_BOOLAND`, `OP_BOOLOR`, the numeric
 /// comparisons, `OP_WITHIN`, `OP_CHECKSIG`, `OP_CHECKSIGFROMSTACK`.
-const BOOLEAN: [u8; 14] = [0x87, 0x91, 0x92, 0x9a, 0x9b, 0x9c, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa5, 0xac, 0xcc];
+pub(crate) const BOOLEAN: [u8; 14] =
+    [0x87, 0x91, 0x92, 0x9a, 0x9b, 0x9c, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa5, 0xac, 0xcc];
 
 /// The most items a computed `OP_PICK` or `OP_ROLL` index may reach.
 const MAX_WINDOW: u64 = 16;
@@ -104,6 +105,11 @@ impl Terms {
 
     pub(crate) fn get(&self, id: TermId) -> &Term {
         &self.terms[id as usize]
+    }
+
+    /// How many terms there are: the ids below it. A term has a higher id than the terms it is made of.
+    pub(crate) fn len(&self) -> usize {
+        self.terms.len()
     }
 
     /// `then` where `cond` is true, else `other`.
