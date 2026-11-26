@@ -13,7 +13,7 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
 
 | # | Item | Asked for by | Needs |
 |---|---|---|---|
-| 1 | Running on values, against consensus | tree exit | |
+| 1 | Running on values, against consensus | tree exit, Groth16 | |
 | 2 | A front end that is checked | | 1 |
 | 3 | An independent review of the check | | |
 | 4 | Expressions, slices, `require` and `OP_TX` fields by name | vault, signatures, tree exit, Falcon | |
@@ -21,12 +21,12 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
 | 6 | `gsr mutate` | tree exit | |
 | 7 | Source maps and a size table | signatures, vault, tree exit | |
 | 8 | Static resource bounds | | |
-| 9 | Types with sizes and ranges | signatures, tree exit, Falcon | |
-| 10 | Branches, declared calls, and joins that are checked | signatures, vault, tree exit, Falcon, STARK | |
+| 9 | Types with sizes and ranges | signatures, tree exit, Falcon, Groth16 | |
+| 10 | Branches, declared calls, and joins that are checked | signatures, vault, tree exit, Falcon, STARK, Groth16 | |
 | 11 | Invariants and derived values | tree exit | |
 | 12 | Witness layout as an artifact | | |
-| 13 | Stack layouts chosen by the tool | signatures, tree exit, Falcon, STARK | |
-| 14 | The weight of the spend as the objective | Falcon, signatures, tree exit | 9 |
+| 13 | Stack layouts chosen by the tool | signatures, tree exit, Falcon, STARK, Groth16 | |
+| 14 | The weight of the spend as the objective | Falcon, signatures, tree exit, Groth16 | 9 |
 | 15 | A search that does not depend on how the source is written | tree exit, vault, signatures, Falcon | |
 | 16 | More of loops | signatures, Falcon | |
 | 17 | Readable data in listings | tree exit | |
@@ -96,7 +96,8 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
    sizes, and the build names the sizes of `in` that nothing checks. Open: the sizes of what `OP_TX` leaves
    (item 4); dropping checks that cannot fail; the operand sizes for varops (item 14); rules inside branches;
    what two values have together (two parts that add up to 64 bytes); a size for the items of the altstack that
-   a `raw` line uses. The padding that `OP_MUL` drops shows as a range (`0 to 16 bytes`) where a length is
+   a `raw` line uses; a least value (`x:>=P`), so that an `OP_SUB` is shown never to go below zero, which the
+   check, being symbolic, cannot see. The padding that `OP_MUL` drops shows as a range (`0 to 16 bytes`) where a length is
    declared: the one bug in a hand-written verifier rejected 1 in 65,536 valid signatures.
 10. **Branches, declared calls, and joins that are checked.** Done: `if c: … else: …` in `gsr build` and in the
     check (`OP_IF`), with sides that end in one stack layout; loops inside loops and branches; a conditional swap
@@ -108,7 +109,11 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     encoding (`NOTIF 3 ROLL ENDIF` for two pairs, 48 bytes on one script); a branch whose first side is empty
     (`if not c:`), which now takes a line that does nothing; a `raw` line that leaves its operands in place
     (`15 SWAP SUB PICK` reads 16 items and had to rename them all), and an `OP_PICK` whose index is computed;
-    a cut in long code that keeps the names bound before it (`repeat 1:` hides them). Every user cut their script at each branch and joined the pieces with raw
+    a cut in long code that keeps the names bound before it (`repeat 1:` hides them). For programs scheduled
+    one by one: a check that each ends as the next begins (`gsr schedule --chain a.txt b.txt`; the one bug of a
+    rewrite passed `--verify` and failed when run, a piece that kept 14 items too many), and long code improved
+    window by window from a script given (`--start code.hex --improve`), which a user built around the tool
+    and which lifts the limit of 128 operations. Every user cut their script at each branch and joined the pieces with raw
     opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
     the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
     branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`
@@ -140,6 +145,15 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
       77,858 bytes against 51,483 by hand, with 37 kB of fetches between pieces;
     - a search over the layouts at every cut, scored at a small beam and refined at a large one (by hand, with
       scripts around the tool: 15 bytes on a script of 943), with an `out` whose order is left open;
+    - pieces that compute the same get the same code: two steps of a verifier that end alike, scheduled
+      apart, shared little, and with one code for both their bytes went from 586 to 338 (118 WU); a schedule
+      cheaper on its own made the spend heavier after `gsr compress`. `gsr build` does this for the rounds of
+      loops; `gsr schedule` knows one piece only;
+    - what lies unread below a piece (20 to 78 items in one verifier) is state the search of `gsr schedule`
+      carries: `gsr build` leaves out what is below and in place, the scheduler itself does not, and long
+      constants could count as one symbol while searching;
+    - items nothing reads any more are dropped one at a time, each fetched from where it lies (59 times
+      `6 ROLL DROP` on one script): in pairs under the result, or with the live ones parked on the altstack;
     - the layout after a branch chosen with the branch (6 bytes on one script);
     - the order of the witness proposed by the build, where the author does not fix it;
     - a value pushed in two stretches of code is pushed twice (33 bytes for a public key on one script).
@@ -158,7 +172,11 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     count: the hand-written Keccak-f is at 1,220 WU. Measured on a verifier limited by its varops: Keccak-f
     from `gsr build` is 70 bytes smaller than by hand and 0.8M varops (80 WU) heavier. About 0.3M of that is the
     compressor putting small macros inside the macro of a round (964 calls at 300 varops): a limit on macros
-    inside macros, or a least size for one, is the first step that pays.
+    inside macros, or a least size for one, is the first step that pays. On another verifier, limited by
+    varops as often as by bytes, the search trades a move of one byte (`OP_SWAP`, 546 varops) for a copy of
+    two (`OP_PICK`, about 2,850 and 300 for unrolling), and `--varops` lands 65 WU above a greedy inliner that
+    scores the exact weight (17,784 against 17,719): asked for is a cost for the search (`--cost
+    bytes|varops|weight` with the number of runs), priced by BIP 440 with the sizes of the items.
 15. **A search that does not depend on how the source is written.** The same lines in another order give 71 or 73
     bytes: start from several orders. Try mirrored comparisons (`a b : LESSTHANOREQUAL` is `b a :
     GREATERTHANOREQUAL`). Point out waste the source makes visible: a constant pushed twice, the same `OP_TX` call
@@ -188,7 +206,9 @@ Also open: `gsr anchor` as a step of `gsr build` (the check does not follow `OP_
 `gsr optimize script.hex` for the passes that take a script. Small: the limits of a piece (128 operations, 250
 values) are checked only after the search, which took 2:40 minutes to refuse 300 inputs, and the errors for
 code at the top level have no line; `OP_SIZE` keeps its operand, and the error for not naming it again does not
-say so; the summary has `"tried": null` when the plain schedule wins.
+say so; the summary has `"tried": null` when the plain schedule wins; `gsr schedule` has no `--program`, which
+one user looked for; a listing with the code of each operation beside it, for review; a writer for listings
+as a library, so that a project does not format them by hand.
 
 ## Reports from users
 
@@ -297,6 +317,19 @@ say so; the summary has `"tried": null` when the plain schedule wins.
   (item 10); parameters computed outside (item 4); the order of two failing rules changed, so a suite that
   names the expected failure had to be relaxed; data in listings as decimals (item 17). Its verdict: the next
   protocol written in `gsr build` directly, tuned by hand only where the size table shows the bytes.
+
+- **A Groth16 verifier** (2026-11-26, on 8d2c6bd): 22 straight programs over a field, of 2 to 161 operations
+  and with 20 to 78 items below what they work on, written as `gsr schedule` listings; the project's own
+  compiler is gone, the stack code is data in the repository, and a test verifies each piece against its
+  listing. The spend went from 18,333 to 17,543 WU (4.3%): 72 from searched code, 542 from a smaller table
+  that then paid, 58 and 118 from reviews. `--verify` was the best part: code anyone can check against a
+  readable program, slips in spliced code caught before a test ran, a message that names the wrong term.
+  What held it back: the search ranks by bytes where varops bind as often (item 14); above 40 operations a
+  search of the whole gains almost nothing and above 128 it is refused, so all gains came from a search by
+  windows built around the tool (item 10); the items below a piece are state for the search (item 13); dead
+  items dropped one by one (item 13); nothing checks that one piece ends as the next begins (item 10); a
+  subtraction that goes below zero verifies (item 9, and a run on values, item 1); what is cheapest for a
+  piece is not cheapest for the script once it is compressed (item 13).
 
 - **A STARK verifier** (2026-11-26, on 8d2c6bd): the check works at full scale and the scheduler does not. The
   generator's program of 123,660 lines verifies the whole script of 109,178 bytes in 8.6 seconds, and 7 of 8
