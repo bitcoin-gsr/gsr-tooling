@@ -62,6 +62,11 @@ pub struct Built {
     pub operations: usize,
     /// The names of the witness items, first item first: the stack of `in` from the bottom.
     pub witness: Vec<String>,
+    /// The size of each witness item, in words: `32 bytes`, `a number below 256`, `of any length`.
+    pub witness_sizes: Vec<String>,
+    /// The sizes that `in` declares and no rule of the source establishes, as `name:size`: they are taken as
+    /// given, so whoever provides the item must see to them.
+    pub given: Vec<String>,
     pub blocks: Vec<Block>,
     /// What [`check`] says about `script`.
     pub report: Report,
@@ -100,6 +105,28 @@ fn names(s: &str) -> Result<Vec<String>, String> {
     words(s).map(name).collect()
 }
 
+/// Each name with the size declared for it, as written.
+type Sizes = Vec<(String, String)>;
+
+/// The names of `text` without the sizes declared in it (`leaf:116`), and those.
+fn sized(text: &str) -> Result<(String, Sizes), String> {
+    let (mut plain, mut sizes) = (Vec::new(), Vec::new());
+    for word in words(text) {
+        let Some((named, size)) = word.split_once(':') else {
+            plain.push(word);
+            continue;
+        };
+        // the name of an array stands before its length
+        let bare = named.split('[').next().unwrap_or_default();
+        if size.is_empty() || bare.is_empty() {
+            return Err(format!("{word}: a size follows its name, as in `leaf:116`"));
+        }
+        plain.push(named);
+        sizes.push((bare.to_string(), size.to_string()));
+    }
+    Ok((plain.join(" "), sizes))
+}
+
 /// The rest of `text` after the word `word`.
 fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     let rest = text.strip_prefix(word)?;
@@ -124,15 +151,19 @@ enum Stmt {
         code: Vec<String>,
         /// Instructions that are not looked into.
         raw: bool,
+        /// The sizes declared for the results.
+        sizes: Sizes,
     },
     Call {
         results: Vec<String>,
         call: Call,
+        sizes: Sizes,
     },
     /// `a, b = c, d`: more names for values.
     Rename {
         results: Vec<String>,
         values: Vec<String>,
+        sizes: Sizes,
     },
     Drop(Vec<String>),
     /// `repeat count:`, or `for names in array:`.
@@ -141,6 +172,8 @@ enum Stmt {
         names: Vec<String>,
         array: String,
         body: Vec<(usize, Stmt)>,
+        /// The sizes declared for the items a round takes.
+        sizes: Sizes,
     },
     /// `if cond:` with an optional `else:`.
     If {
@@ -155,6 +188,8 @@ struct Function {
     params: Vec<String>,
     results: Vec<String>,
     body: Vec<(usize, Stmt)>,
+    /// The sizes declared for the values it takes, and for its results.
+    sizes: (Sizes, Sizes),
 }
 
 /// A `param` or `const` line.
@@ -176,6 +211,8 @@ struct Source {
     input: Option<(Vec<Named>, Vec<String>, usize)>,
     output: Option<(Vec<String>, Vec<String>, usize)>,
     body: Vec<(usize, Stmt)>,
+    /// The sizes declared in `in` and in `out`.
+    sizes: (Sizes, Sizes),
 }
 
 #[derive(Clone, Copy)]
@@ -247,23 +284,27 @@ fn statement(text: &str) -> Result<Stmt, String> {
     let word = text.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
     if let Some(rest) = keyword(text, "repeat") {
         let count = rest.strip_suffix(':').ok_or("expected `repeat N:`")?.trim();
-        return Ok(Stmt::Loop { count: Some(count.into()), names: Vec::new(), array: String::new(), body: Vec::new() });
+        let (names, array, body, sizes) = Default::default();
+        return Ok(Stmt::Loop { count: Some(count.into()), names, array, body, sizes });
     }
     if let Some(rest) = keyword(text, "for") {
         let (items, array) =
             rest.strip_suffix(':').and_then(|r| r.split_once(" in ")).ok_or("expected `for name in array:`")?;
-        let (items, array) = (names(items)?, name(array.trim())?);
+        let (items, sizes) = sized(items)?;
+        let (items, array) = (names(&items)?, name(array.trim())?);
         if items.is_empty() {
             return Err("expected `for name in array:`".into());
         }
-        return Ok(Stmt::Loop { count: None, names: items, array, body: Vec::new() });
+        return Ok(Stmt::Loop { count: None, names: items, array, body: Vec::new(), sizes });
     }
     if let Some(rest) = keyword(text, "drop") {
         return Ok(Stmt::Drop(names(rest)?));
     }
     if let Some(rest) = keyword(text, "raw") {
         return match statement(rest)? {
-            Stmt::Op { results, operands, code, .. } => Ok(Stmt::Op { results, operands, code, raw: true }),
+            Stmt::Op { results, operands, code, sizes, .. } => {
+                Ok(Stmt::Op { results, operands, code, raw: true, sizes })
+            }
             _ => Err("expected `raw results = operands : instructions`".into()),
         };
     }
@@ -281,13 +322,14 @@ fn statement(text: &str) -> Result<Stmt, String> {
         return Err(format!("`{word}` goes at the top level"));
     }
     let Some((left, right)) = text.split_once('=') else {
-        return Ok(Stmt::Call { results: Vec::new(), call: call(text)? });
+        return Ok(Stmt::Call { results: Vec::new(), call: call(text)?, sizes: Vec::new() });
     };
-    let results = names(left)?;
+    let (left, sizes) = sized(left)?;
+    let results = names(&left)?;
     let Some((operands, code)) = right.split_once(':') else {
         return match right.contains('(') {
-            true => Ok(Stmt::Call { results, call: call(right)? }),
-            false => Ok(Stmt::Rename { results, values: names(right)? }),
+            true => Ok(Stmt::Call { results, call: call(right)?, sizes }),
+            false => Ok(Stmt::Rename { results, values: names(right)?, sizes }),
         };
     };
     let operands = values(operands)?;
@@ -295,7 +337,7 @@ fn statement(text: &str) -> Result<Stmt, String> {
     if code.is_empty() {
         return Err("no instructions".into());
     }
-    Ok(Stmt::Op { results, operands, code, raw: false })
+    Ok(Stmt::Op { results, operands, code, raw: false, sizes })
 }
 
 /// Names, numbers and calls `name(values)`, whose values may be calls themselves.
@@ -389,8 +431,9 @@ fn parse(text: &str) -> Result<Source, String> {
             let (head, results) = signature.split_once("->").unwrap_or((signature, ""));
             let (n, params) =
                 head.trim().strip_suffix(')').and_then(|h| h.split_once('(')).ok_or(fail(expected.into()))?;
+            let ((params, taken), (results, given)) = (sized(params).map_err(fail)?, sized(results).map_err(fail)?);
             let (n, params, results) =
-                (name(n.trim()).map_err(fail)?, names(params).map_err(fail)?, names(results).map_err(fail)?);
+                (name(n.trim()).map_err(fail)?, names(&params).map_err(fail)?, names(&results).map_err(fail)?);
             if source.functions.iter().any(|f| f.name == n) {
                 return Err(fail(format!("{n} is defined twice")));
             }
@@ -399,9 +442,11 @@ fn parse(text: &str) -> Result<Source, String> {
             }
             reader.at += 1;
             let body = reader.block(0)?;
-            source.functions.push(Function { name: n, params, results, body });
+            source.functions.push(Function { name: n, params, results, body, sizes: (taken, given) });
         } else if let Some(rest) = keyword(text, "in") {
-            let (stack, alt) = sides(rest);
+            let (rest, sizes) = sized(rest).map_err(fail)?;
+            source.sizes.0 = sizes;
+            let (stack, alt) = sides(&rest);
             let item = |w: &&str| match w.strip_suffix(']').and_then(|w| w.split_once('[')) {
                 Some((n, count)) => Ok((name(n)?, Some(count.to_string()))),
                 None => Ok((name(w)?, None)),
@@ -413,7 +458,9 @@ fn parse(text: &str) -> Result<Source, String> {
             }
             reader.at += 1;
         } else if let Some(rest) = keyword(text, "out") {
-            let (stack, alt) = sides(rest);
+            let (rest, sizes) = sized(rest).map_err(fail)?;
+            source.sizes.1 = sizes;
+            let (stack, alt) = sides(&rest);
             let side = |s: Vec<&str>| s.into_iter().map(name).collect::<Result<Vec<_>, _>>();
             let sides = (side(stack).map_err(fail)?, side(alt).map_err(fail)?, line);
             if source.output.replace(sides).is_some() {
@@ -443,9 +490,28 @@ struct Op {
 impl Op {
     /// The operation as a line of a program; without instructions, it gives a value another name.
     fn text(&self) -> String {
-        let (raw, colon) = (if self.raw { "raw " } else { "" }, if self.code.is_empty() { "" } else { " : " });
-        format!("{raw}{} = {}{colon}{}\n", self.results.join(" "), self.operands.join(" "), self.code)
+        self.line(&self.results)
     }
+
+    /// The line, with `results` for its results: their names, each with or without a size.
+    fn line(&self, results: &[String]) -> String {
+        let (raw, colon) = (if self.raw { "raw " } else { "" }, if self.code.is_empty() { "" } else { " : " });
+        format!("{raw}{} = {}{colon}{}\n", results.join(" "), self.operands.join(" "), self.code)
+    }
+}
+
+/// The sizes declared for each value, each size once.
+type Stating<'a> = HashMap<&'a str, Vec<&'a Stated>>;
+
+/// A size declared for a value.
+#[derive(Clone)]
+struct Stated {
+    value: String,
+    size: String,
+    line: usize,
+    via: Option<usize>,
+    /// Declared on the line of the operation that makes the value.
+    made: bool,
 }
 
 struct Loop {
@@ -565,7 +631,15 @@ fn outline<'a>(items: &'a [Item], out: &mut Vec<(bool, &'a str)>) {
 
 /// `items` as lines of a program, loops written out; `lines` is given the source line of each. A value among
 /// `dropped` is dropped where it is made.
-fn write(items: &[Item], dropped: &[String], text: &mut String, lines: &mut Vec<(usize, Option<usize>)>) {
+/// The sizes declared for the values of `items` are written where the value is made: on the line of its
+/// operation, or on a line of their own (`v:32 = v`) that has the source line of the declaration.
+fn write(
+    items: &[Item],
+    dropped: &[String],
+    declared: &Stating,
+    text: &mut String,
+    lines: &mut Vec<(usize, Option<usize>)>,
+) {
     type Lines = Vec<(usize, Option<usize>)>;
     fn put(text: &mut String, lines: &mut Lines, at: (usize, Option<usize>), words: &str) {
         *text += words;
@@ -574,34 +648,48 @@ fn write(items: &[Item], dropped: &[String], text: &mut String, lines: &mut Vec<
     fn level<'a>(
         items: &'a [Item],
         dropped: &[String],
+        declared: &Stating,
         text: &mut String,
         lines: &mut Lines,
         made: &mut Vec<&'a String>,
     ) {
+        let checks = |value: &String, text: &mut String, lines: &mut Lines| {
+            for d in declared.get(value.as_str()).into_iter().flatten().filter(|d| !d.made) {
+                put(text, lines, (d.line, d.via), &format!("{value}:{} = {value}\n", d.size));
+            }
+        };
         for item in items {
             match item {
                 Item::Op(op) => {
-                    put(text, lines, (op.line, op.via), &op.text());
+                    let stated = |r: &String| declared.get(r.as_str()).into_iter().flatten().find(|d| d.made);
+                    let sized = |r: &String| match stated(r) {
+                        Some(d) => format!("{r}:{}", d.size),
+                        None => r.clone(),
+                    };
+                    let results: Vec<String> = op.results.iter().map(sized).collect();
+                    put(text, lines, (op.line, op.via), &op.line(&results));
+                    op.results.iter().for_each(|r| checks(r, text, lines));
                     made.extend(&op.results);
                 }
-                Item::Loop(l) => l.rounds.iter().for_each(|round| level(round, dropped, text, lines, made)),
+                Item::Loop(l) => l.rounds.iter().for_each(|round| level(round, dropped, declared, text, lines, made)),
                 Item::If(b) => {
                     let at = (b.line, b.via);
                     put(text, lines, at, &format!("if {}\n", b.cond));
-                    write(&b.then, dropped, text, lines);
+                    write(&b.then, dropped, declared, text, lines);
                     put(text, lines, at, "else\n");
-                    write(&b.other, dropped, text, lines);
+                    write(&b.other, dropped, declared, text, lines);
                     put(text, lines, at, "end\n");
                     for [result, then, other] in &b.merges {
                         put(text, lines, at, &format!("{result} = {then} else {other}\n"));
                         made.push(result);
                     }
+                    b.merges.iter().for_each(|m| checks(&m[0], text, lines));
                 }
             }
         }
     }
     let mut made = Vec::new();
-    level(items, dropped, text, lines, &mut made);
+    level(items, dropped, declared, text, lines, &mut made);
     let gone: Vec<&str> = dropped.iter().filter(|d| made.contains(d)).map(String::as_str).collect();
     if !gone.is_empty() {
         put(text, lines, (0, None), &format!("drop {}\n", gone.join(" ")));
@@ -651,9 +739,37 @@ struct Expander<'a> {
     owned: Vec<(String, usize, String)>,
     /// The scripts of the programs scheduled so far, by program and beam widths.
     scheduled: Arc<Mutex<Scheduled>>,
+    /// The sizes the source declares, each for the value its name stands for there.
+    declared: Vec<Stated>,
 }
 
 impl Expander<'_> {
+    /// Notes the sizes `sizes` declares for the values that `env` has under their names.
+    fn declare(&mut self, sizes: &Sizes, env: &Env, line: usize, via: Option<usize>, made: bool) -> Result<(), String> {
+        for (name, size) in sizes {
+            let value = match env.get(name) {
+                Some(value) => value.clone(),
+                None if self.values.contains_key(name) => name.clone(),
+                None => return Err(format!("{name} is not defined")),
+            };
+            // a constant among the digits of a size: `leaf:LEAF`, `x:<Q`
+            let (mut text, mut word) = (String::new(), String::new());
+            for c in size.chars().chain([' ']) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    word.push(c);
+                    continue;
+                }
+                text += self.values.get(&word).filter(|_| is_name(&word)).unwrap_or(&word);
+                word.clear();
+                text.push(c);
+            }
+            let size = text.trim_end().to_string();
+            crate::sizes::Size::parse(&size)?;
+            self.declared.push(Stated { value, size, line, via, made });
+        }
+        Ok(())
+    }
+
     fn fresh(&mut self, base: &str) -> String {
         let n = self.bound.entry(base.to_string()).or_insert(0);
         *n += 1;
@@ -734,10 +850,13 @@ impl Expander<'_> {
             self.bindable(p)?;
             inner.insert(p.clone(), self.resolve(a, line, env, scope, out)?);
         }
+        self.declare(&f.sizes.0, &inner, line, scope.via, false)?;
         let scope = Scope { visible: index, via: scope.via.or(Some(line)), top: false };
         self.statements(&f.body, &mut inner, scope, out)?;
         let result = |r: &String| inner.get(r).cloned().ok_or(format!("{}: its result {r} is not defined", f.name));
-        f.results.iter().map(result).collect()
+        let results = f.results.iter().map(result).collect::<Result<Vec<_>, _>>()?;
+        self.declare(&f.sizes.1, &inner, line, scope.via.filter(|&via| via != line), false)?;
+        Ok(results)
     }
 
     fn statements(
@@ -762,7 +881,7 @@ impl Expander<'_> {
         out: &mut Vec<Item>,
     ) -> Result<(), String> {
         match stmt {
-            Stmt::Op { results, operands, code, raw } => {
+            Stmt::Op { results, operands, code, raw, sizes } => {
                 let operands =
                     operands.iter().map(|a| self.resolve(a, line, env, scope, out)).collect::<Result<Vec<_>, _>>()?;
                 let token = |t: &String| self.values.get(t).filter(|_| is_name(t)).unwrap_or(t).clone();
@@ -774,8 +893,9 @@ impl Expander<'_> {
                     env.insert(r.clone(), made[made.len() - 1].clone());
                 }
                 out.push(Item::Op(Op { results: made, operands, code, line, via: scope.via, raw: *raw }));
+                self.declare(sizes, env, line, scope.via, true)?;
             }
-            Stmt::Call { results, call } => {
+            Stmt::Call { results, call, sizes } => {
                 let values = self.call(call, line, env, scope, out)?;
                 if values.len() != results.len() {
                     return Err(format!(
@@ -789,8 +909,9 @@ impl Expander<'_> {
                     self.bindable(r)?;
                     env.insert(r.clone(), v);
                 }
+                self.declare(sizes, env, line, scope.via, false)?;
             }
-            Stmt::Rename { results, values } => {
+            Stmt::Rename { results, values, sizes } => {
                 if results.len() != values.len() || results.is_empty() {
                     return Err(
                         "expected `results = operands : instructions`, a call, or as many names as values".into()
@@ -802,6 +923,7 @@ impl Expander<'_> {
                     self.bindable(r)?;
                     env.insert(r.clone(), v);
                 }
+                self.declare(sizes, env, line, scope.via, false)?;
             }
             Stmt::Drop(names) => {
                 for n in names {
@@ -840,7 +962,7 @@ impl Expander<'_> {
                 }
                 out.push(Item::If(Branch { line, via: scope.via, cond, then, other, merges }));
             }
-            Stmt::Loop { count, names, array, body } => {
+            Stmt::Loop { count, names, array, body, sizes } => {
                 let (count, items) = match count {
                     Some(count) => (self.number(count)?, Vec::new()),
                     None => {
@@ -874,7 +996,7 @@ impl Expander<'_> {
                 // value: for the loop they are two
                 self.loops += 1;
                 let (mut trial, mut after) = (self.clone(), env.clone());
-                trial.round(body, names, &items[..names.len()], &outer, &mut after, inside)?;
+                trial.round(body, (names, sizes, line), &items[..names.len()], &outer, &mut after, inside)?;
                 let changed: Vec<&String> = outer.iter().filter(|n| after[*n] != env[*n]).collect();
                 for n in changed {
                     let id = (self.loops, n.clone());
@@ -890,7 +1012,7 @@ impl Expander<'_> {
                 let mut chains: Vec<Vec<String>> = outer.iter().map(|n| vec![env[n].clone()]).collect();
                 let (mut rounds, mut takes) = (Vec::new(), Vec::new());
                 for taken in (0..count).map(|r| &items[r * names.len()..][..names.len()]) {
-                    rounds.push(self.round(body, names, taken, &outer, env, inside)?);
+                    rounds.push(self.round(body, (names, sizes, line), taken, &outer, env, inside)?);
                     takes.push(taken.iter().rev().cloned().collect());
                     for (chain, n) in chains.iter_mut().zip(&outer) {
                         chain.push(env[n].clone());
@@ -909,18 +1031,19 @@ impl Expander<'_> {
         Ok(())
     }
 
-    /// The operations of one round of a loop, which names the items it takes `names`. Of `env`, the names of
-    /// before the loop (`outer`, sorted) remain.
+    /// The operations of one round of a loop, which names the items it takes `names`, with the sizes declared
+    /// for them at the line of the loop. Of `env`, the names of before the loop (`outer`, sorted) remain.
     fn round(
         &mut self,
         body: &[(usize, Stmt)],
-        names: &[String],
+        (names, sizes, line): (&[String], &Sizes, usize),
         taken: &[String],
         outer: &[String],
         env: &mut Env,
         scope: Scope,
     ) -> Result<Vec<Item>, String> {
         env.extend(names.iter().cloned().zip(taken.iter().cloned()));
+        self.declare(sizes, env, line, scope.via, false)?;
         let mut made = Vec::new();
         self.statements(body, env, scope, &mut made)?;
         env.retain(|n, _| outer.binary_search(n).is_ok());
@@ -1375,6 +1498,7 @@ fn expand<'a>(
         own,
         owned: Vec::new(),
         scheduled: Arc::default(),
+        declared: Vec::new(),
     };
     // the constants and parameters
     for (n, _) in &options.params {
@@ -1422,6 +1546,15 @@ fn expand<'a>(
         }
         input.1.push(env[n].clone());
     }
+    // the sizes of `in` are those of the items, of an array those of each of its items
+    for (n, size) in &source.sizes.0 {
+        let items = x.arrays.get(n).cloned().flatten().unwrap_or_else(|| vec![n.clone()]);
+        for item in items {
+            let names: Env = [(n.clone(), env.get(&item).unwrap_or(&item).clone())].into();
+            x.declare(&vec![(n.clone(), size.clone())], &names, in_line, None, true)
+                .map_err(|e| format!("line {in_line}: {e}"))?;
+        }
+    }
     // the operations, and the stacks after
     let mut items = Vec::new();
     let scope = Scope { visible: source.functions.len(), via: None, top: true };
@@ -1436,6 +1569,7 @@ fn expand<'a>(
         names.iter().map(value).collect::<Result<Vec<_>, _>>()
     };
     let output: Layout = (side(&stack)?, side(&alt)?);
+    x.declare(&source.sizes.1, &env, out_line, None, false).map_err(|e| format!("line {out_line}: {e}"))?;
     // every item of `in` is read, or dropped by name: an item the leaf ignores is one a spender may change
     let read: HashSet<&String> = read(&items).into_iter().chain(&output.0).chain(&output.1).chain(&x.dropped).collect();
     let never = |n: &str| format!("line {in_line}: {n} is never used; say `drop {n}` if that is meant");
@@ -1487,13 +1621,37 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
         ));
     }
     // the expanded program, with the source line of each of its lines
-    let mut program = format!("in {} | {}\n", input.0.join(" "), input.1.join(" "));
+    let mut stated = Stating::new();
+    for d in &x.declared {
+        let all = stated.entry(&d.value).or_default();
+        if !all.iter().any(|e| (e.made, &e.size) == (d.made, &d.size)) {
+            all.push(d);
+        }
+    }
+    let given = |side: &[String]| {
+        let sized = |v: &String| match stated.get(v.as_str()).into_iter().flatten().find(|d| d.made) {
+            Some(d) => format!("{v}:{}", d.size),
+            None => v.clone(),
+        };
+        side.iter().map(sized).collect::<Vec<_>>().join(" ")
+    };
+    let mut program = format!("in {} | {}\n", given(&input.0), given(&input.1));
     program += &format!("out {} | {}\n", output.0.join(" "), output.1.join(" "));
     let mut lines = vec![(in_line, None), (out_line, None)];
     let constants = x.constants(read(&items).into_iter().chain(&output.0).chain(&output.1));
     lines.extend(constants.lines().map(|_| (0, None)));
     program += &constants;
-    write(&items, &x.dropped, &mut program, &mut lines);
+    // the sizes declared for the inputs and constants, where they are passed on or come out
+    let constant =
+        |v: &String| constants.lines().any(|l| l.strip_prefix(v.as_str()).is_some_and(|r| r.starts_with(" = ")));
+    let known = |v: &String| input.0.contains(v) || input.1.contains(v) || constant(v);
+    let mut passed: Vec<&&Stated> = stated.values().flatten().filter(|d| !d.made && known(&d.value)).collect();
+    passed.sort_by_key(|d| (d.line, &d.value));
+    for d in passed {
+        program += &format!("{}:{} = {}\n", d.value, d.size, d.value);
+        lines.push((d.line, d.via));
+    }
+    write(&items, &x.dropped, &stated, &mut program, &mut lines);
     let expanded = Program::parse(&program).map_err(|e| {
         let at = e.strip_prefix("line ").and_then(|r| r.split_once(": "));
         match at.and_then(|(n, message)| Some((lines.get(n.parse::<usize>().ok()? - 1)?, message))) {
@@ -1504,6 +1662,7 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     // the script, and what it is checked against
     let beams = if options.beams.is_empty() { &crate::DEFAULT_BEAMS[..] } else { &options.beams };
     let mut blocks = Vec::new();
+    let stack = input.0.clone();
     let plain = x.compile(&items, input, &output, beams, Some(&mut blocks))?;
     blocks.retain(|b| b.bytes > 0 || b.line > 0);
     let wrong = |what: &str, e: String| format!("internal error, the {what} does not compute the source: {e}");
@@ -1519,5 +1678,15 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
             return Err(format!("the script does not take the {} witness items of `in`", witness.len()));
         }
     }
-    Ok(Built { script, plain, program, operations: expanded.operations(), witness, blocks, report })
+    // the sizes of the witness, by the names of the source
+    let size = |v: &String| expanded.sizes().iter().find(|(name, _)| name == v).map(|(_, size)| size.clone());
+    let witness_sizes = stack.iter().map(|v| size(v).unwrap_or_default()).collect();
+    let named = |g: &String| {
+        let (value, size) = g.split_once(':').unwrap_or((g, ""));
+        let at = stack.iter().position(|v| v == value);
+        format!("{}:{size}", at.map_or(value, |i| witness[i].as_str()))
+    };
+    let given = expanded.given().iter().map(named).collect();
+    let operations = expanded.operations();
+    Ok(Built { script, plain, program, operations, witness, witness_sizes, given, blocks, report })
 }

@@ -36,12 +36,16 @@ Merkle paths, signature schemes) do not belong here. The language lives in this 
    stacks, which the scheduler keeps in order and the check covers. Authors who built this around the tool got it
    wrong at first: a stand-in for a macro let the search merge two calls. A layout named once (`layout STATE = r0 |
    r4 r3 r2 r1`) and used at the ends of every piece is the contract between them.
-2. **Types with sizes and ranges.** Numbers and byte strings told apart, known lengths (`leaf:116`), value bounds,
-   followed through `OP_CAT`, `OP_SUBSTR`, hashes and `OP_XOR`. Today a program that is wrong about a length
-   verifies: `zero = t : DUP XOR` with a 64-byte `t` gives 64 zero bytes where 32 were meant. Sizes also let the
-   compiler drop checks that cannot fail and give the operand sizes that varops depend on. Sizes are also what
-   makes padding arguments and the leading zeros that `OP_MUL` drops checkable: the one bug in a hand-written
-   verifier rejected 1 in 65,536 valid signatures.
+2. **Types with sizes and ranges.** Done: every program is read for the size of each value (bytes, and the
+   range as a number), by the length rules of the interpreter and the rules a script only passes
+   (`OP_SIZE 32 OP_EQUALVERIFY`, `256 OP_LESSTHAN OP_VERIFY`); `name:size` declares one (`leaf:116`, `pos:<256`),
+   given on `in` and checked elsewhere, in programs and in `gsr build` sources; an opcode that cannot pass is an
+   error, among them the `if` on `pos : 1 AND`, which `OP_IF` rejects for an even `pos`; `--sizes` lists the
+   sizes, and the build names the sizes of `in` that nothing checks. Open: the sizes of what `OP_TX` leaves
+   (item 5); dropping checks that cannot fail; the operand sizes for varops (item 4); rules inside branches;
+   what two values have together (two parts that add up to 64 bytes); a size for the items of the altstack that
+   a `raw` line uses. The padding that `OP_MUL` drops shows as a range (`0 to 16 bytes`) where a length is
+   declared: the one bug in a hand-written verifier rejected 1 in 65,536 valid signatures.
 3. **Stack layouts chosen by the tool.** `gsr build` fixes the layout at a loop from the code around it. Open:
    - a search over the layouts at every cut, scored at a small beam and refined at a large one (by hand, with
      scripts around the tool: 15 bytes on a script of 943), with an `out` whose order is left open;
@@ -89,8 +93,8 @@ Merkle paths, signature schemes) do not belong here. The language lives in this 
     hash of its program and the tool version, so that a build re-verifies instead of searching again. A mode that
     takes many programs in one call (JSON in and out, a thread pool, a cache by program text): searches around the
     tool started the binary about 2,200 times.
-13. **Witness layout as an artifact.** `gsr build` lists the names of the witness items in order; sizes and kinds
-    need types.
+13. **Witness layout as an artifact.** `gsr build` lists the names of the witness items in order with the size
+    of each. Open: a file a wallet can read, and the bytes of a whole witness.
 14. **Static resource bounds.** Worst-case varops, stack items and stack bytes without running the script.
     `gsr check` has the stack depth.
 15. **Readable data in listings.** `gsr disasm` and `--asm` write short data as decimal numbers: `"leaf"` as
@@ -166,5 +170,7 @@ Also open: `gsr anchor` as a step of `gsr build` (the check does not follow `OP_
   rounds (`docs/build.md`). One call schedules the code between loops and one round of each loop, joins them,
   verifies the script against the expanded source, compresses it, verifies again and runs `gsr check`. Every
   user had written a generator of their own for this.
+- Sizes: the length and number range of every value of a program, followed through the opcodes and checked
+  against what the source declares (`docs/stack-scheduling.md`).
 - `gsr asm`: the script of instructions written as text. Decimal numbers of any size.
 - `gsr check` fails a script without instructions.

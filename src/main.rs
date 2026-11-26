@@ -169,6 +169,9 @@ enum Command {
         /// Write a listing of the uncompressed script: each instruction with the named stack after it
         #[arg(long)]
         trace: bool,
+        /// Write every value of the expanded program with its size, instead of the script
+        #[arg(long, conflicts_with_all = ["program", "trace"])]
+        sizes: bool,
         /// States kept per script size; give several to try each (default: 300, 1000 and 3000)
         #[arg(long, value_name = "N", value_delimiter = ',')]
         beam: Vec<usize>,
@@ -560,7 +563,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 ])
             );
         }
-        Command::Build { input, output, param, piece, plain, program, trace, beam } => {
+        Command::Build { input, output, param, piece, plain, program, trace, sizes, beam } => {
             let pair = |p: &String| {
                 let (name, value) = p.split_once('=').ok_or(format!("--param {p}: expected NAME=VALUE"))?;
                 Ok((name.trim().to_string(), value.trim().to_string()))
@@ -572,6 +575,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 write_text(&output, &built.program)?;
             } else if trace {
                 write_text(&output, &Program::parse(&built.program)?.trace(&built.plain)?)?;
+            } else if sizes {
+                write_text(&output, &sizes_text(&Program::parse(&built.program)?))?;
             } else {
                 write_script(&output, if plain { &built.plain } else { &built.script })?;
             }
@@ -587,6 +592,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     ("unrolling_charge", info(&built.script).map_err(|e| e.to_string())?.unrolling_charge.to_string()),
                     ("operations", built.operations.to_string()),
                     ("witness", list(built.witness.iter().map(|w| json_str(w)).collect())),
+                    ("witness_sizes", list(built.witness_sizes.iter().map(|w| json_str(w)).collect())),
+                    ("given", list(built.given.iter().map(|w| json_str(w)).collect())),
                     ("blocks", list(built.blocks.iter().map(block).collect())),
                     ("check", report_json(&built.report)),
                     ("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())),

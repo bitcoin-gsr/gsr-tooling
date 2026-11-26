@@ -46,18 +46,25 @@ ok = node ROOT : EQUAL
   it or it was bound before; a name that only one side binds is gone. A rule in a side holds only where the
   side runs. A swap that depends on a bit is `if bit:` with `l, r = r, l` inside: it becomes `IF SWAP ENDIF`.
 
+- `name:size` declares a size where a value gets its name: `leaf:116` (bytes), `tag:..8` (at most 8 bytes),
+  `pos:<256` (a number below 256, shortest encoding). On `in` it is taken as given; on a result, a function
+  value (`fn f(node:32) -> out:32:`), a loop item or `out` it is checked. Declare the witness sizes on `in` and
+  the sizes you rely on where they matter: a wrong length is otherwise invisible.
+
 ## Commands
 
 ```
 gsr build leaf.gsr --param ROOT=0x… -o leaf.hex   # compressed script, hex
 gsr build leaf.gsr … --trace      # each instruction with the named stack after it
 gsr build leaf.gsr … --program    # the expanded program the script is verified against
+gsr build leaf.gsr … --sizes      # every value of the expanded program with its size
 gsr build leaf.gsr … --plain      # script before compression
 gsr build part.gsr --piece        # a part of a leaf: any stacks, e.g. `in a b | c`
 ```
 
 The script goes to stdout or `-o`. A JSON summary goes to stderr: `bytes`, `plain_bytes`, `witness` (item names,
-first witness item first), `blocks` (bytes per stretch of code and per loop round) and the `check` report. Errors
+first witness item first), `witness_sizes`, `given` (sizes of `in` that nothing in the leaf checks), `blocks`
+(bytes per stretch of code and per loop round) and the `check` report. Errors
 name the source line and exit non-zero.
 
 ## Rules that will stop you
@@ -75,6 +82,10 @@ name the source line and exit non-zero.
   the declaration, so keep such lines few and small. `PICK` and `ROLL` with a computed index need a bound right before (`1 AND`, `<c> MIN`, `<c> MOD`, a
   comparison). `TX` needs its 6-byte selector pushed right before it.
 - At most 128 operations between two loops or branches.
+- Lengths are not what you may expect from Bitcoin script. Arithmetic leaves the shortest encoding (0 is empty,
+  a product has no zero bytes at its end); `AND`, `OR`, `XOR`, `INVERT` and `RSHIFT` keep the length of their
+  operand; `LSHIFT` always adds bytes; `EQUAL` compares bytes, the numeric comparisons compare numbers of any
+  length. The build fails on an opcode that cannot pass for the sizes it finds (`EQUALVERIFY always fails: …`).
 
 ## Getting small scripts
 
@@ -88,10 +99,10 @@ name the source line and exit non-zero.
 ## What the check does and does not prove
 
 Proven: the script leaves exactly `out` and applies exactly the opcodes of the expanded source, to the same
-operands, before and after compression.
+operands, before and after compression. Every size you declare outside of `in` holds, if those of `in` do.
 
-Not proven: that your source says what the protocol needs, what the opcodes compute, varops, stack and item size
-limits. Still run the leaf on the consensus implementation with valid and invalid witnesses.
+Not proven: that your source says what the protocol needs, what the opcodes compute, the sizes you declare on
+`in`, varops, and the limits on the stack. Still run the leaf on the consensus implementation with valid and invalid witnesses.
 
 ## Report back
 

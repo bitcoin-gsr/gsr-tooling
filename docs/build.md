@@ -75,13 +75,22 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
 - **`in` and `out`.** `in` names the witness, bottom of the stack first, and `name[N]` stands for N items that
   one `for` loop takes. `out` names what remains. A leaf starts with an empty altstack and leaves one item;
   `--piece` builds a part of a leaf, with any stacks before and after (`in a b | c`).
+- **Sizes.** `name:size` declares the [size](stack-scheduling.md#sizes) of a value where it gets its name:
+  `leaf:116` is 116 bytes, `tag:..8` at most 8 bytes, `pos:<256` a number below 256 in its shortest encoding. A
+  constant may stand in a size (`node:HASH`). On `in` a size is taken as given, `path[LEVELS]:32` for every item
+  of the array, and so is one on the results of a `raw` line. Everywhere else it is checked: on a result, on
+  the values a function takes and gives (`fn parent(node:32, sibling:32, pos) -> node:32, pos:`, at every
+  call), on the items of a loop (`for sibling:32 in path:`) and on `out`.
 - **`drop name`.** Every result and every item of `in` must be used. `drop` says that a value is meant to go
   unused: typically one that the last round of a loop computes like every round, as `pos` above.
 
 ## What the build does
 
 1. **Expands** the source to one program without functions and loops (`--program` writes it). Each value gets a
-   name of its own: the first value named `node` is `node`, the second `node'2`.
+   name of its own: the first value named `node` is `node`, the second `node'2`. The program is read for the
+   [sizes](stack-scheduling.md#sizes) of its values (`--sizes` lists them): a value that is not of the size
+   declared for it fails the build, and so does an opcode that cannot pass, such as an `OP_EQUALVERIFY` of 20
+   bytes with 32 or an `if` on a value that is never empty.
 2. **Schedules** the code between loops and branches, one round of each loop and the two sides of each branch,
    each as a program of its own with the stacks at its ends fixed.
 3. **Joins** them, the round's code once per round and the sides between `OP_IF`, `OP_ELSE` and `OP_ENDIF`, and
@@ -90,8 +99,9 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
 5. **Checks** it with `gsr check`. An error fails the build, and so does a script that does not take the witness
    items `in` names.
 
-The summary on stderr has the sizes, the witness items in order, the bytes of each stretch of code and the
-report of the check. `unrolling_charge` is what the macros cost in varops (300 per unrolled instruction and
+The summary on stderr has the sizes, the witness items in order (`witness`) with the size of each
+(`witness_sizes`), the bytes of each stretch of code and the report of the check. `given` lists the sizes of
+`in` that no rule of the source establishes: the leaf relies on them, and nothing in it checks them. `unrolling_charge` is what the macros cost in varops (300 per unrolled instruction and
 reference, plus the write cost of the unrolled script): a spend that is limited by its varops and not by its
 bytes can be lighter with `--plain`, as [macro-optimization.md](macro-optimization.md) works out. `--plain` writes the script before compression, and `--trace` lists it with the named stack
 after every instruction.
@@ -141,12 +151,17 @@ The script is verified against the expanded program, as [`gsr schedule --verify`
 does it: it leaves exactly the outputs and applies exactly the program's opcodes to the same operands. Nothing of
 steps 2 to 4 has to be trusted for that, neither the layouts nor the search nor the compression.
 
+The sizes are checked on the expanded program, apart from the script: they hold for whatever script computes
+the program.
+
 Not checked:
 
 - what `raw` instructions do: that they take and leave the items their line declares, and nothing else;
+- the sizes given for `in`. The summary lists those that no rule establishes (`given`);
 - that the expansion is right. It is small (inlining and unrolling), and `--program` shows its result;
 - that the source says what the protocol needs. A rule that is missing from the source is missing from the leaf;
-- what the opcodes do, script sizes and varops, as for every scheduled program.
+- what the opcodes do beyond the sizes of their results, script sizes and varops, as for every scheduled
+  program.
 
 ## Limits
 
@@ -162,5 +177,6 @@ Not checked:
 - `raw` instructions take and leave items of the stack only, not of the altstack.
 - Two `raw` lines with the same instructions and operands both run, but the check cannot tell one from two.
 - Expressions are still opcodes (`a b : ADD`), rules are opcodes that fail, and `OP_TX` fields are selector
-  bytes.
+  bytes, whose sizes are not followed.
+- Sizes are used to find mistakes, not yet to save bytes: a check that cannot fail stays in the script.
 - A value pushed in two stretches of code is pushed twice. `gsr anchor` is not part of the build.

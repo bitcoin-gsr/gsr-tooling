@@ -407,3 +407,74 @@ fn builds_random_sources() {
     eprintln!("{built} of {count} built");
     assert!(4 * built > 3 * count, "{built}");
 }
+
+/// The Merkle path with the sizes of its values declared.
+const SIZED: &str = "\
+param ROOT
+const LEVELS = 4
+const HASH = 32
+
+fn parent(node:HASH, sibling:HASH, pos) -> node:HASH, pos:..1:
+    bit:<2 = pos : 2 MOD
+    l, r = sibling, node
+    if bit:
+        l, r = r, l
+    node = l r : CAT SHA256
+    pos  = pos : 1 RSHIFT
+
+in  path[LEVELS]:32 leaf:116 pos:<16
+out ok:<2
+node = leaf : SHA256
+for sibling in path:
+    node, pos = parent(node, sibling, pos)
+drop pos
+ok = node ROOT : EQUAL
+";
+
+#[test]
+fn follows_sizes() {
+    let root = format!("0x{}", "ab".repeat(32));
+    let built = build(SIZED, &options(&[("ROOT", &root)], false)).unwrap();
+    let hash = "32 bytes".to_string();
+    assert_eq!(built.witness_sizes, [&hash, &hash, &hash, &hash, "116 bytes", "a number below 16"]);
+    assert_eq!(built.given, ["path[3]:32", "path[2]:32", "path[1]:32", "path[0]:32", "leaf:116", "pos:<16"]);
+    // the sizes are in the expanded program: given on `in`, checked where the source declares them
+    let lines = ["in path'4:32 path'3:32 path'2:32 path:32 leaf:116 pos:<16 | \n", "\nnode'2:32 = node'2\n"];
+    assert!(lines.iter().all(|l| built.program.contains(l)), "{}", built.program);
+    assert!(built.program.contains("\nbit:<2 = pos : 2 MOD\n") && built.program.contains("\nok:<2 = ok\n"));
+    // without them the script is the same
+    let plain: String = SIZED.replace(":HASH", "").replace(":..1", "").replace(":<2", "");
+    let plain = plain.replace(":32", "").replace(":116", "").replace(":<16", "");
+    let unsized_ = build(&plain, &options(&[("ROOT", &root)], false)).unwrap();
+    assert_eq!((unsized_.script, unsized_.given.len()), (built.script, 0));
+    assert_eq!(unsized_.witness_sizes[4..], ["of any length", "of any length"]);
+    // a size that does not hold, at the line that declares it
+    let wrong =
+        |from: &str, to: &str| build(&SIZED.replace(from, to), &options(&[("ROOT", &root)], false)).unwrap_err();
+    assert_eq!(
+        wrong("leaf:116 pos:<16", "leaf:116 pos"),
+        "line 17: pos'2 is of any length, not 0 to 1 bytes as declared"
+    );
+    assert_eq!(wrong("path[LEVELS]:32", "path[LEVELS]:20"), "line 17: path is 20 bytes, not 32 bytes as declared");
+    assert_eq!(wrong("for sibling in", "for sibling:33 in"), "line 16: path is 32 bytes, not 33 bytes as declared");
+    assert_eq!(wrong("out ok:<2", "out ok:32"), "line 14: ok is 0 or 1, not 32 bytes as declared");
+    assert_eq!(
+        wrong("pos:..1:", "pos:0:"),
+        "line 17: pos'2 is 0 to 1 bytes, as a number at most 7, not empty as declared"
+    );
+    assert_eq!(
+        build(SIZED, &options(&[("ROOT", "0xabab")], false)).unwrap_err(),
+        "line 19: EQUAL is never true: ROOT is 2 bytes and node'5 is 32 bytes"
+    );
+    // OP_AND leaves a zero of one byte, which OP_IF does not take
+    assert_eq!(
+        wrong("pos : 2 MOD", "pos : 1 AND"),
+        "line 8 (called from line 17): the condition bit is never empty: it is 1 byte, as a number at most 1. OP_IF \
+         takes the empty item as false and fails on zero bytes; `0NOTEQUAL` turns them into it"
+    );
+    assert_eq!(
+        wrong("leaf:116", "leaf:11x"),
+        "line 13: 11x is not a size: bytes are `32`, `16..32` or `..32`, a number below a bound is `<256` or `<2^64`"
+    );
+    assert_eq!(wrong("leaf:116", "leaf:"), "line 13: leaf:: a size follows its name, as in `leaf:116`");
+}
