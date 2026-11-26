@@ -1,11 +1,16 @@
-//! Symbolic execution of straight-line stack code: every stack item is a term over named inputs.
+//! Symbolic execution of stack code: every stack item is a term over named inputs.
 //!
 //! Stack manipulation (`OP_DUP`, `OP_SWAP`, `OP_PICK`, the altstack, …) is executed exactly. Every other opcode is
 //! an uninterpreted function of its operands: `OP_CAT` on the terms a and b leaves the term `CAT(a, b)`. Two pieces
 //! of code that leave the same terms and apply the same opcodes to the same operands compute the same values and
 //! fail on the same inputs, whatever the opcodes do, as long as each is a function of its operands and the
 //! transaction. That leaves out what depends on where an instruction stands (`OP_DEPTH`, `OP_CODESEPARATOR`) and
-//! what does not run straight through (conditionals, `OP_IFDUP`, macros, OP_SUCCESSx), which are refused.
+//! `OP_IFDUP`, macros and OP_SUCCESSx, which are refused.
+//!
+//! A branch is run on both sides ([`Machine::run_script`]). Both must leave stacks of one size; where they leave
+//! different terms t and e, the item after `OP_ENDIF` is the term "t if c, else e". An opcode applied inside a
+//! branch is applied under its conditions ([`Guard`]), and `OP_IF` itself counts as applied to its condition,
+//! which it rejects unless it is empty or 1.
 //!
 //! Three things are known about the opcodes beyond their stack effect:
 //!
@@ -14,9 +19,10 @@
 //! - `OP_PICK` and `OP_ROLL` with a computed index are functions of the index and the items it can reach, when
 //!   the index has an upper bound: `<c> OP_AND`, `<c> OP_MIN`, `<c> OP_MOD`, a comparison or a constant.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::check::op_tx_effect;
+use crate::disasm::instruction_text;
 use crate::opcodes::{Class, Opcode};
 use crate::script::{decode, push_data, Token};
 
@@ -30,10 +36,15 @@ pub(crate) enum Term {
     Const(Vec<u8>),
     /// Result `out` of `op` applied to `args`.
     App { op: u8, args: Vec<TermId>, out: u8 },
+    /// `then` where `cond` is true, else `other`: what a branch leaves.
+    Select { cond: TermId, then: TermId, other: TermId },
 }
 
-/// An opcode applied to operands: what a script does besides moving items.
-pub(crate) type Application = (u8, Vec<TermId>);
+/// The conditions an instruction runs under: for each branch around it, the condition and the side, sorted.
+pub(crate) type Guard = Vec<(TermId, bool)>;
+
+/// An opcode applied to operands under conditions: what a script does besides moving items.
+pub(crate) type Application = (u8, Vec<TermId>, Guard);
 
 /// `OP_ADD`, `OP_MUL`, `OP_AND`, `OP_OR`, `OP_XOR`, `OP_EQUAL`, `OP_EQUALVERIFY`, `OP_BOOLAND`, `OP_BOOLOR`,
 /// `OP_NUMEQUAL`, `OP_NUMEQUALVERIFY`, `OP_NUMNOTEQUAL`, `OP_MIN`, `OP_MAX`.
@@ -41,6 +52,26 @@ pub(crate) const COMMUTATIVE: [u8; 14] =
     [0x93, 0x95, 0x84, 0x85, 0x86, 0x87, 0x88, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0xa3, 0xa4];
 
 pub(crate) const OP_CAT: u8 = 0x7e;
+pub(crate) const OP_IF: u8 = 0x63;
+/// What stands for the opcode where raw instructions are applied: their code is the first operand.
+pub(crate) const RAW: u8 = 0x50;
+/// Raw instructions: their code, and how many items they take and leave.
+pub(crate) type Block = (Vec<u8>, usize, usize);
+
+/// The instructions of `code` on one line, cut off where they get long.
+pub(crate) fn listed(code: &[u8]) -> String {
+    let all = decode(code).map(|d| d.main).unwrap_or_default();
+    let words = all.iter().filter_map(|(t, _)| match t {
+        Token::Op(instruction) => Some(instruction_text(instruction, false)),
+        _ => None,
+    });
+    let mut text = words.collect::<Vec<_>>().join(" ");
+    if text.len() > RAW_SHOWN {
+        text.truncate((0..=RAW_SHOWN).rev().find(|&n| text.is_char_boundary(n)).unwrap_or(0));
+        text.push('…');
+    }
+    text
+}
 
 /// Opcodes that leave 0 or 1: `OP_EQUAL`, `OP_NOT`, `OP_0NOTEQUAL`, `OP_BOOLAND`, `OP_BOOLOR`, the numeric
 /// comparisons, `OP_WITHIN`, `OP_CHECKSIG`, `OP_CHECKSIGFROMSTACK`.
@@ -48,6 +79,10 @@ const BOOLEAN: [u8; 14] = [0x87, 0x91, 0x92, 0x9a, 0x9b, 0x9c, 0x9e, 0x9f, 0xa0,
 
 /// The most items a computed `OP_PICK` or `OP_ROLL` index may reach.
 const MAX_WINDOW: u64 = 16;
+/// How many characters of a term a message shows.
+const SHOWN: usize = 160;
+/// How many characters of raw instructions a message or a listing shows.
+const RAW_SHOWN: usize = 48;
 
 /// Interned terms: equal terms have equal ids.
 #[derive(Clone, Default)]
@@ -71,6 +106,14 @@ impl Terms {
         &self.terms[id as usize]
     }
 
+    /// `then` where `cond` is true, else `other`.
+    pub(crate) fn select(&mut self, cond: TermId, then: TermId, other: TermId) -> TermId {
+        match then == other {
+            true => then,
+            false => self.intern(Term::Select { cond, then, other }),
+        }
+    }
+
     /// An upper bound of the term as a number, if one is known.
     fn bound(&self, id: TermId) -> Option<u64> {
         let constant = |id: TermId| match self.get(id) {
@@ -86,30 +129,110 @@ impl Terms {
                 op if BOOLEAN.contains(op) => Some(1),
                 _ => None,
             },
+            Term::Select { then, other, .. } => Some(self.bound(*then)?.max(self.bound(*other)?)),
         }
     }
 
-    /// The term as an expression: `CAT(a, SHA256(b))`. `names` gives the terms that have one.
+    /// The term as an expression: `CAT(a, SHA256(b))`, cut off where it gets long. `names` gives the terms that
+    /// have one.
     pub(crate) fn show(&self, id: TermId, names: &HashMap<TermId, String>) -> String {
-        if let Some(name) = names.get(&id) {
-            return name.clone();
+        let mut out = String::new();
+        self.write(id, names, &mut out);
+        if out.len() > SHOWN {
+            out.truncate((0..=SHOWN).rev().find(|&n| out.is_char_boundary(n)).unwrap_or(0));
+            out.push('…');
         }
-        match self.get(id) {
-            Term::Input(name) => name.clone(),
-            // a number without trailing zero bytes reads as the number; long data as its length
-            Term::Const(data) => match le_number(data) {
-                Some(n) if data.last() != Some(&0) => n.to_string(),
-                _ if data.len() > 8 => format!("<{}B>", data.len()),
-                _ => format!("0x{}", data.iter().map(|b| format!("{b:02x}")).collect::<String>()),
-            },
-            Term::App { op, args, out } => {
-                let name = Opcode::from_u8(*op).name();
-                let args: Vec<String> = args.iter().map(|&a| self.show(a, names)).collect();
-                let which = if *out > 0 { format!("#{out}") } else { String::new() };
-                format!("{}{which}({})", name.strip_prefix("OP_").unwrap_or(name), args.join(", "))
+        out
+    }
+
+    /// Writes what is applied to `args`: the name of the opcode, or the raw instructions. Gives its operands.
+    pub(crate) fn applied<'a>(&self, op: u8, args: &'a [TermId], out: &mut String) -> &'a [TermId] {
+        match (op, args.first().map(|&code| self.get(code))) {
+            (RAW, Some(Term::Const(code))) => {
+                out.push_str(&format!("raw[{}]", listed(code)));
+                &args[1..]
+            }
+            _ => {
+                let name = Opcode::from_u8(op).name();
+                out.push_str(name.strip_prefix("OP_").unwrap_or(name));
+                args
             }
         }
     }
+
+    fn write(&self, id: TermId, names: &HashMap<TermId, String>, out: &mut String) {
+        // a term can hold another many times over
+        if out.len() > SHOWN {
+            return;
+        }
+        if let Some(name) = names.get(&id) {
+            return out.push_str(name);
+        }
+        match self.get(id) {
+            Term::Input(name) => out.push_str(name),
+            // a number without trailing zero bytes reads as the number; long data as its length
+            Term::Const(data) => match le_number(data) {
+                Some(n) if data.last() != Some(&0) => out.push_str(&n.to_string()),
+                _ if data.len() > 8 => out.push_str(&format!("<{}B>", data.len())),
+                _ => out.push_str(&format!("0x{}", data.iter().map(|b| format!("{b:02x}")).collect::<String>())),
+            },
+            Term::App { op, args, out: which } => {
+                let args = self.applied(*op, args, out);
+                if *which > 0 {
+                    out.push_str(&format!("#{which}"));
+                }
+                for (i, &arg) in args.iter().enumerate() {
+                    out.push_str(if i == 0 { "(" } else { ", " });
+                    self.write(arg, names, out);
+                }
+                out.push_str(if args.is_empty() { "()" } else { ")" });
+            }
+            Term::Select { cond, then, other } => {
+                for (before, &part) in ["(", " ? ", " : "].into_iter().zip([cond, then, other]) {
+                    out.push_str(before);
+                    self.write(part, names, out);
+                }
+                out.push(')');
+            }
+        }
+    }
+}
+
+/// `applications` without what branches repeat: an opcode that both sides of a branch apply to the same operands
+/// is applied whatever the condition, and one applied under some conditions is covered by the same under fewer.
+pub(crate) fn settle(applications: BTreeSet<Application>) -> BTreeSet<Application> {
+    let mut groups: BTreeMap<(u8, Vec<TermId>), Vec<Guard>> = BTreeMap::new();
+    for (op, args, guard) in applications {
+        groups.entry((op, args)).or_default().push(guard);
+    }
+    let mut out = BTreeSet::new();
+    for ((op, args), mut guards) in groups {
+        while guards.len() > 1 {
+            let covered = |g: &Guard| guards.iter().any(|h| h.len() < g.len() && h.iter().all(|c| g.contains(c)));
+            if let Some(at) = guards.iter().position(covered) {
+                guards.remove(at);
+                continue;
+            }
+            // two that differ in the side of one branch
+            let mut both = None;
+            'pairs: for (i, g) in guards.iter().enumerate() {
+                for k in 0..g.len() {
+                    let mut other = g.clone();
+                    other[k].1 = !other[k].1;
+                    other.sort_unstable();
+                    if let Some(j) = guards.iter().position(|h| *h == other) {
+                        both = Some((i, j, k));
+                        break 'pairs;
+                    }
+                }
+            }
+            let Some((i, j, k)) = both else { break };
+            guards[i].remove(k);
+            guards.remove(j);
+        }
+        out.extend(guards.into_iter().map(|guard| (op, args.clone(), guard)));
+    }
+    out
 }
 
 /// The shortest push of `data`, as `gsr schedule` writes hex tokens.
@@ -135,11 +258,100 @@ pub(crate) struct Machine<'a> {
     pub(crate) stack: Vec<TermId>,
     pub(crate) alt: Vec<TermId>,
     pub(crate) applied: BTreeSet<Application>,
+    /// The branches the next instruction is inside of, outermost first.
+    pub(crate) guard: Guard,
+    /// The raw instructions a script may hold: they are applied as one, and not looked into.
+    pub(crate) blocks: Vec<Block>,
+}
+
+/// An `OP_IF` whose `OP_ENDIF` has not come.
+struct Open {
+    cond: TermId,
+    /// `OP_NOTIF`: the first side runs where the condition is false.
+    negated: bool,
+    /// The stacks after the condition was taken.
+    before: (Vec<TermId>, Vec<TermId>),
+    /// The stacks the first side left, once `OP_ELSE` came.
+    first: Option<(Vec<TermId>, Vec<TermId>)>,
 }
 
 impl<'a> Machine<'a> {
     pub(crate) fn new(terms: &'a mut Terms, stack: Vec<TermId>, alt: Vec<TermId>) -> Self {
-        Machine { terms, stack, alt, applied: BTreeSet::new() }
+        Machine { terms, stack, alt, applied: BTreeSet::new(), guard: Vec::new(), blocks: Vec::new() }
+    }
+
+    /// Runs `code` with its branches, calling `each` after every instruction. Fails as [`Machine::run`] does, and
+    /// on a branch whose sides leave stacks of different sizes.
+    pub(crate) fn run_script(&mut self, code: &[u8], mut each: impl FnMut(&Self, &[u8])) -> Result<(), String> {
+        let d = decode(code).map_err(|e| e.to_string())?;
+        if !d.bodies.is_empty() {
+            return Err("macro declarations cannot be run on terms".into());
+        }
+        let (mut open, mut done): (Vec<Open>, usize) = (Vec::new(), 0);
+        for &(t, at) in &d.main {
+            if at < done {
+                continue;
+            }
+            let Token::Op(instruction) = t else { unreachable!("no declarations") };
+            let fail = |e: String| format!("byte {at}: {e}");
+            // raw instructions, the longest that are here
+            let here = self.blocks.iter().filter(|b| !b.0.is_empty() && code[at..].starts_with(&b.0));
+            if let Some((block, takes, leaves)) = here.max_by_key(|b| b.0.len()).cloned() {
+                if self.stack.len() < takes {
+                    return Err(fail("the raw instructions reach below the stack".into()));
+                }
+                let operands = self.stack.split_off(self.stack.len() - takes);
+                done = at + block.len();
+                let block = self.terms.intern(Term::Const(block));
+                self.apply(RAW, [vec![block], operands].concat(), leaves as u8);
+                each(self, &code[at..done]);
+                continue;
+            }
+            match instruction[0] {
+                // OP_IF, OP_NOTIF
+                byte @ (0x63 | 0x64) => {
+                    let cond = self.pop(Opcode::from_u8(byte)).map_err(fail)?;
+                    self.apply(OP_IF, vec![cond], 0);
+                    let before = (self.stack.clone(), self.alt.clone());
+                    open.push(Open { cond, negated: byte == 0x64, before, first: None });
+                    self.guard.push((cond, byte == 0x63));
+                }
+                // OP_ELSE
+                0x67 => {
+                    let o = open.last_mut().filter(|o| o.first.is_none());
+                    let o = o.ok_or_else(|| fail("OP_ELSE without OP_IF, or a second OP_ELSE".into()))?;
+                    let (stack, alt) = o.before.clone();
+                    o.first = Some((std::mem::replace(&mut self.stack, stack), std::mem::replace(&mut self.alt, alt)));
+                    let side = self.guard.last_mut().expect("a branch is open");
+                    side.1 = !side.1;
+                }
+                // OP_ENDIF
+                0x68 => {
+                    let o = open.pop().ok_or_else(|| fail("OP_ENDIF without OP_IF".into()))?;
+                    self.guard.pop();
+                    let last = (std::mem::take(&mut self.stack), std::mem::take(&mut self.alt));
+                    let (first, second) = match o.first {
+                        Some(first) => (first, last),
+                        None => (last, o.before),
+                    };
+                    let (yes, no) = if o.negated { (second, first) } else { (first, second) };
+                    if yes.0.len() != no.0.len() || yes.1.len() != no.1.len() {
+                        return Err(fail("the two sides of the branch leave stacks of different sizes".into()));
+                    }
+                    let mut merge = |yes: Vec<TermId>, no: Vec<TermId>| {
+                        let both = yes.into_iter().zip(no);
+                        both.map(|(then, other)| self.terms.select(o.cond, then, other)).collect::<Vec<_>>()
+                    };
+                    (self.stack, self.alt) = (merge(yes.0, no.0), merge(yes.1, no.1));
+                }
+                _ => self.step(instruction).map_err(fail)?,
+            }
+            each(self, instruction);
+        }
+        match open.is_empty() {
+            true => Ok(()),
+            false => Err("OP_IF without OP_ENDIF".into()),
+        }
     }
 
     /// Runs `code`, which must be instructions without macros. Fails at the first instruction that cannot be run
@@ -185,7 +397,10 @@ impl<'a> Machine<'a> {
             let id = self.terms.intern(Term::App { op, args: args.clone(), out });
             self.stack.push(id);
         }
-        self.applied.insert((op, args));
+        let mut guard = self.guard.clone();
+        guard.sort_unstable();
+        guard.dedup();
+        self.applied.insert((op, args, guard));
     }
 
     pub(crate) fn step(&mut self, instruction: &[u8]) -> Result<(), String> {

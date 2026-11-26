@@ -271,3 +271,127 @@ fn schedules_random_programs() {
     }
     assert!(3 * scheduled > 2 * count, "{scheduled}");
 }
+
+/// A level of a Merkle path with a conditional swap: where `right` is true, the node is the right child.
+const SWAPPED: &str = "
+in  node sibling right
+out parent
+if right
+  l r = sibling node
+else
+  l r = node sibling
+end
+l = l else l
+r = r else r
+parent = l r : CAT SHA256
+";
+
+#[test]
+fn verifies_branches() {
+    let program = Program::parse(SWAPPED).unwrap();
+    assert!(schedule(&program, &[50]).unwrap_err().contains("a program with branches can be verified"));
+    program.verify(&script("IF SWAP ENDIF CAT SHA256")).unwrap();
+    program.verify(&script("NOTIF ELSE SWAP ENDIF CAT SHA256")).unwrap();
+    let err = |text: &str| program.verify(&script(text)).unwrap_err();
+    // the other way round, no branch, a branch on another value
+    assert_eq!(err("NOTIF SWAP ENDIF CAT SHA256"), "the script leaves the stack [SHA256(CAT(r, l))], not [parent]");
+    assert!(err("DROP CAT SHA256").contains("leaves the stack [SHA256(CAT(node, sibling))], not [parent]"));
+    // the sides of a branch end alike
+    assert!(
+        err("IF DROP ENDIF CAT SHA256").contains("byte 2: the two sides of the branch leave stacks of different sizes")
+    );
+    assert!(err("IF SWAP CAT SHA256").contains("OP_IF without OP_ENDIF"));
+    assert!(err("IF SWAP ELSE ELSE ENDIF CAT SHA256").contains("byte 3: OP_ELSE without OP_IF, or a second OP_ELSE"));
+    // the program says where the sides join: here after the hash
+    let joined_late = "
+in  node sibling right
+out parent
+if right
+  parent = sibling node : CAT SHA256
+else
+  parent = node sibling : CAT SHA256
+end
+parent = parent else parent
+";
+    let late = Program::parse(joined_late).unwrap();
+    late.verify(&script("IF SWAP CAT SHA256 ELSE CAT SHA256 ENDIF")).unwrap();
+    assert!(late.verify(&script("IF SWAP ENDIF CAT SHA256")).unwrap_err().contains("leaves the stack"));
+    assert!(err("IF SWAP CAT SHA256 ELSE CAT SHA256 ENDIF").contains("leaves the stack"));
+}
+
+#[test]
+fn rules_inside_branches() {
+    // a rule on one side only, and one that both sides have
+    let text = "
+in  a b c
+out a
+if c
+  = a b : EQUALVERIFY
+  = b : VERIFY
+else
+  = b : VERIFY
+end
+";
+    let program = Program::parse(text).unwrap();
+    program.verify(&script("IF OVER EQUALVERIFY ELSE DUP VERIFY DROP ENDIF")).unwrap_err();
+    program.verify(&script("IF 2DUP EQUALVERIFY VERIFY ELSE VERIFY ENDIF")).unwrap();
+    // what both sides apply may run before the branch
+    program.verify(&script("OVER VERIFY IF OVER EQUALVERIFY ELSE DROP ENDIF")).unwrap();
+    let err = |text: &str| program.verify(&script(text)).unwrap_err();
+    assert_eq!(
+        err("IF 2DUP EQUALVERIFY VERIFY ELSE DROP ENDIF"),
+        "the script computes VERIFY(b) where c, the program VERIFY(b)"
+    );
+    assert_eq!(err("DROP 2DUP EQUALVERIFY VERIFY"), "the script never computes IF(c)");
+    let always = "the script computes EQUALVERIFY(a, b) always, the program EQUALVERIFY(a, b) where c";
+    assert_eq!(err("ROT ROT 2DUP EQUALVERIFY VERIFY SWAP IF ENDIF"), always);
+    assert_eq!(err("IF 2DUP EQUALVERIFY VERIFY ELSE 2DUP EQUALVERIFY VERIFY ENDIF"), always);
+    let other_side = "the script computes EQUALVERIFY(a, b) unless c, the program EQUALVERIFY(a, b) where c";
+    assert_eq!(err("IF VERIFY ELSE 2DUP EQUALVERIFY VERIFY ENDIF"), other_side);
+    // what a program with branches is refused for
+    let refused = |text: &str| Program::parse(text).err().unwrap();
+    assert_eq!(refused("in a c\nout a\nif c\n= a : VERIFY"), "`if` without `end`");
+    assert_eq!(refused("in a c\nout a\nelse"), "line 3: `else` without `if`, or a second `else`");
+    assert_eq!(refused("in a c\nout x\nif c\nx = a : SHA256\nend"), "line 2: x is not defined");
+    assert_eq!(refused("in a c\nout a\nif c\nx = a : SHA256\nend\ny = x else a"), "line 6: y is never used");
+    assert_eq!(
+        refused("in a c\nout y\nif c\nx = a : SHA256\nend\ny = x else x"),
+        "line 6: x is not defined on that side"
+    );
+    assert_eq!(
+        refused("in a c\nout a\nx = a : SHA256\nx = x else a"),
+        "line 4: a value is merged right after the `end` of its branch"
+    );
+}
+
+#[test]
+fn traces_branches() {
+    let program = Program::parse(SWAPPED).unwrap();
+    let expected = "
+        node sibling right
+IF      node sibling
+SWAP    sibling node
+ENDIF   l r
+CAT     CAT(l, r)
+SHA256  parent
+";
+    assert_eq!(program.trace(&script("IF SWAP ENDIF CAT SHA256")).unwrap(), expected[1..]);
+}
+
+#[test]
+fn verifies_raw_instructions() {
+    // what a `raw` line holds is not run on terms: the script has it as it is written, on the operands named
+    let text = "in a b flag\nout x\nh = a b : CAT\nraw x = h flag : IF SHA256 ELSE HASH160 ENDIF\n";
+    let program = Program::parse(text).unwrap();
+    program.verify(&script("ROT ROT CAT SWAP IF SHA256 ELSE HASH160 ENDIF")).unwrap();
+    // on other operands, or other instructions
+    let wrong = program.verify(&script("ROT ROT SWAP CAT SWAP IF SHA256 ELSE HASH160 ENDIF")).unwrap_err();
+    assert_eq!(wrong, "the script leaves the stack [raw[IF SHA256 ELSE HASH160 ENDIF](CAT(b, a), flag)], not [x]");
+    let wrong = program.verify(&script("ROT ROT CAT SWAP IF HASH160 ELSE SHA256 ENDIF")).unwrap_err();
+    assert_eq!(wrong, "the script leaves the stack [(flag ? HASH160(h) : SHA256(h))], not [x]");
+    let refused = schedule(&program, &[100]).err().unwrap();
+    assert!(refused.contains("raw instructions can be verified, but not scheduled"), "{refused}");
+    let twice = format!("{text}raw y z = h flag : IF SHA256 ELSE HASH160 ENDIF\n");
+    let e = Program::parse(&twice).err().unwrap();
+    assert_eq!(e, "line 5: the same raw instructions take or leave another number of items");
+}

@@ -18,9 +18,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 use crate::disasm::instruction_text;
-use crate::opcodes::Opcode;
 use crate::script::{decode, minimal_push, Token};
-use crate::symbolic::{assemble, Application, Machine, Term, TermId, Terms, OP_CAT};
+use crate::symbolic::{
+    assemble, listed, settle, Application, Block, Guard, Machine, Term, TermId, Terms, OP_CAT, OP_IF, RAW,
+};
 
 /// The beam widths [`schedule`] tries by default.
 pub const DEFAULT_BEAMS: [usize; 3] = [300, 1000, 3000];
@@ -71,6 +72,8 @@ pub struct Program {
     applications: BTreeSet<Application>,
     /// Per value: whether a repeatable operation gives it.
     repeatable: Vec<bool>,
+    /// The raw instructions of the program.
+    blocks: Vec<Block>,
 }
 
 #[derive(Clone)]
@@ -131,26 +134,39 @@ impl Program {
         let script = decode(script).map_err(|e| e.to_string())?.unroll();
         let mut terms = self.terms.clone();
         let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
-        m.run(&script)?;
-        let (stack, alt, applied) = (m.stack, m.alt, m.applied);
+        m.blocks = self.blocks.clone();
+        m.run_script(&script, |_, _| {})?;
+        let (stack, alt, applied) = (m.stack, m.alt, settle(m.applied));
         let show = |items: &[TermId]| items.iter().map(|&t| terms.show(t, &self.names)).collect::<Vec<_>>().join(" ");
         for (what, got, want) in [("stack", &stack, &self.after.0), ("altstack", &alt, &self.after.1)] {
             if got != want {
                 return Err(format!("the script leaves the {what} [{}], not [{}]", show(got), show(want)));
             }
         }
-        let application = |(op, args): &Application| {
-            let name = Opcode::from_u8(*op).name();
+        let application = |(op, args, guard): &Application| {
+            let mut name = String::new();
+            let args = terms.applied(*op, args, &mut name);
             let args: Vec<String> = args.iter().map(|&a| terms.show(a, &self.names)).collect();
-            format!("{}({})", name.strip_prefix("OP_").unwrap_or(name), args.join(", "))
+            let side = |&(c, side): &(TermId, bool)| {
+                format!(" {} {}", if side { "where" } else { "unless" }, terms.show(c, &self.names))
+            };
+            let conditions: String = guard.iter().map(side).collect();
+            format!("{name}({}){conditions}", args.join(", "))
         };
         // a concatenation fails only when it is too long, so not if one it is part of succeeds
         let within = |a: &Application, others: &BTreeSet<Application>| {
-            let part_of = |b: &Application| b.0 == OP_CAT && b.1.windows(a.1.len()).any(|w| w == a.1);
+            let part_of = |b: &Application| b.0 == OP_CAT && b.2 == a.2 && b.1.windows(a.1.len()).any(|w| w == a.1);
             others.contains(a) || (a.0 == OP_CAT && others.iter().any(part_of))
         };
         if let Some(a) = self.applications.iter().find(|a| !within(a, &applied)) {
-            return Err(format!("the script never computes {}", application(a)));
+            // the same under other conditions
+            return Err(match applied.iter().find(|b| (b.0, &b.1) == (a.0, &a.1)) {
+                Some(b) if b.2.is_empty() => {
+                    format!("the script computes {} always, the program {}", application(b), application(a))
+                }
+                Some(b) => format!("the script computes {}, the program {}", application(b), application(a)),
+                None => format!("the script never computes {}", application(a)),
+            });
         }
         if let Some(a) = applied.iter().find(|a| !within(a, &self.applications)) {
             return Err(format!("the script computes {}, which the program does not", application(a)));
@@ -165,9 +181,9 @@ impl Program {
     /// what it does not name is written out, as `SHA256(b)`. Stops with the error if the script cannot be run.
     pub fn trace(&self, script: &[u8]) -> Result<String, String> {
         let script = decode(script).map_err(|e| e.to_string())?.unroll();
-        let d = decode(&script).map_err(|e| e.to_string())?;
         let mut terms = self.terms.clone();
         let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
+        m.blocks = self.blocks.clone();
         let stacks = |m: &Machine| {
             let show =
                 |items: &[TermId]| items.iter().map(|&t| m.terms.show(t, &self.names)).collect::<Vec<_>>().join(" ");
@@ -175,11 +191,8 @@ impl Program {
             show(&m.stack) + &alt
         };
         let mut rows = vec![(String::new(), stacks(&m))];
-        for &(t, at) in &d.main {
-            let Token::Op(instruction) = t else { unreachable!("unrolled") };
-            m.step(instruction).map_err(|e| format!("byte {at}: {e}"))?;
-            rows.push((instruction_text(instruction, false), stacks(&m)));
-        }
+        // raw instructions come as one
+        m.run_script(&script, |m, code| rows.push((listed(code), stacks(m))))?;
         let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
         Ok(rows.iter().map(|(i, s)| format!("{i:width$}  {s}\n")).collect())
     }
@@ -195,6 +208,28 @@ struct Parser {
     applications: BTreeSet<Application>,
     /// The values a `drop` line names: results that may go unused.
     dropped: Vec<TermId>,
+    /// The branches the next line is inside of.
+    guard: Guard,
+    open: Vec<Branch>,
+    /// The branch that just ended, for the lines that merge its values.
+    closed: Option<Branch>,
+    /// The conditions and the values that were merged: they are used.
+    read: Vec<TermId>,
+    /// The merged values, each with its name and line: they must be used too.
+    merged: Vec<(TermId, String, usize)>,
+    /// Every name with its value, in the order they were given, for messages.
+    named: Vec<(String, TermId)>,
+    branches: bool,
+    blocks: Vec<Block>,
+}
+
+/// An `if` of a program: its condition, the names before it and, once `else` came, the names of its first side.
+struct Branch {
+    cond: TermId,
+    outer: HashMap<String, TermId>,
+    then: Option<HashMap<String, TermId>>,
+    /// After `end`: the names of the second side.
+    other: HashMap<String, TermId>,
 }
 
 /// An operation as read: its terms, its line in the text, and the operand orders that compute the same.
@@ -250,6 +285,7 @@ impl Parser {
             let mut side = |names: Vec<String>| {
                 let terms = names.into_iter().map(|n| {
                     let t = self.terms.intern(Term::Input(n.clone()));
+                    self.named.push((n.clone(), t));
                     self.env.insert(n, t);
                     t
                 });
@@ -258,6 +294,21 @@ impl Parser {
             let sides = (side(stack), side(alt));
             self.input = Some(sides);
             return Ok(());
+        }
+        if word == "raw" && rest.contains('=') {
+            self.closed = None;
+            return self.raw(rest, number);
+        }
+        if !line.contains('=') && matches!(word, "if" | "else" | "end") {
+            self.closed = None;
+            return self.branch(word, rest.trim());
+        }
+        if let Some((result, sides)) = line.split_once('=').filter(|(_, s)| s.contains(" else ") && !s.contains(':')) {
+            return self.merge(result.trim(), sides, number);
+        }
+        self.closed = None;
+        if !self.open.is_empty() && !line.contains('=') && matches!(word, "in" | "out") {
+            return Err(format!("`{word}` inside a branch"));
         }
         if word == "drop" && !line.contains('=') {
             for n in rest.split_whitespace() {
@@ -275,9 +326,7 @@ impl Parser {
                 return Err("expected `results = operands : instructions`, or `name = value`".into());
             }
             for (name, t) in results.into_iter().zip(values) {
-                if self.env.insert(name.clone(), t).is_some_and(|before| before != t) {
-                    return Err(format!("{name} already names another value"));
-                }
+                self.bind(&name, t)?;
             }
             return Ok(());
         };
@@ -299,9 +348,7 @@ impl Parser {
             return Err("the instructions only move their operands".into());
         }
         for (name, &t) in results.iter().zip(&left) {
-            if self.env.insert(name.clone(), t).is_some_and(|before| before != t) {
-                return Err(format!("{name} already names another value"));
-            }
+            self.bind(name, t)?;
         }
         // an operation that computes nothing new only gives values more names
         let known = |t: &TermId| {
@@ -326,9 +373,112 @@ impl Parser {
         Ok(())
     }
 
+    fn bind(&mut self, name: &str, t: TermId) -> Result<(), String> {
+        if self.env.insert(name.to_string(), t).is_some_and(|before| before != t) {
+            return Err(format!("{name} already names another value"));
+        }
+        self.named.push((name.to_string(), t));
+        Ok(())
+    }
+
+    /// `raw results = operands : instructions`: instructions that are not run on terms. They are taken to compute
+    /// the results from the operands, whatever they hold.
+    fn raw(&mut self, line: &str, number: usize) -> Result<(), String> {
+        let expected = "expected `raw results = operands : instructions`";
+        let (results, rest) = line.split_once('=').ok_or(expected)?;
+        let (operands, tokens) = rest.split_once(':').ok_or(expected)?;
+        let ((results, none), (names, none2)) = (layout(results)?, layout(operands)?);
+        if !none.is_empty() || !none2.is_empty() {
+            return Err("operations take from and leave on the stack, not the altstack".into());
+        }
+        let operands = names.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
+        let operands = operands.collect::<Result<Vec<_>, _>>()?;
+        let code = assemble(tokens)?;
+        if code.is_empty() || results.len() > u8::MAX as usize {
+            return Err("no instructions, or too many results".into());
+        }
+        let block = (code.clone(), operands.len(), results.len());
+        match self.blocks.iter().find(|b| b.0 == code) {
+            Some(b) if *b != block => {
+                return Err("the same raw instructions take or leave another number of items".into())
+            }
+            Some(_) => {}
+            None => self.blocks.push(block),
+        }
+        let args = [vec![self.terms.intern(Term::Const(code.clone()))], operands.clone()].concat();
+        let made =
+            (0..results.len() as u8).map(|out| self.terms.intern(Term::App { op: RAW, args: args.clone(), out }));
+        let made: Vec<TermId> = made.collect();
+        for (name, &t) in results.iter().zip(&made) {
+            self.bind(name, t)?;
+        }
+        let mut guard = self.guard.clone();
+        guard.sort_unstable();
+        guard.dedup();
+        self.applications.insert((RAW, args, guard));
+        let orders = vec![(0..operands.len()).collect()];
+        self.lines.push(Parsed { operands, results: made, code, number, orders });
+        Ok(())
+    }
+
+    /// `if cond`, `else` and `end`. What a side names is gone at its end.
+    fn branch(&mut self, word: &str, rest: &str) -> Result<(), String> {
+        match word {
+            "if" => {
+                let cond = self.env.get(rest).copied().ok_or(format!("{rest} is not defined"))?;
+                let mut guard = self.guard.clone();
+                guard.sort_unstable();
+                guard.dedup();
+                self.applications.insert((OP_IF, vec![cond], guard));
+                self.read.push(cond);
+                self.guard.push((cond, true));
+                self.open.push(Branch { cond, outer: self.env.clone(), then: None, other: HashMap::new() });
+                self.branches = true;
+            }
+            "else" => {
+                let open = self.open.last_mut().filter(|b| b.then.is_none() && rest.is_empty());
+                let open = open.ok_or("`else` without `if`, or a second `else`")?;
+                open.then = Some(std::mem::replace(&mut self.env, open.outer.clone()));
+                self.guard.last_mut().expect("a branch is open").1 = false;
+            }
+            _ => {
+                let mut closed = self.open.pop().filter(|_| rest.is_empty()).ok_or("`end` without `if`")?;
+                self.guard.pop();
+                let last = std::mem::replace(&mut self.env, closed.outer.clone());
+                match closed.then {
+                    Some(_) => closed.other = last,
+                    None => (closed.then, closed.other) = (Some(last), closed.outer.clone()),
+                }
+                self.closed = Some(closed);
+            }
+        }
+        Ok(())
+    }
+
+    /// `name = a else b`, after `end`: the value that is `a` of the first side or `b` of the second.
+    fn merge(&mut self, name: &str, sides: &str, number: usize) -> Result<(), String> {
+        let closed = self.closed.as_ref().ok_or("a value is merged right after the `end` of its branch")?;
+        let (then, other) = sides.split_once(" else ").expect("checked");
+        let value = |names: &HashMap<String, TermId>, n: &str| {
+            names.get(n.trim()).copied().ok_or(format!("{} is not defined on that side", n.trim()))
+        };
+        let (then, other) = (value(closed.then.as_ref().expect("ended"), then)?, value(&closed.other, other)?);
+        if !name_ok(name) {
+            return Err(format!("{name} is not a name"));
+        }
+        let t = self.terms.select(closed.cond, then, other);
+        self.bind(name, t)?;
+        self.read.extend([then, other]);
+        if then != other {
+            self.merged.push((t, name.to_string(), number));
+        }
+        Ok(())
+    }
+
     /// The items `code` leaves when run on `operands` alone, and what it applies.
     fn run(&mut self, code: &[u8], operands: Vec<TermId>) -> Result<(Vec<TermId>, BTreeSet<Application>), String> {
         let mut m = Machine::new(&mut self.terms, operands, Vec::new());
+        m.guard = self.guard.clone();
         m.run(code).map_err(|e| format!("{e} (an operation reaches only its operands)"))?;
         if !m.alt.is_empty() {
             return Err("the instructions leave items on the altstack".into());
@@ -337,6 +487,9 @@ impl Parser {
     }
 
     fn finish(mut self) -> Result<Program, String> {
+        if !self.open.is_empty() {
+            return Err("`if` without `end`".into());
+        }
         let input = self.input.take().unwrap_or_default();
         let (out_stack, out_alt, out_line) = self.output.take().ok_or("no `out` line")?;
         let side = |names: &[String]| {
@@ -349,11 +502,15 @@ impl Parser {
             output.0.contains(&t)
                 || output.1.contains(&t)
                 || self.dropped.contains(&t)
+                || self.read.contains(&t)
                 || self.lines.iter().any(|l| l.operands.contains(&t))
         };
+        if let Some((_, name, number)) = self.merged.iter().find(|m| !used(m.0)) {
+            return Err(format!("line {number}: {name} is never used"));
+        }
         for line in &self.lines {
             if let Some(&t) = line.results.iter().find(|&&t| !line.operands.contains(&t) && !used(t)) {
-                let name = self.env.iter().filter(|(_, &v)| v == t).map(|(n, _)| n.as_str()).min();
+                let name = self.named.iter().find(|(_, v)| *v == t).map(|(n, _)| n.as_str());
                 let (name, number) = (name.unwrap_or("a result"), line.number);
                 return Err(format!(
                     "line {number}: {name} is never used; list it in `out`, or say `drop {name}` if that is meant"
@@ -361,11 +518,9 @@ impl Parser {
             }
         }
         // each value's first name, for messages
-        let mut names: Vec<(&String, TermId)> = self.env.iter().map(|(n, &t)| (n, t)).collect();
-        names.sort();
         let mut by_term = HashMap::new();
-        for (name, t) in names {
-            by_term.entry(t).or_insert_with(|| name.clone());
+        for (name, t) in &self.named {
+            by_term.entry(*t).or_insert_with(|| name.clone());
         }
         let mut program = Program {
             terms: self.terms,
@@ -378,9 +533,21 @@ impl Parser {
             input: Default::default(),
             output: Default::default(),
             lines: Vec::new(),
-            applications: self.applications,
+            applications: settle(self.applications),
             repeatable: Vec::new(),
+            blocks: self.blocks.clone(),
         };
+        if !self.blocks.is_empty() {
+            let why = "a program with raw instructions can be verified, but not scheduled: `gsr build` schedules \
+                       the code around them";
+            program.too_large = Some(why.into());
+            return Ok(program);
+        }
+        if self.branches {
+            let why = "a program with branches can be verified, but not scheduled: `gsr build` schedules its parts";
+            program.too_large = Some(why.into());
+            return Ok(program);
+        }
         // the search holds values and operations in bytes and bits
         let mut all: Vec<TermId> = input.0.iter().chain(&input.1).chain(&output.0).chain(&output.1).copied().collect();
         all.extend(self.lines.iter().flat_map(|l| l.operands.iter().chain(&l.results)));

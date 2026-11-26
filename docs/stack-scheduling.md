@@ -6,8 +6,9 @@ stack code: it chooses the order of the operations and the copies and moves betw
 What it writes is checked by running it on the named inputs (`Program::verify`), independently of the search.
 The scheduler keeps the grouping of concatenations as written; only the check knows that it does not matter.
 
-It handles straight-line code, without loops or branches. [`gsr build`](build.md) adds constants, functions and
-loops on top and builds a whole leaf from one source. Bytes are the only objective; varops are not counted.
+It schedules straight-line code, without loops or branches; the check also takes branches.
+[`gsr build`](build.md) adds constants, functions and loops on top and builds a whole leaf from one source.
+Bytes are the only objective; varops are not counted.
 
 ## Programs
 
@@ -36,6 +37,13 @@ pos2   = pos              : 1 RSHIFT
 - Every result must be used, by an operation or as an output, so that no operation is left out. `drop name`
   says that a result is meant to go unused; the code then drops it.
 - `name = value` gives a value another name.
+- `if value`, `else` and `end`, each on a line of its own, make a branch: the operations of the first side run
+  where the value is true, those of the second where it is not. What a side names is gone at `end`. Right after
+  it, `name = a else b` names the value that is `a` of the first side or `b` of the second. A program with
+  branches is for verifying a script; the scheduler takes none.
+- `raw results = operands : instructions` holds instructions that are not run on terms, so they may be anything:
+  `OP_IF`, `OP_IFDUP`, `OP_DEPTH`. The line declares that they take the operands and leave the results. A script
+  must hold them as written, on those operands. A program with `raw` lines is for verifying, as one with branches.
 - `#` starts a comment.
 
 What an operation computes is found by running its instructions on terms. So nothing has to be declared about it:
@@ -68,11 +76,38 @@ their stack effects (`gsr::opcodes`), that the operands of fourteen opcodes are 
 differently from the program; for rule 2, each `OP_CAT` of the one must then be part of an `OP_CAT` of the other
 (`OP_CAT` has no failure of its own, and a part is never longer than the whole).
 
+**Branches.** At `OP_IF` or `OP_NOTIF` the check runs both sides. They must leave stacks of one size; an item
+that differs is the term `(c ? a : b)`, which the program names with `name = a else b`. An opcode applied in a
+side is applied where the condition holds, or where it does not, and rule 2 compares that as well. One that both
+sides apply to the same operands is applied always, in the script as in the program. The check does not move a
+choice out of an opcode: `CAT((c ? a : b), x)` and `(c ? CAT(a, x) : CAT(b, x))` are two terms, so the program
+merges where the script does. That the condition is 1 or empty, as tapscript demands, is not checked.
+
+```
+in  node sibling right
+out parent
+if right
+  l r = sibling node
+else
+  l r = node sibling
+end
+l = l else l
+r = r else r
+parent = l r : CAT SHA256
+```
+
+`IF SWAP ENDIF CAT SHA256` passes for this program.
+
+**Raw instructions.** Where the script holds the instructions of a `raw` line, the check takes the operands and
+leaves the results the line declares, as one unknown function of the operands, without looking inside. Whether
+the instructions take and leave that many items, and whether their results depend on the operands alone, is
+not checked.
+
 `gsr schedule` returns only scripts that pass. `gsr schedule --verify script.hex program` checks any script, for
 example one written by hand, against a program. A script with macros is unrolled first, and a program that is
 only verified may be of any size (the search takes at most 128 operations and 250 values). So a whole script
-without branches can be checked against a generated program that writes its loops out, whatever macros the
-script uses for them.
+can be checked against a generated program that writes its loops out, whatever macros the script uses for
+them.
 
 `gsr schedule --trace` writes the script as a listing instead: each instruction with the stack after it, every
 value by the name the program gives it and the altstack after `|`. With `--verify script.hex` it lists that
