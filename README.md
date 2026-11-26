@@ -59,7 +59,7 @@ const LEVELS = 8
 
 fn parent(node:32, sibling:32, pos) -> node:32, pos:
     bit  = pos : 2 MOD
-    l, r = sibling, node
+    l, r = node, sibling
     if bit:                                 # the node is the right child
         l, r = r, l
     node = l r : CAT SHA256
@@ -152,7 +152,7 @@ The build fails, with the line of the source, on a value that is never used, on 
 opcode that cannot pass, and on a script that `gsr check` finds an error in:
 
 ```
-line 8 (called from line 17): the condition bit is never empty: it is 1 byte, as a number at most 1. OP_IF takes
+line 7 (called from line 16): the condition bit is never empty: it is 1 byte, as a number at most 1. OP_IF takes
 the empty item as false and fails on zero bytes; `0NOTEQUAL` turns them into it
 ```
 
@@ -342,7 +342,7 @@ gsr disasm --data out.hex        # long pushes as hex instead of <32B>
 ```
 ; 67 bytes = declarations (2, 25 bytes) + main script (42 bytes)
 macro0 @0 (13 bytes)
-       2  TUCK
+       2  DUP
        …
 macro1 @15 (8 bytes)
       17  call0
