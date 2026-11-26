@@ -109,7 +109,7 @@ the last one on top, and leave the results there. Blocks are indented with space
 | Write | To |
 |---|---|
 | `in a b[4] c` | name the witness, last item on top; `b[4]` is four items that one `for` loop takes |
-| `out ok` | name what the script leaves. A leaf leaves one item |
+| `out ok` | name what the script leaves. A leaf leaves one item on the stack; `out ok \| rest` leaves more on the altstack |
 | `c = a b : CAT SHA256` | run instructions on operands and name the result. A name may be rebound: `node = node x : CAT` |
 | `= a b : EQUALVERIFY` | run a rule: an operation without results |
 | `ok = spent 5000 : LESSTHANOREQUAL` | use a number or `0x…` as an operand |
@@ -135,9 +135,9 @@ out at loops and branches, what is checked and what is not, and the limits.
 | `-o FILE` | Write the result to a file |
 | `--plain` | Write the script before compression, every round of a loop written out |
 | `--varops N`, `--weight W` | Choose the macros for the weight of the spend, as [`gsr compress`](#gsr-compress-unroll-and-info-macros) does: `N` is what the plain script runs with |
-| `--program` | Write the expanded program the script is verified against: no functions, no loops, every value named |
+| `--program` | Write the expanded program the script is verified against: no functions, no loops, every value named. Nothing is searched, so it is immediate |
 | `--trace` | Write a listing of the uncompressed script with the named stack after every instruction |
-| `--sizes` | Write every value of the expanded program with its size |
+| `--sizes` | Write every value of the expanded program with its size, also without a search |
 | `--piece` | The source is a part of a leaf: `in a b \| c` may name an altstack, `out` any stack, and `check` errors do not fail the build |
 | `--beam N[,N…]` | How wide the search is (default `300,1000,3000`): wider is slower and sometimes smaller |
 

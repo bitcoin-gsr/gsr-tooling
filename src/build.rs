@@ -1586,41 +1586,30 @@ fn expand<'a>(
     Ok(Expanded { x, items, input, output, witness, lines: (in_line, out_line) })
 }
 
-/// Builds the leaf that `source` describes: expands it to one program, schedules the code between its loops and
-/// branches, one round of each loop and the sides of each branch, joins and compresses the result, and verifies
-/// the script against the expanded program before and after compression. Fails if [`check`] finds an error in the script, if it does not leave exactly
-/// one item, or if it does not take the witness items that `in` names (none of which holds for a
-/// [`piece`](Options::piece)).
-///
-/// ```text
-/// param ROOT                                  # given to the build: --param ROOT=0x…
-/// const LEVELS = 8
-///
-/// fn parent(node, sibling, pos) -> node, pos:
-///     bit  = pos : 1 AND
-///     node = node sibling bit : ROLL CAT SHA256
-///     pos  = pos : 1 RSHIFT
-///
-/// in  path[LEVELS] leaf pos                   # the witness, last item on top
-/// out ok
-/// node = leaf : SHA256
-/// for sibling in path:                        # one round per item of `path`, from the top
-///     node, pos = parent(node, sibling, pos)
-/// drop pos
-/// ok = node ROOT : EQUAL
-/// ```
-pub fn build(source: &str, options: &Options) -> Result<Built, String> {
-    let source = parse(source)?;
+/// A source expanded to one program, before any code is scheduled.
+struct Front<'a> {
+    x: Expander<'a>,
+    items: Vec<Item>,
+    input: Layout,
+    output: Layout,
+    witness: Vec<String>,
+    /// The program as text, and as it was read, with its sizes followed.
+    program: String,
+    expanded: Program,
+}
+
+fn front<'a>(source: &'a Source, options: &Options) -> Result<Front<'a>, String> {
     // twice: the first time shows which names need a value of their own before a loop
-    let first = expand(&source, options, None)?;
+    let first = expand(source, options, None)?;
     let own = shared(&first.items, &first.output, &first.x.owned);
     let Expanded { x, mut items, input, output, witness, lines: (in_line, out_line) } =
-        expand(&source, options, Some(own))?;
+        expand(source, options, Some(own))?;
     unmerge(&mut items, &output, &x.dropped);
-    if !options.piece && (output.0.len() != 1 || !output.1.is_empty() || !input.1.is_empty()) {
+    // the interpreter wants one item on the stack at the end; what is on the altstack then is not looked at
+    if !options.piece && (output.0.len() != 1 || !input.1.is_empty()) {
         return Err(format!(
-            "line {out_line}: a leaf starts with an empty altstack and must leave exactly one item; a part of a leaf \
-             is built with --piece"
+            "line {out_line}: a leaf starts with an empty altstack and must leave exactly one item on the stack; a \
+             part of a leaf is built with --piece"
         ));
     }
     // the expanded program, with the source line of each of its lines
@@ -1662,6 +1651,42 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
             _ => e,
         }
     })?;
+    Ok(Front { x, items, input, output, witness, program, expanded })
+}
+
+/// The program that [`build`] expands `source` to and verifies its script against, without the search for the
+/// script: functions inlined, loops written out, every value with a name of its own. The sizes are followed, so
+/// a size that does not hold and an opcode that cannot pass are errors here as in [`build`].
+pub fn expand_source(source: &str, options: &Options) -> Result<String, String> {
+    Ok(front(&parse(source)?, options)?.program)
+}
+
+/// Builds the leaf that `source` describes: expands it to one program, schedules the code between its loops and
+/// branches, one round of each loop and the sides of each branch, joins and compresses the result, and verifies
+/// the script against the expanded program before and after compression. Fails if [`check`] finds an error in the script, if it does not leave exactly
+/// one item, or if it does not take the witness items that `in` names (none of which holds for a
+/// [`piece`](Options::piece)).
+///
+/// ```text
+/// param ROOT                                  # given to the build: --param ROOT=0x…
+/// const LEVELS = 8
+///
+/// fn parent(node, sibling, pos) -> node, pos:
+///     bit  = pos : 1 AND
+///     node = node sibling bit : ROLL CAT SHA256
+///     pos  = pos : 1 RSHIFT
+///
+/// in  path[LEVELS] leaf pos                   # the witness, last item on top
+/// out ok
+/// node = leaf : SHA256
+/// for sibling in path:                        # one round per item of `path`, from the top
+///     node, pos = parent(node, sibling, pos)
+/// drop pos
+/// ok = node ROOT : EQUAL
+/// ```
+pub fn build(source: &str, options: &Options) -> Result<Built, String> {
+    let source = parse(source)?;
+    let Front { x, items, input, output, witness, program, expanded } = front(&source, options)?;
     // the script, and what it is checked against
     let beams = if options.beams.is_empty() { &crate::DEFAULT_BEAMS[..] } else { &options.beams };
     let mut blocks = Vec::new();

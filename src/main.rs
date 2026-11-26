@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gsr::{
-    anchor, anchor_auto, attribute, build, check, compress_for, disasm, info, lower_bounds, near_duplicates, schedule,
-    unroll, Attribution, LabelledRange, NearDuplicate, Options, Program, Report, Severity, Spend, Start, DEFAULT_BEAMS,
+    anchor, anchor_auto, attribute, build, check, compress_for, disasm, expand_source, info, lower_bounds,
+    near_duplicates, schedule, unroll, Attribution, LabelledRange, NearDuplicate, Options, Program, Report, Severity,
+    Spend, Start, DEFAULT_BEAMS,
 };
 
 #[derive(Parser)]
@@ -171,13 +172,13 @@ enum Command {
         /// Write the script before compression, every round of a loop written out
         #[arg(long)]
         plain: bool,
-        /// Write the expanded program the script is verified against, instead of the script
+        /// Write the expanded program the script is verified against, instead of the script; nothing is searched
         #[arg(long, conflicts_with = "trace")]
         program: bool,
         /// Write a listing of the uncompressed script: each instruction with the named stack after it
         #[arg(long)]
         trace: bool,
-        /// Write every value of the expanded program with its size, instead of the script
+        /// Write every value of the expanded program with its size, instead of the script; nothing is searched
         #[arg(long, conflicts_with_all = ["program", "trace"])]
         sizes: bool,
         /// The varops the script runs with, without what macros add (`bitcoin-util evalscript` reports them for
@@ -589,14 +590,18 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let params = param.iter().map(pair).collect::<Result<Vec<_>, String>>()?;
             let t0 = Instant::now();
             let spend = varops.map(|varops| Spend { varops, weight });
-            let built = build(&read_text(&input)?, &Options { params, beams: beam, piece, spend })?;
+            let options = Options { params, beams: beam, piece, spend };
+            if program || sizes {
+                // what the script would be verified against: no script is searched for
+                let expanded = expand_source(&read_text(&input)?, &options)?;
+                let text = if program { expanded } else { sizes_text(&Program::parse(&expanded)?) };
+                write_text(&output, &text)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let built = build(&read_text(&input)?, &options)?;
             let charge = info(&built.script).map_err(|e| e.to_string())?.unrolling_charge;
-            if program {
-                write_text(&output, &built.program)?;
-            } else if trace {
+            if trace {
                 write_text(&output, &Program::parse(&built.program)?.trace(&built.plain)?)?;
-            } else if sizes {
-                write_text(&output, &sizes_text(&Program::parse(&built.program)?))?;
             } else {
                 write_script(&output, if plain { &built.plain } else { &built.script })?;
             }

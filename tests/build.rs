@@ -1,6 +1,6 @@
 //! `gsr::build` on small leaves.
 
-use gsr::{build, disasm, info, Block, Options, Program, Spend};
+use gsr::{build, disasm, expand_source, info, Block, Options, Program, Spend};
 
 /// A Merkle path of eight levels to a root that the leaf commits to.
 const MERKLE: &str = "
@@ -396,7 +396,11 @@ fn builds_random_sources() {
     for seed in 0..count {
         let source = random_source(seed);
         match build(&source, &options) {
-            Ok(_) => built += 1,
+            Ok(leaf) => {
+                // the program without the search is the one the script was verified against
+                assert_eq!(expand_source(&source, &options).as_ref(), Ok(&leaf.program), "{source}");
+                built += 1;
+            }
             // a source that is refused: a loop without code, or a branch that the sizes decide
             Err(e) => {
                 let refused = ["the loop does nothing", "is never empty", "it is never 1", "always fails"];
@@ -406,6 +410,19 @@ fn builds_random_sources() {
     }
     eprintln!("{built} of {count} built");
     assert!(4 * built > 3 * count, "{built}");
+}
+
+/// A leaf leaves one item on the stack, and may leave more on the altstack.
+#[test]
+fn a_leaf_may_leave_items_on_the_altstack() {
+    let built = build("in a b\nout ok | a\nok = a b : EQUAL", &options(&[], false)).unwrap();
+    assert_eq!(built.script, [0x78, 0x6b, 0x87], "OVER TOALTSTACK EQUAL");
+    assert_eq!(built.report.witness_items, Some(vec![2]));
+    let two = build("in a b\nout ok a\nok = a b : EQUAL", &options(&[], false)).unwrap_err();
+    assert!(two.starts_with("line 2: a leaf starts with an empty altstack and must leave exactly one item"), "{two}");
+    // the program alone, without a search for the script
+    let program = expand_source("in a b\nout ok | a\nok = a b : EQUAL", &options(&[], false)).unwrap();
+    assert_eq!(program, built.program);
 }
 
 /// For a spend that its varops limit, the rounds of a loop are written out as far as that makes it lighter.

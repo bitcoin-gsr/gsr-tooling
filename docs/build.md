@@ -73,8 +73,9 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
       raw ok = sample : DUP 0 GREATERTHAN IF 12289 LESSTHAN ENDIF
   ```
 - **`in` and `out`.** `in` names the witness, bottom of the stack first, and `name[N]` stands for N items that
-  one `for` loop takes. `out` names what remains. A leaf starts with an empty altstack and leaves one item;
-  `--piece` builds a part of a leaf, with any stacks before and after (`in a b | c`).
+  one `for` loop takes. `out` names what remains. A leaf starts with an empty altstack and leaves one item on the stack; it
+  may leave more on the altstack (`out ok | rest`), which the interpreter does not look at. `--piece` builds a
+  part of a leaf, with any stacks before and after (`in a b | c`).
 - **Sizes.** `name:size` declares the [size](stack-scheduling.md#sizes) of a value where it gets its name:
   `leaf:116` is 116 bytes, `tag:..8` at most 8 bytes, `pos:<256` a number below 256 in its shortest encoding. A
   constant may stand in a size (`node:HASH`). On `in` a size is taken as given, `path[LEVELS]:32` for every item
@@ -86,7 +87,8 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
 
 ## What the build does
 
-1. **Expands** the source to one program without functions and loops (`--program` writes it). Each value gets a
+1. **Expands** the source to one program without functions and loops (`--program` writes it, without searching
+   for a script). Each value gets a
    name of its own: the first value named `node` is `node`, the second `node'2`. The program is read for the
    [sizes](stack-scheduling.md#sizes) of its values (`--sizes` lists them): a value that is not of the size
    declared for it fails the build, and so does an opcode that cannot pass, such as an `OP_EQUALVERIFY` of 20

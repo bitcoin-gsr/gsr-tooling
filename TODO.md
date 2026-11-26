@@ -73,7 +73,8 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
    no test notices is a hole in the tests. Deleting a line of a source drops one rule and keeps the stack right.
 7. **Source maps and a size table.** The map from instructions to source lines, and with it bytes per line and
    per function, before and after compression (`gsr attribute` does this for labels made by hand), the order the
-   rules run in, and what each costs.
+   rules run in, and what each costs. A failed check that names the first instruction where the script and the
+   program part, instead of the whole term the script leaves.
 8. **Static resource bounds.** Worst-case varops, stack items and stack bytes without running the script.
    `gsr check` has the stack depth.
 9. **Types with sizes and ranges.** Done: every program is read for the size of each value (bytes, and the
@@ -92,7 +93,8 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     which stays in place and is covered by the check. Open: a declared effect on the altstack, or of a varying
     number of items; the swap in whichever encoding is shortest (`OP_ROLL` on the bit
     against `IF SWAP ENDIF`, which the source still chooses); values of a branch left in place where reaching down
-    is shorter than moving them up. Every user cut their script at each branch and joined the pieces with raw
+    is shorter than moving them up; a branch whose first side is empty (`if not c:`), which now takes a line
+    that does nothing. Every user cut their script at each branch and joined the pieces with raw
     opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
     the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
     branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`
@@ -114,7 +116,8 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     - the order of the witness proposed by the build, where the author does not fix it;
     - a value pushed in two stretches of code is pushed twice;
     - the values a loop carries between its rounds on the altstack, where that is shorter: a Merkle level is 31
-      bytes from `gsr build` and 29 by hand with the altstack.
+      bytes from `gsr build` and 29 by hand with the altstack, another 37 and 35. Two users name it as most of
+      what the build is behind hand layout.
 14. **The weight of the spend as the objective.** A spend weighs max(bytes, (varops + 500,000) / 10,000)
     (`docs/macro-optimization.md`), and the tools minimize bytes. For a spend limited by its varops that is the
     wrong target: `gsr compress` took one script from 2,547 to 2,271 bytes and made its spend about 107 WU
@@ -169,6 +172,19 @@ Also open: `gsr anchor` as a step of `gsr build` (the check does not follow `OP_
   done; a reference to a macro defined elsewhere is open); no loops inside loops (done); long code is weak, 178
   bytes in one piece against 168 cut by hand (items 10 and 15); a literal operand worked in `gsr build` and not in
   `gsr schedule` (fixed).
+
+- **The same verifier, with whole leaves** (2026-11-26, on e24393e): both leaves are now written out in full and
+  the hand-written scripts verify against the sources, chain walks and every round included; a changed bound
+  and a changed address type are rejected. As an optimizer the build trails hand layout: 357 against 336 bytes
+  for one leaf, 579 against 514 for the other. Missing, the most costly first: loop values on the altstack,
+  which is most of the gap (a Merkle level: 37 bytes against 35; item 13); a round number in loops, without
+  which a layer is written out five times (783 bytes) or a counter carried (item 16); constant expressions, for
+  eight derived parameters per depth (item 4); a failed `--verify` prints the whole final term and not the first
+  instruction where script and program part (item 7); `--program` ran the whole search, 14 and 40 seconds
+  (fixed: it searches nothing now); an `if` whose first side is empty needs a line like `done = done` (item
+  10); a leaf could not leave values on the altstack (it can now); a parameter the source does not declare is
+  an error (kept: a misspelt name would otherwise build a leaf with the default); long code, 178 against 168
+  bytes (item 10).
 
 - **A vault** (2026-11-25): useful as a design and checking tool more than as an optimizer. The search saved 3 and
   1 bytes on two leaves and nothing on the short ones (3 WU of 2,254 on the full path), and a beam of 10,000 at
