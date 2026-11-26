@@ -118,6 +118,8 @@ the last one on top, and leave the results there. Blocks are indented with space
 | `const N = 8`, `param KEY`, `param KEY = 0x…` | name a number, data or text. `--param KEY=value` sets a `param` |
 | `fn f(a, b) -> c, d:` | define a function. `c, d = f(x, y)` calls it; a call with one result may stand where a value goes |
 | `repeat N:` | run the body N times |
+| `for j in 0..8:` | run the body eight times, with the round number `j` as a value: `x = acc j : ADD` |
+| `const W = [3, 5, 9]` | a list with one value per round: `W[j]` in a `for j in` loop, `W[2]` anywhere |
 | `for item in array:` | run the body once per item of an array of `in`, from the top down; `for a, b in pairs:` takes two |
 | `if value:` … `else:` | branch. The value must be 1 or empty: take a low bit with `2 MOD`, not `1 AND` |
 | `raw r = a b : IFDUP …` | keep instructions as written that the build cannot look into (`OP_IF`, `OP_IFDUP`, `OP_DEPTH`) |

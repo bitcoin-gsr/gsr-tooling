@@ -156,8 +156,20 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     more operands of `OP_CAT`, `OP_XOR` or `OP_ADD`, with the tree chosen by the tool: by hand, the best of 196
     trees was worth 67 WU on one spend. A wider beam is sometimes worse (280 instructions at beam 100, 285 at 300,
     259 at 1000); the smallest of the widths tried is kept.
-16. **More of loops.** A round number the body can read (`for j in 0..8`), with constants per round
-    (`weight[j]`). Today a counter is carried.
+16. **More of loops.** Done: `for j in 0..8:` names the round number, and `const W = [a, b, c]` is a list read
+    as `W[j]`; both are pushed before the round, so that the rounds stay one macro (`0 @R 1 @R`). Five layers
+    of a signature verifier as one loop: 538 bytes, against 685 written out and 514 by hand (its author had
+    measured 579 with a carried counter, on an earlier version); the script verifies against the program of the
+    source written out. A Keccak-f permutation that reads its round constant from a list and no longer slices
+    it off a carried value: 12.20M varops and not 12.49M, a round of 428 bytes and not 436, but the script 796
+    and not 781, as 24 pushes do not repeat.
+    Open:
+    - a loop the build writes out, whose number stands among the instructions and in slices, with a round of
+      its own code for each number: what a spend limited by its varops wants, and what still takes a generator
+      today. Needs arithmetic on constants (`2 * j`, item 4);
+    - lists of lists (`RHO[x][y]`), a list as a `param`, and the round number of a loop over an array;
+    - the order of what is pushed before a round is the number, then the lists as the round reads them: the
+      build does not try others.
 17. **Readable data in listings.** `gsr disasm` and `--asm` write short data as decimal numbers: `"leaf"` as
     `1717658988`, an `OP_TX` selector as `3316039876608`.
 

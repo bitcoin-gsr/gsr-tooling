@@ -37,7 +37,8 @@ ok = node ROOT : EQUAL
   `node = thash(adrs(level, pos), node)`. A function sees only its values and the constants, and calls only
   functions defined above it.
 - `repeat N:` runs N rounds. `for x in arr:` runs one round per item of an `in` array; `for a, b in arr:` takes
-  two per round.
+  two per round. `for j in 0..8:` names the round number, and `const W = [3, 5, 9]` is a list read as `W[j]`:
+  both are values, named among the operands (`x = acc j W[j] : ADD MUL`), never among the instructions.
 - In a loop, a name bound before the loop carries its new value to the next round and past the loop. A name first
   bound inside the loop is gone after each round. Loops nest; only a loop at the top level takes an array.
 - `if value:` with an optional `else:` at the same indentation. The value must be 1 or empty (tapscript fails

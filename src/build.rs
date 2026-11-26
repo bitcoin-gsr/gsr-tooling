@@ -149,6 +149,8 @@ enum Arg {
     Name(String),
     Value(String),
     Call(Call),
+    /// `LIST[j]`: the value of a list for the round whose number `j` names, or for a number written out.
+    Item(String, String),
 }
 
 struct Call {
@@ -178,9 +180,11 @@ enum Stmt {
         sizes: Sizes,
     },
     Drop(Vec<String>),
-    /// `repeat count:`, or `for names in array:`.
+    /// `repeat count:`, `for names in array:`, or `for name in from..to:`.
     Loop {
         count: Option<String>,
+        /// The first round number and the one after the last, for a loop that names it.
+        range: Option<(String, String)>,
         names: Vec<String>,
         array: String,
         body: Vec<(usize, Stmt)>,
@@ -208,6 +212,8 @@ struct Function {
 struct Declared {
     name: String,
     value: Option<String>,
+    /// The values of `const NAME = [a, b, c]`, one for each round of a loop that names its number.
+    list: Option<Vec<String>>,
     param: bool,
     line: usize,
 }
@@ -297,17 +303,26 @@ fn statement(text: &str) -> Result<Stmt, String> {
     if let Some(rest) = keyword(text, "repeat") {
         let count = rest.strip_suffix(':').ok_or("expected `repeat N:`")?.trim();
         let (names, array, body, sizes) = Default::default();
-        return Ok(Stmt::Loop { count: Some(count.into()), names, array, body, sizes });
+        return Ok(Stmt::Loop { count: Some(count.into()), range: None, names, array, body, sizes });
     }
     if let Some(rest) = keyword(text, "for") {
-        let (items, array) =
-            rest.strip_suffix(':').and_then(|r| r.split_once(" in ")).ok_or("expected `for name in array:`")?;
+        let expected = "expected `for name in array:` or `for name in 0..8:`";
+        let (items, array) = rest.strip_suffix(':').and_then(|r| r.split_once(" in ")).ok_or(expected)?;
         let (items, sizes) = sized(items)?;
-        let (items, array) = (names(&items)?, name(array.trim())?);
+        let items = names(&items)?;
         if items.is_empty() {
-            return Err("expected `for name in array:`".into());
+            return Err(expected.into());
         }
-        return Ok(Stmt::Loop { count: None, names: items, array, body: Vec::new(), sizes });
+        // the round number, from one count up to another
+        if let Some((from, to)) = array.split_once("..") {
+            if items.len() != 1 {
+                return Err("a loop over a range names one value, the round number".into());
+            }
+            let range = Some((from.trim().to_string(), to.trim().to_string()));
+            return Ok(Stmt::Loop { count: None, range, names: items, array: String::new(), body: Vec::new(), sizes });
+        }
+        let array = name(array.trim())?;
+        return Ok(Stmt::Loop { count: None, range: None, names: items, array, body: Vec::new(), sizes });
     }
     if let Some(rest) = keyword(text, "drop") {
         return Ok(Stmt::Drop(names(rest)?));
@@ -364,7 +379,7 @@ fn values(text: &str) -> Result<Vec<Arg>, String> {
             tokens.push(std::mem::take(&mut word));
         }
         match c {
-            '(' | ')' => tokens.push(c.to_string()),
+            '(' | ')' | '[' | ']' => tokens.push(c.to_string()),
             c if c == ',' || c.is_whitespace() => {}
             _ => return Err(format!("unexpected `{c}`")),
         }
@@ -385,8 +400,17 @@ fn call(text: &str) -> Result<Call, String> {
 }
 
 fn expression(tokens: &[String], at: &mut usize) -> Result<Arg, String> {
-    let word = tokens.get(*at).filter(|w| *w != "(" && *w != ")").ok_or("expected a name or a value")?;
+    let plain = |w: &&String| !["(", ")", "[", "]"].contains(&w.as_str());
+    let word = tokens.get(*at).filter(plain).ok_or("expected a name or a value")?;
     *at += 1;
+    if tokens.get(*at).map(String::as_str) == Some("[") {
+        let index = tokens.get(*at + 1).filter(plain).ok_or("expected `LIST[j]`")?;
+        if tokens.get(*at + 2).map(String::as_str) != Some("]") {
+            return Err("expected `LIST[j]`".into());
+        }
+        *at += 3;
+        return Ok(Arg::Item(name(word)?, index.clone()));
+    }
     if tokens.get(*at).map(String::as_str) != Some("(") {
         return if word.starts_with(|c: char| c.is_ascii_digit()) {
             value(word).map(Arg::Value)
@@ -424,8 +448,22 @@ fn parse(text: &str) -> Result<Source, String> {
         let declared = keyword(text, "param").map(|r| (r, true)).or(keyword(text, "const").map(|r| (r, false)));
         if let Some((rest, param)) = declared {
             let (n, v) = rest.split_once('=').map_or((rest, None), |(n, v)| (n.trim(), Some(v.trim())));
-            let v = v.map(value).transpose().map_err(fail)?;
-            if v.is_none() && !param {
+            // `[a, b, c]`: one value for each round of a loop
+            let list = match v.and_then(|v| v.strip_prefix('[')).map(|v| v.strip_suffix(']')) {
+                Some(_) if param => return Err(fail("a list is a `const`".into())),
+                Some(None) => return Err(fail("a `[` is not closed".into())),
+                Some(Some(items)) => {
+                    let items = items.split(|c: char| c == ',' || c.is_whitespace()).filter(|i| !i.is_empty());
+                    let list = items.map(value).collect::<Result<Vec<_>, _>>().map_err(fail)?;
+                    if list.is_empty() {
+                        return Err(fail("a list has at least one value".into()));
+                    }
+                    Some(list)
+                }
+                None => None,
+            };
+            let v = v.filter(|_| list.is_none()).map(value).transpose().map_err(fail)?;
+            if v.is_none() && list.is_none() && !param {
                 return Err(fail("expected `const NAME = value`".into()));
             }
             let n = name(n).map_err(fail)?;
@@ -435,7 +473,7 @@ fn parse(text: &str) -> Result<Source, String> {
             if source.declared.iter().any(|d| d.name == n) {
                 return Err(fail(format!("{n} is declared twice")));
             }
-            source.declared.push(Declared { name: n, value: v, param, line });
+            source.declared.push(Declared { name: n, value: v, list, param, line });
             reader.at += 1;
         } else if let Some(rest) = keyword(text, "fn") {
             let expected = "expected `fn name(values) -> results:`";
@@ -488,6 +526,7 @@ fn parse(text: &str) -> Result<Source, String> {
 
 /// An operation of the expanded program. Every name is the name of one value: the first value a source name is
 /// given has that name, the second `name'2`.
+#[derive(Clone)]
 struct Op {
     results: Vec<String>,
     operands: Vec<String>,
@@ -532,6 +571,9 @@ struct Loop {
     rounds: Vec<Vec<Item>>,
     /// The array items each round takes, bottom to top.
     takes: Vec<Vec<String>>,
+    /// What is pushed before each round, bottom to top: its round number, if it reads it. Each is an operation
+    /// without operands; the round finds the value on top of the stack.
+    gives: Vec<Vec<Op>>,
     /// For each name of before the loop that the loop changes: its value before each round and after the last.
     chains: Vec<Vec<String>>,
 }
@@ -573,7 +615,8 @@ fn events<'a>(items: &'a [Item], out: &mut Vec<Event<'a>>) {
                 out.extend(op.results.iter().map(Event::Made));
             }
             Item::Loop(l) => {
-                for (round, takes) in l.rounds.iter().zip(&l.takes) {
+                for ((round, takes), gives) in l.rounds.iter().zip(&l.takes).zip(&l.gives) {
+                    out.extend(gives.iter().flat_map(|g| &g.results).map(Event::Made));
                     out.extend(takes.iter().map(Event::Read));
                     events(round, out);
                 }
@@ -623,9 +666,9 @@ fn outline<'a>(items: &'a [Item], out: &mut Vec<(bool, &'a str)>) {
                 out.extend(op.operands.iter().chain(&op.results).map(|v| (true, v.as_str())));
             }
             Item::Loop(l) => {
-                for (round, takes) in l.rounds.iter().zip(&l.takes) {
+                for ((round, takes), gives) in l.rounds.iter().zip(&l.takes).zip(&l.gives) {
                     out.push((false, "round"));
-                    out.extend(takes.iter().map(|v| (true, v.as_str())));
+                    out.extend(gives.iter().flat_map(|g| &g.results).chain(takes).map(|v| (true, v.as_str())));
                     outline(round, out);
                 }
             }
@@ -683,7 +726,15 @@ fn write(
                     op.results.iter().for_each(|r| checks(r, text, lines));
                     made.extend(&op.results);
                 }
-                Item::Loop(l) => l.rounds.iter().for_each(|round| level(round, dropped, declared, text, lines, made)),
+                Item::Loop(l) => {
+                    for (round, gives) in l.rounds.iter().zip(&l.gives) {
+                        for given in gives {
+                            put(text, lines, (given.line, given.via), &given.text());
+                            made.extend(&given.results);
+                        }
+                        level(round, dropped, declared, text, lines, made);
+                    }
+                }
                 Item::If(b) => {
                     let at = (b.line, b.via);
                     put(text, lines, at, &format!("if {}\n", b.cond));
@@ -738,6 +789,13 @@ struct Expander<'a> {
     functions: &'a [Function],
     /// What the constants, parameters and literals push, by name.
     values: HashMap<String, String>,
+    /// The values of each list of constants.
+    lists: HashMap<String, Vec<String>>,
+    /// The round number that each value naming one stands for.
+    numbers: HashMap<String, usize>,
+    /// The values of lists that rounds read, each with the value of its round number and the name of its
+    /// list, until the loop of that number takes them: they are pushed before the round.
+    listed: Vec<(String, String, Op)>,
     /// The items of each array of `in`, the first to be taken first; `None` once a loop took them.
     arrays: HashMap<String, Option<Vec<String>>>,
     /// How many values each source name was given.
@@ -803,6 +861,9 @@ impl Expander<'_> {
         if self.arrays.contains_key(name) {
             return Err(format!("{name} is an array"));
         }
+        if self.lists.contains_key(name) {
+            return Err(format!("{name} is a list of constants"));
+        }
         Ok(())
     }
 
@@ -824,12 +885,39 @@ impl Expander<'_> {
                 Some(v) => Ok(v.clone()),
                 None if self.values.contains_key(n) => Ok(n.clone()),
                 None if self.arrays.contains_key(n) => Err(format!("{n} is an array: a `for` loop takes its items")),
+                None if self.lists.contains_key(n) => Err(format!("{n} is a list: `{n}[j]` is its value for round j")),
                 None => Err(format!("{n} is not defined")),
             },
             Arg::Value(v) => {
                 let name = format!("_{}", v.strip_prefix('0').filter(|r| r.starts_with('x')).unwrap_or(v));
                 self.values.insert(name.clone(), v.clone());
                 Ok(name)
+            }
+            Arg::Item(list, index) => {
+                let Some(values) = self.lists.get(list) else {
+                    return Err(format!("{list} is not a list of constants"));
+                };
+                let item = |n: usize| {
+                    values.get(n).cloned().ok_or(format!("{list} has {} values: there is no {list}[{n}]", values.len()))
+                };
+                // a number written out is a constant like any other
+                if let Ok(n) = index.parse() {
+                    return self.resolve(&Arg::Value(item(n)?), line, env, scope, out);
+                }
+                let round = env.get(index).ok_or(format!("{index} is not defined"))?;
+                let Some(&n) = self.numbers.get(round) else {
+                    return Err(format!("{index} is not the round number of a loop (`for {index} in 0..8:`)"));
+                };
+                // one value for a round, however often the round reads it
+                if let Some(known) = self.listed.iter().find(|(r, l, _)| r == round && l == list) {
+                    return Ok(known.2.results[0].clone());
+                }
+                let (code, round) = (item(n)?, round.clone());
+                let value = self.fresh(list);
+                let (results, operands) = (vec![value.clone()], Vec::new());
+                let op = Op { results, operands, code, line, via: scope.via, raw: false };
+                self.listed.push((round, list.clone(), op));
+                Ok(value)
             }
             Arg::Call(c) => {
                 let mut results = self.call(c, line, env, scope, out)?;
@@ -900,6 +988,12 @@ impl Expander<'_> {
             Stmt::Op { results, operands, code, raw, sizes } => {
                 let operands =
                     operands.iter().map(|a| self.resolve(a, line, env, scope, out)).collect::<Result<Vec<_>, _>>()?;
+                // a round number or a value of a list is pushed before the round, not where it is read
+                let numbered = |t: &&String| env.get(*t).is_some_and(|v| self.numbers.contains_key(v));
+                if let Some(t) = code.iter().find(|t| numbered(t) || t.contains('[')) {
+                    let what = if t.contains('[') { "a value of a list" } else { "the round number" };
+                    return Err(format!("{t} is {what}: name it among the operands, before the `:`"));
+                }
                 let token = |t: &String| self.values.get(t).filter(|_| is_name(t)).unwrap_or(t).clone();
                 let code = code.iter().map(token).collect::<Vec<_>>().join(" ");
                 let mut made = Vec::new();
@@ -978,10 +1072,17 @@ impl Expander<'_> {
                 }
                 out.push(Item::If(Branch { line, via: scope.via, cond, then, other, merges }));
             }
-            Stmt::Loop { count, names, array, body, sizes } => {
-                let (count, items) = match count {
-                    Some(count) => (self.number(count)?, Vec::new()),
-                    None => {
+            Stmt::Loop { count, range, names, array, body, sizes } => {
+                let (count, items, from) = match (count, range) {
+                    (Some(count), _) => (self.number(count)?, Vec::new(), None),
+                    (None, Some((from, to))) => {
+                        let (from, to) = (self.number(from)?, self.number(to)?);
+                        if to <= from {
+                            return Err(format!("the range {from}..{to} has no round"));
+                        }
+                        (to - from, Vec::new(), Some(from))
+                    }
+                    (None, None) => {
                         let items = match self.arrays.get_mut(array).filter(|_| scope.top) {
                             Some(items) => items.take().ok_or(format!("an earlier loop took the items of {array}"))?,
                             None => return Err(format!("{array} is not an array of `in`")),
@@ -993,7 +1094,7 @@ impl Expander<'_> {
                                 names.len()
                             ));
                         }
-                        (items.len() / names.len(), items)
+                        (items.len() / names.len(), items, None)
                     }
                 };
                 if count == 0 || count > MAX_ROUNDS {
@@ -1011,8 +1112,18 @@ impl Expander<'_> {
                 // a name the loop changes gets a value of its own first, where another name stands for the same
                 // value: for the loop they are two
                 self.loops += 1;
+                // what a round names: items of the array, or its number, a value of its own in every round
+                let named = |x: &mut Self, round: usize| match from {
+                    Some(from) => {
+                        let value = x.fresh(&names[0]);
+                        x.numbers.insert(value.clone(), from + round);
+                        vec![value]
+                    }
+                    None => items[round * names.len()..][..names.len()].to_vec(),
+                };
                 let (mut trial, mut after) = (self.clone(), env.clone());
-                trial.round(body, (names, sizes, line), &items[..names.len()], &outer, &mut after, inside)?;
+                let first = named(&mut trial, 0);
+                trial.round(body, (names, sizes, line), &first, &outer, &mut after, inside)?;
                 let changed: Vec<&String> = outer.iter().filter(|n| after[*n] != env[*n]).collect();
                 for n in changed {
                     let id = (self.loops, n.clone());
@@ -1026,10 +1137,29 @@ impl Expander<'_> {
                     env.insert(n.clone(), own);
                 }
                 let mut chains: Vec<Vec<String>> = outer.iter().map(|n| vec![env[n].clone()]).collect();
-                let (mut rounds, mut takes) = (Vec::new(), Vec::new());
-                for taken in (0..count).map(|r| &items[r * names.len()..][..names.len()]) {
-                    rounds.push(self.round(body, (names, sizes, line), taken, &outer, env, inside)?);
-                    takes.push(taken.iter().rev().cloned().collect());
+                let (mut rounds, mut takes, mut gives) = (Vec::new(), Vec::new(), Vec::new());
+                for r in 0..count {
+                    let taken = named(self, r);
+                    let round = self.round(body, (names, sizes, line), &taken, &outer, env, inside)?;
+                    // the number is pushed before the round, if the round reads it
+                    let number = from.filter(|_| read(&round).contains(&&taken[0])).map(|from| Op {
+                        results: taken.clone(),
+                        operands: Vec::new(),
+                        code: (from + r).to_string(),
+                        line,
+                        via: scope.via,
+                        raw: false,
+                    });
+                    // and so are the values of lists it reads
+                    let mut given: Vec<Op> = number.into_iter().collect();
+                    if from.is_some() {
+                        let (own, other) = std::mem::take(&mut self.listed).into_iter().partition(|g| g.0 == taken[0]);
+                        self.listed = other;
+                        given.extend(own.into_iter().map(|g: (String, String, Op)| g.2));
+                    }
+                    takes.push(if from.is_some() { Vec::new() } else { taken.iter().rev().cloned().collect() });
+                    gives.push(given);
+                    rounds.push(round);
                     for (chain, n) in chains.iter_mut().zip(&outer) {
                         chain.push(env[n].clone());
                     }
@@ -1041,7 +1171,7 @@ impl Expander<'_> {
                 if chains.iter().flatten().any(|v| self.values.contains_key(v)) {
                     return Err("a name that changes in the loop stands for a constant".into());
                 }
-                out.push(Item::Loop(Loop { line, rounds, takes, chains }));
+                out.push(Item::Loop(Loop { line, rounds, takes, gives, chains }));
             }
         }
         Ok(())
@@ -1166,7 +1296,7 @@ impl Expander<'_> {
                 Item::Loop(l) => self.repeated(l, &at, &pending, &later[i])?,
                 Item::If(b) => self.branched(b, &at, &pending, &later[i]),
             };
-            let Join { what, line, rounds, first, every, near, layout, body } = &join;
+            let Join { what, line, rounds, pushes, first, every, near, layout, body } = &join;
             let fail = |e: String| format!("the {what} at line {line}: {e}");
             // the layout with the smallest code, counting the code that leads to it and, where only operations
             // follow, the code after it
@@ -1274,13 +1404,20 @@ impl Expander<'_> {
                     known.1.push(best.clone());
                 }
             }
+            let numbers: usize = pushes.iter().map(Vec::len).sum();
             if let Some(blocks) = blocks.as_deref_mut() {
                 blocks.push(Block { line: 0, rounds: 1, bytes: before.len() });
                 blocks.push(Block { line: *line, rounds: *rounds, bytes: round.len() });
+                if numbers > 0 {
+                    blocks.push(Block { line: *line, rounds: 1, bytes: numbers });
+                }
             }
-            once += before.len() + counted;
+            once += before.len() + numbers + counted;
             script.extend(before);
-            script.extend(round.repeat(*rounds));
+            for r in 0..*rounds {
+                script.extend(pushes.get(r).into_iter().flatten());
+                script.extend(&round);
+            }
             (at, pending, last) = (then, Vec::new(), Some((*what, *line)));
         }
         let end = self.code(&at, output, &pending, beams).map_err(|e| match last {
@@ -1348,6 +1485,7 @@ impl Expander<'_> {
             what: "raw instructions",
             line: op.line,
             rounds: 1,
+            pushes: Vec::new(),
             first: numbered(1),
             every: None,
             near: Box::new(|_| Vec::new()),
@@ -1366,8 +1504,16 @@ impl Expander<'_> {
         later: &HashSet<&String>,
     ) -> Result<Join<'a>, String> {
         let (first, taken, count) = (&l.rounds[0], &l.takes[0], l.rounds.len());
+        // what is pushed before a round lies on top of the stack when it starts
+        let given = |round: usize| l.gives[round].iter().flat_map(|g| g.results.iter().cloned()).collect::<Vec<_>>();
+        let mut pushes = Vec::new();
+        for gives in l.gives.iter().filter(|gives| !gives.is_empty()) {
+            let codes = gives.iter().map(|g| assemble(&g.code).map_err(|e| located(g.line, g.via, e)));
+            pushes.push(codes.collect::<Result<Vec<_>, _>>()?.concat());
+        }
         // the values of before the loop that a round reads
-        let inside = made(first);
+        let mut inside = made(first);
+        inside.extend(l.gives[0].iter().flat_map(|g| &g.results));
         let mut reads: Vec<&String> = Vec::new();
         for v in read(first) {
             if !inside.contains(v) && !self.values.contains_key(v) && !taken.contains(v) && !reads.contains(&v) {
@@ -1382,7 +1528,8 @@ impl Expander<'_> {
         slots.extend(only_read.map(|r| vec![(*r).clone(); count + 1]));
         // the code of the first round is repeated: every round must be the first with other values
         let words = |round: usize| {
-            let values = l.takes[round].iter().chain(slots.iter().flat_map(|s| &s[round..round + 2]));
+            let own = l.gives[round].iter().flat_map(|g| &g.results).chain(&l.takes[round]);
+            let values = own.chain(slots.iter().flat_map(|s| &s[round..round + 2]));
             let mut words: Vec<(bool, &str)> = values.map(|v| (true, v.as_str())).collect();
             outline(&l.rounds[round], &mut words);
             words
@@ -1421,9 +1568,10 @@ impl Expander<'_> {
             let (stack, alt) = around(way, round);
             (bottom.iter().cloned().chain(taken).chain(stack).collect(), aside.iter().cloned().chain(alt).collect())
         };
+        let pushed = given(0);
         let round = move |way: &Way| {
             let ((stack, alt), after) = (kept(way, 0), kept(way, 1));
-            ((taken.iter().cloned().chain(stack).collect::<Vec<_>>(), alt), after)
+            ((taken.iter().cloned().chain(stack).chain(pushed.iter().cloned()).collect::<Vec<_>>(), alt), after)
         };
         let body = move |way: &Way, beams: &[usize], settled: bool| {
             let (before, after) = round(way);
@@ -1466,6 +1614,7 @@ impl Expander<'_> {
             what: "loop",
             line: l.line,
             rounds: count,
+            pushes,
             first: ways,
             every: Some(every.unwrap_or_default()).filter(|_| n > 0),
             near: Box::new(near),
@@ -1536,6 +1685,7 @@ impl Expander<'_> {
             what: "branch",
             line: b.line,
             rounds: 1,
+            pushes: Vec::new(),
             first: numbered(layouts.len()),
             every: None,
             near: Box::new(|_| Vec::new()),
@@ -1561,6 +1711,8 @@ struct Join<'a> {
     what: &'static str,
     line: usize,
     rounds: usize,
+    /// What is pushed before each round, for a loop whose rounds read their number; else empty.
+    pushes: Vec<Vec<u8>>,
     /// The ways that are tried first.
     first: Vec<Way>,
     /// For a loop, all its ways if they are few: all are tried if the size of a round allows that many, and
@@ -1680,6 +1832,9 @@ fn expand<'a>(
         functions: &source.functions,
         values: HashMap::new(),
         arrays: HashMap::new(),
+        lists: HashMap::new(),
+        numbers: HashMap::new(),
+        listed: Vec::new(),
         bound: HashMap::new(),
         dropped: Vec::new(),
         loops: 0,
@@ -1696,6 +1851,10 @@ fn expand<'a>(
         }
     }
     for d in &source.declared {
+        if let Some(list) = &d.list {
+            x.lists.insert(d.name.clone(), list.clone());
+            continue;
+        }
         let given = options.params.iter().rev().find(|(n, _)| d.param && n == &d.name).map(|(_, v)| value(v));
         let given = given.transpose().map_err(|e| format!("param {}: {e}", d.name))?;
         let Some(v) = given.or(d.value.clone()) else {

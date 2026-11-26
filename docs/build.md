@@ -39,7 +39,8 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
   text without spaces (`"leaf"`). A
   parameter gets its value from `--param NAME=value`. The name stands for the value as an operand, among the
   instructions, as the length of an array and as the number of rounds. A number or `0x…` may also be written
-  where an operand goes: `ok = spent 5000 : LESSTHANOREQUAL`.
+  where an operand goes: `ok = spent 5000 : LESSTHANOREQUAL`. `const NAME = [a, b, c]` is a list, with one value
+  for each round of a loop: `NAME[j]` is its value for the round whose number is `j`, and `NAME[2]` its third.
 - **Names are rebound.** `node = node sibling : CAT SHA256` gives `node` a new value. `a, b = b, a` and
   `start = node` only name values.
 - **Functions.** `fn name(values) -> results:` with an indented body. A call is `results = name(values)`, or
@@ -50,6 +51,9 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
   from the top of the stack down; `for a, b in pairs:` takes two items a round, `a` from above `b`. What a round
   names is gone after it; a name of before the loop that the body rebinds carries its value to the next round
   and past the loop. Loops go inside loops, branches and functions; only a loop at the top level takes an array.
+  `for j in 0..8:` runs eight rounds and names the number of each, from 0 to 7 (`for j in FIRST..END:` with
+  constants). The number and the values of lists (`WEIGHT[j]`) are values of the round, to be named among the
+  operands: `x = acc j WEIGHT[j] : ADD MUL`.
 - **Branches.** `if value:` runs its body where the value is 1 and the body of an `else:` at the same indentation
   where it is empty (anything else fails the script: the rule of tapscript). A low bit is `pos : 2 MOD`, not
   `pos : 1 AND`, which leaves `0x00` and not the empty item; the build refuses such a condition. A name that both sides bind, or
@@ -141,6 +145,10 @@ and on the altstack, above what lay there before, the other values the rounds ke
 - A value that is read after the loop but not in it stays below the array if it is there already. Otherwise it
   lies above the array and every round reaches past it, which costs nothing per value up to a depth of 16.
 - A constant is pushed where it is read, in every round: once the round is a macro it is there once.
+- A round number and the values of lists differ from round to round, so they are pushed before the round, the
+  number first, and the round finds them on top of the stack: the script is `0 @R 1 @R 2 @R` with the round
+  `@R` as one macro. A round that does not read its number gets none. Five layers of a signature verifier
+  written as `for j in 0..5:` are 538 bytes, and 685 written out as five calls.
 - The code before the loop brings the stack into this layout, and the code after it drops what the last round
   left and nothing reads.
 
@@ -187,6 +195,9 @@ Not checked:
 
 - The order of the rules is the tool's: which of two failing rules fails first is not fixed.
 - No loop whose number of rounds depends on the witness.
+- A round number or a value of a list cannot stand among the instructions (`x : j ADD`), where every round would
+  need code of its own. There is no arithmetic on it in the source (`2 * j`): a list holds such values. A loop
+  over an array does not name its number.
 - The code between two loops or branches is one program for the scheduler: at most 128 operations and 250
   values. The scheduler does not look across them: the layouts around a loop or a branch are chosen with the
   code next to it, not with all of the leaf.

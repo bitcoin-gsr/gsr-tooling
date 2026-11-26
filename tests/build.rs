@@ -337,8 +337,88 @@ ok = x a : EQUAL
     assert_eq!(error("in a\nout b\nraw b = a : NOSUCH"), "line 3: NOSUCH: not an opcode, a number, 0x hex or \"text\"");
 }
 
+/// A loop that names its round number: the number is pushed before each round, and the rounds are one macro.
+#[test]
+fn a_loop_reads_its_round_number() {
+    let source = "in acc\nout acc\nfor j in 0..5:\n    x = j : 64 LSHIFT\n    acc = acc x : CAT SHA256";
+    let built = build(source, &options(&[], true)).unwrap();
+    let round = |j: usize| format!("{j} 64 LSHIFT CAT SHA256");
+    assert_eq!(text(&built.plain), (0..5).map(round).collect::<Vec<_>>().join(" "));
+    // the round, and the five numbers
+    let blocks = [(3, 5, 5), (3, 1, 5)].map(|(line, rounds, bytes)| Block { line, rounds, bytes });
+    assert_eq!(built.blocks, blocks);
+    let calls = "0 call0 1 call0 2 call0 3 call0 4 call0";
+    assert_eq!(text(&built.script), format!("64 LSHIFT CAT SHA256 {calls}"), "one macro, called after each number");
+    assert!(built.program.contains("j'3 =  : 2\nx'3 = j'3 : 64 LSHIFT\n"), "{}", built.program);
+    // any range, with a constant for an end; a number that is not read is not pushed
+    let from = "const N = 9\nin acc\nout acc\nfor j in 7..N:\n    acc = acc j : ADD";
+    assert_eq!(text(&build(from, &options(&[], true)).unwrap().plain), "7 ADD 8 ADD");
+    let unread = "in acc\nout acc\nfor j in 0..3:\n    acc = acc : SHA256";
+    assert_eq!(text(&build(unread, &options(&[], true)).unwrap().plain), "SHA256 SHA256 SHA256");
+    // a function is given the number like any value, and an inner loop reads it in each of its rounds
+    let passed = "fn f(acc, j) -> acc:\n    repeat 2:\n        acc = acc j : CAT\n\
+                  in acc\nout acc\nfor j in 1..3:\n    acc = f(acc, j)";
+    assert_eq!(
+        text(&build(passed, &options(&[], true)).unwrap().plain),
+        "1 SWAP OVER CAT OVER CAT NIP 2 SWAP OVER CAT OVER CAT NIP"
+    );
+    for (source, wanted) in [
+        ("in a\nout a\nfor j in 3..3:\n    a = a j : ADD", "line 3: the range 3..3 has no round"),
+        ("in a\nout a\nfor j in 0..x:\n    a = a j : ADD", "line 3: x is not a count"),
+        (
+            "in a\nout a\nfor j, k in 0..2:\n    a = a j : ADD",
+            "line 3: a loop over a range names one value, the round number",
+        ),
+        ("in a j\nout a\nfor j in 0..2:\n    a = a j : ADD", "line 3: j is already defined"),
+        ("in a\nout a j\nfor j in 0..2:\n    a = a j : ADD", "line 2: j is not defined"),
+        (
+            "in a\nout a\nfor j in 0..2:\n    a = a : j ADD",
+            "line 4: j is the round number: name it among the operands, before the `:`",
+        ),
+    ] {
+        assert_eq!(error(source), wanted);
+    }
+}
+
+/// A list of constants has one value for each round of a loop that names its number.
+#[test]
+fn a_loop_reads_a_list_by_its_round_number() {
+    let source = "const W = [3, 0x0102, 70000]\nin acc\nout acc\n\
+                  for j in 0..3:\n    x = W[j] : 64 LSHIFT\n    y = x W[j] j : CAT CAT\n    acc = acc y : CAT SHA256";
+    let built = build(source, &options(&[], true)).unwrap();
+    // the number and the value are pushed before the round, the value once though the round reads it twice
+    let round = "DUP 64 LSHIFT SWAP ROT CAT CAT CAT SHA256";
+    assert_eq!(text(&built.plain), format!("0 3 {round} 1 513 {round} 2 70000 {round}"));
+    assert!(built.program.contains("j'2 =  : 1\nW'2 =  : 0x0102\nx'2 = W'2 : 64 LSHIFT\n"), "{}", built.program);
+    // a number written out is a constant like any other
+    let fixed = "const W = [3, 0x0102, 70000]\nin a\nout a\na = a W[2] : ADD";
+    assert_eq!(text(&build(fixed, &options(&[], true)).unwrap().plain), "70000 ADD");
+    for (source, wanted) in [
+        ("const W = [1, 2]\nin a\nout a\na = a W : ADD", "line 4: W is a list: `W[j]` is its value for round j"),
+        (
+            "const W = [1, 2]\nin a\nout a\na = a W[a] : ADD",
+            "line 4: a is not the round number of a loop (`for a in 0..8:`)",
+        ),
+        ("const W = [1, 2]\nin a\nout a\na = a W[9] : ADD", "line 4: W has 2 values: there is no W[9]"),
+        (
+            "const W = [1, 2]\nin a\nout a\nfor j in 0..3:\n    a = a W[j] : ADD",
+            "line 5: W has 2 values: there is no W[2]",
+        ),
+        (
+            "const W = [1, 2]\nin a\nout a\nfor j in 0..2:\n    a = a : W[j] ADD",
+            "line 5: W[j] is a value of a list: name it among the operands, before the `:`",
+        ),
+        ("const W = [1, 2]\nin a\nout a\nW = a : SHA256", "line 4: W is a list of constants"),
+        ("const W = [1, 2\nin a\nout a", "line 1: a `[` is not closed"),
+        ("const W = []\nin a\nout a", "line 1: a list has at least one value"),
+        ("param W = [1]\nin a\nout a", "line 1: a list is a `const`"),
+    ] {
+        assert_eq!(error(source), wanted);
+    }
+}
+
 /// A random source: operations, rules, renames and raw instructions on a few names, in branches and loops of up
-/// to three levels.
+/// to three levels, some of the loops with a round number or a list read by it.
 fn random_source(seed: u64) -> String {
     fn block(random: &mut dyn FnMut(usize) -> usize, names: &[&str], depth: usize, left: &mut usize) -> String {
         let (pad, mut text) = (" ".repeat(4 * depth), String::new());
@@ -362,9 +442,17 @@ fn random_source(seed: u64) -> String {
                 }
                 9..=10 if nested => {
                     *left -= 1;
-                    format!("repeat {}:\n{}", 2 + random(2), block(random, names, depth + 1, left))
-                        .trim_end()
-                        .to_string()
+                    // a loop, one that reads its round number, or one that reads a list by it
+                    let (rounds, j) = (2 + random(2), format!("j{depth}"));
+                    let head = match random(3) {
+                        0 => format!("repeat {rounds}:\n"),
+                        1 => {
+                            let from = random(3);
+                            format!("for {j} in {from}..{}:\n{pad}    {x} = {x} {j} : ADD\n", from + rounds)
+                        }
+                        _ => format!("for {j} in 0..{rounds}:\n{pad}    {x} = {x} LIST[{j}] : CAT\n"),
+                    };
+                    format!("{head}{}", block(random, names, depth + 1, left)).trim_end().to_string()
                 }
                 _ => format!("{x} = {x} : 2DIV"),
             };
@@ -382,7 +470,8 @@ fn random_source(seed: u64) -> String {
     let names = &["a", "b", "c", "d", "e"][..1 + random(5)];
     let turned = random(names.len());
     let out: Vec<&str> = (0..names.len()).map(|i| names[(i + turned) % names.len()]).collect();
-    format!("in {}\nout {}\n{}", names.join(" "), out.join(" "), block(&mut random, names, 0, &mut 4))
+    let list = "const LIST = [7, 0x0203, 70000]\n";
+    format!("{list}in {}\nout {}\n{}", names.join(" "), out.join(" "), block(&mut random, names, 0, &mut 4))
 }
 
 /// Whatever the source, the script that `build` gives computes it: `build` checks that itself, so a layout that

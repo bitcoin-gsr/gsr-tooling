@@ -288,7 +288,8 @@ fn scheduled_scripts_compute_their_programs() {
     assert!(programs > 400 && passed > 1500 && failed > 100, "{programs} {passed} {failed}");
 }
 
-/// A source for values: operations, swaps, loops, and branches on comparisons, which are 1 or empty.
+/// A source for values: operations, swaps, loops with and without a round number, and branches on comparisons,
+/// which are 1 or empty.
 fn random_source(seed: u64) -> String {
     fn block(random: &mut Random, names: &[&str], depth: usize, left: &mut usize) -> String {
         let (pad, mut text) = (" ".repeat(4 * depth), String::new());
@@ -314,9 +315,17 @@ fn random_source(seed: u64) -> String {
                 }
                 9..=10 if nested => {
                     *left -= 1;
-                    format!("repeat {}:\n{}", 2 + random.below(2), block(random, names, depth + 1, left))
-                        .trim_end()
-                        .to_string()
+                    // a loop, one that reads its round number, or one that reads a list by it
+                    let (rounds, j) = (2 + random.below(2), format!("j{depth}"));
+                    let head = match random.below(3) {
+                        0 => format!("repeat {rounds}:\n"),
+                        1 => {
+                            let from = random.below(3);
+                            format!("for {j} in {from}..{}:\n{pad}    {x} = {x} {j} : ADD\n", from + rounds)
+                        }
+                        _ => format!("for {j} in 0..{rounds}:\n{pad}    {x} = {x} LIST[{j}] : CAT\n"),
+                    };
+                    format!("{head}{}", block(random, names, depth + 1, left)).trim_end().to_string()
                 }
                 11 => format!("{x} = {x} : SHA256 5 LEFT"),
                 12 => format!("{x} = {x} 3 : MUL"),
@@ -336,7 +345,13 @@ fn random_source(seed: u64) -> String {
         true => ("xs[3] ", format!("for x in xs:\n    {0} = {0} x : CAT SHA256 6 LEFT\n", names[0])),
         false => ("", String::new()),
     };
-    format!("in {given}{}\nout {}\n{taken}{}", names.join(" "), out.join(" "), block(&mut random, names, 0, &mut 4))
+    let list = "const LIST = [7, 0x0203, 70000]\n";
+    format!(
+        "{list}in {given}{}\nout {}\n{taken}{}",
+        names.join(" "),
+        out.join(" "),
+        block(&mut random, names, 0, &mut 4)
+    )
 }
 
 /// What `gsr build` makes of a source computes the expanded program, before and after compression: the script
