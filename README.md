@@ -464,9 +464,15 @@ compresses with each candidate threshold, a few at a time.
 ```sh
 cargo test                                                # unit tests, every command, random programs and sources
 cargo clippy --all-targets && cargo fmt --check
-GSR_REFERENCE_DIR=dir cargo test --release -- --ignored   # larger reference scripts, see tests/reference.rs
+GSR_REFERENCE_DIR=dir cargo test --release --test reference -- --ignored   # larger scripts, see tests/reference.rs
+GSR_BITCOIN_UTIL=path/to/bitcoin-util cargo test --release --lib --test consensus -- --ignored   # on Bitcoin Core
 contrib/extract-core.py ~/bitcoin [commit]                # refresh tests/data/core from Bitcoin Core
 ```
+
+The last command runs scripts on values with Bitcoin Core's interpreter, through `bitcoin-util evalscript` of the
+gsr branch: the opcodes against what the size analysis takes them to do, the opcodes whose operands the check
+takes as unordered, the opcode table, and scheduled scripts and built leaves, with and without macros, against
+a script compiled from the same program without a search. See [tests/consensus.rs](tests/consensus.rs).
 
 `contrib/bip441-vectors/` generates the BIP 441 test vector files for the bips repository and Bitcoin Core, and
 `evaluator.py` there checks them independently; see [its README](contrib/bip441-vectors/README.md).

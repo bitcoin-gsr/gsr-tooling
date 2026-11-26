@@ -684,4 +684,41 @@ mod tests {
             assert!(m.run(&assemble(code).unwrap()).is_err(), "{code}");
         }
     }
+
+    /// What the check takes for granted about the opcodes holds of Bitcoin Core's interpreter: the operands of
+    /// the [`COMMUTATIVE`] opcodes may come in either order, and `OP_CAT` may be grouped either way.
+    #[test]
+    #[ignore = "needs GSR_BITCOIN_UTIL"]
+    fn consensus_has_the_opcodes_the_check_knows() {
+        use crate::evalscript::{each, Core, Random};
+        let core = Core::new();
+        let mut random = Random::new(2);
+        let cases: Vec<(u8, Vec<u8>, Vec<u8>)> = COMMUTATIVE
+            .iter()
+            .flat_map(|&op| (0..300).map(|_| (op, random.item(), random.item())).collect::<Vec<_>>())
+            .collect();
+        let ways = each(&cases, |(op, a, b)| {
+            (core.run(&[*op], &[a.clone(), b.clone()]).ok(), core.run(&[*op], &[b.clone(), a.clone()]).ok())
+        });
+        let mut passed = 0;
+        for ((op, a, b), (one, other)) in cases.iter().zip(ways) {
+            assert_eq!(one, other, "{op:#x} on {a:x?} and {b:x?}");
+            passed += one.is_some() as usize;
+        }
+        // the two rules among them fail on most pairs
+        assert!(passed > 12 * 290, "{passed}");
+        // an opcode that is not among them tells the orders apart
+        assert_ne!(core.run(&[0x94], &[vec![5], vec![3]]).ok(), core.run(&[0x94], &[vec![3], vec![5]]).ok());
+        let triples: Vec<[Vec<u8>; 3]> = (0..300).map(|_| [random.item(), random.item(), random.item()]).collect();
+        let grouped = each(&triples, |items| {
+            // a b c CAT CAT against a b CAT c CAT, with c on the altstack meanwhile
+            let right_first = core.run(&[OP_CAT, OP_CAT], items);
+            let left_first = core.run(&[0x6b, OP_CAT, 0x6c, OP_CAT], items);
+            (right_first, left_first)
+        });
+        for (items, (one, other)) in triples.iter().zip(grouped) {
+            assert_eq!(one.as_deref(), Ok(&[items.concat()][..]), "{items:x?}");
+            assert_eq!(one, other, "{items:x?}");
+        }
+    }
 }

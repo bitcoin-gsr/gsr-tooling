@@ -6,7 +6,7 @@
 //! into `<name>.anchored.hex`, and `gsr::schedule` must turn each program `schedule/<name>.txt` into at most
 //! `schedule/<name>.best` bytes, with `schedule/<name>.hand.hex`, if there, a script that computes the program:
 //!
-//!     GSR_REFERENCE_DIR=path cargo test --release -- --ignored
+//!     GSR_REFERENCE_DIR=path cargo test --release --test reference -- --ignored
 
 use std::path::Path;
 

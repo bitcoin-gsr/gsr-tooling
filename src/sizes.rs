@@ -795,11 +795,57 @@ mod tests {
             0x87 => bit(a[0] == a[1]),
             0x91 => bit(number(&a[0]).is_zero()),
             0x9c => bit(number(&a[0]) == number(&a[1])),
+            0x92 => bit(!number(&a[0]).is_zero()),
+            0x9a => bit(!number(&a[0]).is_zero() && !number(&a[1]).is_zero()),
+            0x9b => bit(!number(&a[0]).is_zero() || !number(&a[1]).is_zero()),
+            0x9e => bit(number(&a[0]) != number(&a[1])),
             0x9f => bit(number(&a[0]) < number(&a[1])),
+            0xa0 => bit(number(&a[0]) > number(&a[1])),
+            0xa1 => bit(number(&a[0]) <= number(&a[1])),
+            0xa2 => bit(number(&a[0]) >= number(&a[1])),
             0xa5 => bit(number(&a[1]) <= number(&a[0]) && number(&a[0]) < number(&a[2])),
             _ => return None,
         })
     }
+
+    /// The opcodes [`run`] knows, each with the number of items it takes.
+    const MODELLED: [(u8, usize); 35] = [
+        (OP_CAT, 2),
+        (0x7f, 3),
+        (0x80, 2),
+        (0x81, 2),
+        (0x82, 1),
+        (0x83, 1),
+        (0xcf, 1),
+        (0x84, 2),
+        (0x85, 2),
+        (0x86, 2),
+        (0x8b, 1),
+        (0x8c, 1),
+        (0x8d, 1),
+        (0x8e, 1),
+        (0x93, 2),
+        (0x94, 2),
+        (0x95, 2),
+        (0x96, 2),
+        (0x97, 2),
+        (0x98, 2),
+        (0x99, 2),
+        (0xa3, 2),
+        (0xa4, 2),
+        (0x87, 2),
+        (0x91, 1),
+        (0x9f, 2),
+        (0xa5, 3),
+        (0x9c, 2),
+        (0x92, 1),
+        (0x9a, 2),
+        (0x9b, 2),
+        (0x9e, 2),
+        (0xa0, 2),
+        (0xa1, 2),
+        (0xa2, 2),
+    ];
 
     /// The size [`made`] gives holds of what the opcode leaves, for operands that have the sizes it was given.
     #[test]
@@ -811,35 +857,6 @@ mod tests {
             state ^= state << 17;
             (state >> 33) % n
         };
-        let opcodes: [(u8, usize); 27] = [
-            (OP_CAT, 2),
-            (0x7f, 3),
-            (0x80, 2),
-            (0x81, 2),
-            (0x82, 1),
-            (0x83, 1),
-            (0xcf, 1),
-            (0x84, 2),
-            (0x85, 2),
-            (0x86, 2),
-            (0x8b, 1),
-            (0x8c, 1),
-            (0x8d, 1),
-            (0x8e, 1),
-            (0x93, 2),
-            (0x94, 2),
-            (0x95, 2),
-            (0x96, 2),
-            (0x97, 2),
-            (0x98, 2),
-            (0x99, 2),
-            (0xa3, 2),
-            (0xa4, 2),
-            (0x87, 2),
-            (0x91, 1),
-            (0x9f, 2),
-            (0xa5, 3),
-        ];
         let mut ran = 0;
         for _ in 0..400_000 {
             let value = |random: &mut dyn FnMut(u64) -> u64| {
@@ -852,7 +869,7 @@ mod tests {
                 }
                 bytes
             };
-            let (op, arity) = opcodes[random(opcodes.len() as u64) as usize];
+            let (op, arity) = MODELLED[random(MODELLED.len() as u64) as usize];
             let values: Vec<Vec<u8>> = (0..arity).map(|_| value(&mut random)).collect();
             // each operand as itself, as one of two values, as a number of its length or as anything
             let sizes: Vec<Size> = values
@@ -875,6 +892,116 @@ mod tests {
             ran += 1;
         }
         assert!(ran > 300_000);
+    }
+
+    /// Bitcoin Core's interpreter runs the opcodes as [`run`] does, and what it leaves has the size [`made`]
+    /// gives. So the test above is about the consensus code, and not only about what this crate takes it for.
+    #[test]
+    #[ignore = "needs GSR_BITCOIN_UTIL"]
+    fn consensus_runs_the_opcodes_alike() {
+        use crate::evalscript::{each, Core, Random};
+        let core = Core::new();
+        let mut random = Random::new(1);
+        // the hashes, which have no model here: only their size is compared
+        let hashes = [(0xa6, 1), (0xa7, 1), (0xa8, 1), (0xa9, 1), (0xaa, 1)];
+        let opcodes: Vec<(u8, usize)> = MODELLED.into_iter().chain(hashes).collect();
+        let cases: Vec<(u8, Vec<Vec<u8>>, Vec<Size>)> = (0..12_000)
+            .map(|_| {
+                let (op, arity) = opcodes[random.below(opcodes.len())];
+                let values: Vec<Vec<u8>> = (0..arity).map(|_| random.item()).collect();
+                let sizes = values.iter().map(|v| match random.below(3) {
+                    0 => Size::of(v),
+                    1 => Size::bytes(0, v.len() as u32).settled().unwrap(),
+                    _ => Size::any(),
+                });
+                (op, values.clone(), sizes.collect())
+            })
+            .collect();
+        let left = each(&cases, |(op, values, _)| core.run(&[*op], values));
+        let (mut passed, mut failed) = (0, 0);
+        for ((op, values, sizes), left) in cases.iter().zip(left) {
+            let case = format!("{op:#x} on {values:x?}");
+            // where the interpreter fails: nothing below zero, no division by zero, no item above the limit
+            let number = |i: usize| Num::of_bytes(&values[i]);
+            let bits = |len: usize| number(1).to_u64().map_or(u64::MAX, |bits| bits.saturating_add(8 * len as u64));
+            let fails = match op {
+                0x8c => number(0).is_zero(),
+                0x94 => number(0) < number(1),
+                0x96 | 0x97 => number(1).is_zero(),
+                0x98 => bits(values[0].len()) > 8 * MAX_ITEM as u64,
+                _ => false,
+            };
+            assert_eq!(left.is_err(), fails, "{case}: {left:?}");
+            let Ok(mut left) = left else {
+                failed += 1;
+                continue;
+            };
+            let result = left.pop().expect("an item");
+            // OP_SIZE keeps its item
+            assert_eq!(left, if *op == 0x82 { values.clone() } else { Vec::new() }, "{case}");
+            if let Some(modelled) = run(*op, values) {
+                assert_eq!(result, modelled, "{case}");
+            }
+            let size = made(*op, &sizes.iter().collect::<Vec<_>>());
+            assert!(holds(&size, &result), "{case} of {sizes:?} leaves {result:x?}, not {size:?}");
+            passed += 1;
+        }
+        assert!(passed > 10_000 && failed > 100, "{passed} {failed}");
+    }
+
+    /// The rules the sizes learn from are the interpreter's: where a script only passes on some values, it is
+    /// on the values [`Rules`] takes it to be.
+    #[test]
+    #[ignore = "needs GSR_BITCOIN_UTIL"]
+    fn consensus_has_the_rules() {
+        use crate::evalscript::Core;
+        let core = Core::new();
+        let passes = |script: &[u8], stack: &[&[u8]]| {
+            core.run(script, &stack.iter().map(|item| item.to_vec()).collect::<Vec<_>>()).is_ok()
+        };
+        // OP_VERIFY passes on a number that is not zero, however long
+        for (item, pass) in
+            [(&[][..], false), (&[0], false), (&[0, 0], false), (&[1], true), (&[0, 1], true), (&[0x80], true)]
+        {
+            assert_eq!(passes(&[0x69], &[item]), pass, "VERIFY on {item:x?}");
+        }
+        // OP_IF and OP_NOTIF take the empty item and 1, nothing else
+        for (item, pass) in
+            [(&[][..], true), (&[1], true), (&[0], false), (&[2], false), (&[1, 0], false), (&[0, 0], false)]
+        {
+            assert_eq!(passes(&[0x63, 0x68], &[item]), pass, "IF on {item:x?}");
+            assert_eq!(passes(&[0x64, 0x68], &[item]), pass, "NOTIF on {item:x?}");
+        }
+        // OP_EQUALVERIFY compares bytes, OP_NUMEQUALVERIFY numbers
+        assert!(passes(&[0x88], &[&[1], &[1]]) && !passes(&[0x88], &[&[1], &[1, 0]]));
+        assert!(passes(&[0x9d], &[&[1], &[1, 0]]) && !passes(&[0x9d], &[&[1], &[2]]));
+        // OP_PICK and OP_ROLL take an index in any encoding
+        let items: [&[u8]; 3] = [&[0xaa], &[0xbb], &[1, 0]];
+        assert_eq!(core.run(&[0x79], &items.map(<[u8]>::to_vec)), Ok(vec![vec![0xaa], vec![0xbb], vec![0xaa]]));
+        assert_eq!(core.run(&[0x7a], &items.map(<[u8]>::to_vec)), Ok(vec![vec![0xbb], vec![0xaa]]));
+        // OP_RIPEMD160 and OP_SHA1 take at most 520 bytes, the other hashes any
+        let (most, more) = (vec![7u8; MAX_HASHED as usize], vec![7u8; MAX_HASHED as usize + 1]);
+        for op in [0xa6, 0xa7, 0xa8, 0xa9, 0xaa] {
+            assert!(passes(&[op], &[&most]), "{op:#x}");
+            assert_eq!(passes(&[op], &[&more]), op > 0xa7, "{op:#x}");
+        }
+        // an item has at most 4,000,000 bytes
+        let half = vec![7u8; MAX_ITEM as usize / 2];
+        assert!(passes(&[OP_CAT], &[&half, &half]));
+        assert!(!passes(&[OP_CAT], &[&half, &[&half[..], &[7]].concat()]));
+        // OP_LSHIFT adds the bytes of the shift whatever the value, and OP_RSHIFT keeps zero bytes
+        let run = |script: &[u8], item: &[u8]| core.run(script, &[item.to_vec()]).unwrap().pop().unwrap();
+        assert_eq!(run(&[0x51, 0x98], &[1]), [2, 0]);
+        assert_eq!(run(&[0x58, 0x99], &[1, 1, 0]), [1, 0]);
+        // OP_TWEAKADD takes two items of 32 bytes and leaves one
+        let key = (0x79be667e_f9dcbbac_55a06295_ce870b07_u128, 0x029bfcdb_2dce28d9_59f2815b_16f81798_u128);
+        let key = [key.0.to_be_bytes(), key.1.to_be_bytes()].concat();
+        let tweak = [1u8; 32];
+        let ways =
+            [core.run(&[0xbe], &[tweak.to_vec(), key.clone()]), core.run(&[0xbe], &[key.clone(), tweak.to_vec()])];
+        assert!(ways.iter().any(|left| matches!(left.as_deref(), Ok([item]) if item.len() == 32)), "{ways:?}");
+        assert!(!passes(&[0xbe], &[&tweak[1..], &key]) && !passes(&[0xbe], &[&tweak, &key[1..]]));
+        assert!(!passes(&[0xbe], &[&key, &tweak[1..]]) && !passes(&[0xbe], &[&key[1..], &tweak]));
     }
 
     #[test]

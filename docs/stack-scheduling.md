@@ -137,7 +137,11 @@ The check does not cover:
 
 - the varops a spend pays, which depend on the schedule (`OP_ROLL` pays for the items it moves);
 - the limits on the number of stack items and on their total size, which the copies count towards;
-- which instruction a failing input fails at.
+- which instruction a failing input fails at;
+- what the opcodes do. A pass says that the script applies the program's opcodes to the same operands, whatever
+  they compute. The tests in `tests/consensus.rs` run scheduled scripts on values with Bitcoin Core's
+  interpreter, against a script compiled from the same program without a search, and compare what the check
+  takes for granted about the opcodes with what the interpreter does.
 
 ## Sizes
 

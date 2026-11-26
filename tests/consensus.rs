@@ -1,0 +1,481 @@
+//! Scripts run on values by Bitcoin Core's interpreter (`bitcoin-util evalscript` of the gsr branch).
+//!
+//! The check of `gsr schedule` and `gsr build` compares terms: it does not know what an opcode does. Here the
+//! scripts run. A script that the tools made is compared with a script that [`plain`] writes for the same
+//! program without them, on the same items: both pass or both fail, and where they pass they leave the same.
+//!
+//!     GSR_BITCOIN_UTIL=path/to/bitcoin-util cargo test --release --lib --test consensus -- --ignored
+//!
+//! `--lib` adds the tests of the opcodes themselves, which are with what they test (`src/sizes.rs`,
+//! `src/symbolic.rs`).
+
+mod evalscript;
+
+use std::collections::HashMap;
+
+use evalscript::{each, Core, Random};
+use gsr::opcodes::Opcode;
+use gsr::{assemble, build, schedule, Options, Program};
+
+const OP_IF: u8 = 0x63;
+const OP_ELSE: u8 = 0x67;
+const OP_ENDIF: u8 = 0x68;
+const OP_TOALTSTACK: u8 = 0x6b;
+const OP_FROMALTSTACK: u8 = 0x6c;
+
+/// A program compiled without a search and without a check, as plainly as it can be: every value stays where
+/// it was made, and whatever reads one copies it to the top with `OP_PICK`. The outputs are copied to the top
+/// at the end, so the script leaves them above everything else.
+struct Plain {
+    code: Vec<u8>,
+    /// How many items there are.
+    height: usize,
+    /// Where each value lies, from the bottom.
+    place: HashMap<String, usize>,
+}
+
+/// A name without the size declared for it.
+fn bare(name: &str) -> &str {
+    name.split(':').next().unwrap()
+}
+
+/// The stacks that the `in` or `out` line of `program` names, sizes included.
+fn stacks<'a>(program: &'a str, word: &str) -> (Vec<&'a str>, Vec<&'a str>) {
+    let lines = program.lines().map(|l| l.split('#').next().unwrap().trim());
+    let line = lines.filter(|l| !l.contains('=')).find(|l| l.split_whitespace().next() == Some(word));
+    let line = line.map_or("", |l| &l[word.len()..]);
+    let side = |s: &'a str| s.split_whitespace().collect::<Vec<_>>();
+    let (stack, alt) = line.split_once('|').unwrap_or((line, ""));
+    (side(stack), side(alt))
+}
+
+/// The items the interpreter starts with for the stacks `(stack, altstack)`: those of the altstack come on top,
+/// its top first, so that as many `OP_TOALTSTACK` put them there.
+fn started<'a>((stack, alt): (Vec<&'a str>, Vec<&'a str>)) -> Vec<&'a str> {
+    stack.into_iter().chain(alt.into_iter().rev()).collect()
+}
+
+impl Plain {
+    /// The script, the inputs in the order the interpreter starts with, and how many items it leaves on top.
+    fn of(program: &str) -> (Vec<u8>, Vec<String>, usize) {
+        let lines: Vec<&str> = program.lines().map(|l| l.split('#').next().unwrap().trim()).collect();
+        let lines: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+        let layout = |word: &str| started(stacks(program, word)).into_iter().map(bare).collect::<Vec<_>>();
+        let (input, output) = (layout("in"), layout("out"));
+        let place = input.iter().enumerate().map(|(i, n)| (n.to_string(), i)).collect();
+        let mut plain = Plain { code: Vec::new(), height: input.len(), place };
+        let operations: Vec<&str> = lines
+            .into_iter()
+            .filter(|l| l.contains('=') || matches!(*l, "else" | "end") || l.starts_with("if "))
+            .collect();
+        plain.block(&operations);
+        for name in &output {
+            plain.copy(name);
+        }
+        (plain.code, input.iter().map(|n| n.to_string()).collect(), output.len())
+    }
+
+    /// Copies a value to the top, or pushes a number or data written in its place.
+    fn copy(&mut self, value: &str) {
+        let push = match self.place.get(value) {
+            Some(at) => format!("{} PICK", self.height - 1 - at),
+            None => value.to_string(),
+        };
+        self.code.extend(assemble(&push).unwrap_or_else(|e| panic!("{value}: {e}")));
+        self.height += 1;
+    }
+
+    fn name(&mut self, name: &str) {
+        self.place.insert(bare(name).to_string(), self.height);
+        self.height += 1;
+    }
+
+    fn block(&mut self, lines: &[&str]) {
+        let mut at = 0;
+        while at < lines.len() {
+            let line = lines[at];
+            at += 1;
+            if let Some(condition) = line.strip_prefix("if ") {
+                // the sides, and the lines after `end` that say which values of them live on
+                let mut depth = 0;
+                let (mut middle, mut end) = (None, at);
+                loop {
+                    match lines[end] {
+                        "end" if depth == 0 => break,
+                        "end" => depth -= 1,
+                        "else" if depth == 0 => middle = Some(end),
+                        l if l.starts_with("if ") => depth += 1,
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                let merged = |l: &&&str| l.contains(" else ") && !l.contains(':');
+                let merges: Vec<(&str, &str, &str)> = lines[end + 1..]
+                    .iter()
+                    .take_while(merged)
+                    .map(|l| {
+                        let (name, sides) = l.split_once('=').unwrap();
+                        let (first, second) = sides.split_once(" else ").unwrap();
+                        (name.trim(), first.trim(), second.trim())
+                    })
+                    .collect();
+                let sides = [&lines[at..middle.unwrap_or(end)], &lines[middle.map_or(end, |m| m + 1)..end]];
+                self.copy(condition.trim());
+                self.code.push(OP_IF);
+                self.height -= 1;
+                let (height, place) = (self.height, self.place.clone());
+                for (second, side) in sides.into_iter().enumerate() {
+                    self.block(side);
+                    // what lives on goes to the top, and what the side made besides is dropped below it
+                    for (_, a, b) in &merges {
+                        self.copy(if second == 1 { b } else { a });
+                    }
+                    for _ in 0..self.height - height - merges.len() {
+                        self.code.extend(assemble(&format!("{} ROLL DROP", merges.len())).unwrap());
+                    }
+                    (self.height, self.place) = (height, place.clone());
+                    self.code.push(if second == 1 { OP_ENDIF } else { OP_ELSE });
+                }
+                for (name, ..) in &merges {
+                    self.name(name);
+                }
+                at = end + 1 + merges.len();
+                continue;
+            }
+            let (results, rest) = line.strip_prefix("raw ").unwrap_or(line).split_once('=').unwrap();
+            let results: Vec<&str> = results.split_whitespace().collect();
+            let Some((operands, instructions)) = rest.split_once(':') else {
+                // other names for values
+                for (name, value) in results.iter().zip(rest.split_whitespace()) {
+                    let at = self.place[value];
+                    self.place.insert(bare(name).to_string(), at);
+                }
+                continue;
+            };
+            let operands: Vec<&str> = operands.split_whitespace().collect();
+            for operand in &operands {
+                self.copy(operand);
+            }
+            self.code.extend(assemble(instructions).unwrap_or_else(|e| panic!("{line}: {e}")));
+            self.height -= operands.len();
+            for name in results {
+                self.name(name);
+            }
+        }
+    }
+}
+
+/// What `script` leaves for the stacks of `program`, with the items of the altstack on the stack as
+/// [`started`] has them, before and after.
+fn piece(core: &Core, program: &str, script: &[u8], items: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+    let alt = |word: &str| stacks(program, word).1.len();
+    let around = [vec![OP_TOALTSTACK; alt("in")], script.to_vec(), vec![OP_FROMALTSTACK; alt("out")]].concat();
+    core.run(&around, items)
+}
+
+/// What the plain script of `program` leaves on top.
+fn expected(core: &Core, program: &str, items: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+    let (code, _, outputs) = Plain::of(program);
+    core.run(&code, items).map(|mut left| left.split_off(left.len() - outputs))
+}
+
+/// An item for each input of `program`, the same for a name that comes twice, and of the size declared for it.
+fn inputs(program: &str, random: &mut Random) -> Vec<Vec<u8>> {
+    let mut made: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut item = |word: &&str| {
+        let (name, size) = word.split_once(':').unwrap_or((word, ""));
+        let value = match (size.parse::<usize>(), size.strip_prefix('<').map(|n| n.parse::<usize>().unwrap())) {
+            (Ok(bytes), _) => (0..bytes).map(|_| random.below(256) as u8).collect(),
+            (_, Some(bound)) => {
+                let number = random.below(bound).to_le_bytes();
+                number[..number.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)].to_vec()
+            }
+            _ => random.item(),
+        };
+        made.entry(name.to_string()).or_insert(value).clone()
+    };
+    started(stacks(program, "in")).iter().map(&mut item).collect()
+}
+
+/// A program for values: operations whose operands may come in either order and ones that tell them apart,
+/// with few rules, so that most runs pass.
+fn random_program(seed: u64) -> String {
+    let mut random = Random::new(seed);
+    let name = |i: usize| format!("v{i}");
+    let (on_stack, on_alt) = (1 + random.below(4), random.below(3));
+    let given: Vec<String> =
+        (0..on_stack + on_alt).map(|i| name(if random.below(8) == 0 { random.below(i + 1) } else { i })).collect();
+    let mut text = format!("in {} | {}\n", given[..on_stack].join(" "), given[on_stack..].join(" "));
+    let mut values: Vec<String> = (0..on_stack + on_alt).map(name).filter(|n| given.contains(n)).collect();
+    let (mut lines, mut unused) = (String::new(), Vec::new());
+    for _ in 0..2 + random.below(7) {
+        let templates: [(usize, usize, &str); 30] = [
+            (0, 1, "7"),
+            (0, 1, "0x00112233"),
+            (1, 1, "SHA256"),
+            (1, 1, "HASH160 3 LEFT"),
+            (1, 1, "1ADD"),
+            (1, 1, "0NOTEQUAL"),
+            (1, 1, "2 RSHIFT"),
+            (1, 1, "9 LSHIFT"),
+            (1, 2, "SIZE"),
+            (2, 1, "CAT"),
+            (2, 1, "ADD"),
+            (2, 1, "MUL"),
+            (2, 1, "AND"),
+            (2, 1, "OR"),
+            (2, 1, "XOR"),
+            (2, 1, "MIN"),
+            (2, 1, "MAX"),
+            (2, 1, "EQUAL"),
+            (2, 1, "NUMEQUAL"),
+            (2, 1, "NUMNOTEQUAL"),
+            (2, 1, "BOOLAND"),
+            (2, 1, "BOOLOR"),
+            (2, 1, "LESSTHAN"),
+            (2, 1, "GREATERTHANOREQUAL"),
+            (2, 1, "1ADD DIV"),
+            (2, 1, "MAX 2 RIGHT"),
+            (3, 1, "WITHIN"),
+            (3, 1, "CAT ADD"),
+            (2, 1, "SUB"),
+            (2, 0, "NUMEQUALVERIFY"),
+        ];
+        let (takes, gives, code) = templates[random.below(templates.len())];
+        let operands: Vec<String> = (0..takes).map(|_| values[random.below(values.len())].clone()).collect();
+        let results: Vec<String> = (0..gives).map(|k| name(100 + values.len() + k)).collect();
+        lines += &format!("{} = {} : {code}\n", results.join(" "), operands.join(" "));
+        unused.retain(|v| !operands.contains(v));
+        unused.extend(results.iter().cloned());
+        values.extend(results);
+    }
+    let mut side = |most: usize| {
+        let names: Vec<String> = (0..random.below(most)).map(|_| values[random.below(values.len())].clone()).collect();
+        unused.retain(|v| !names.contains(v));
+        names.join(" ")
+    };
+    text += &format!("out {} | {}\n{lines}", side(4), side(3));
+    text + &format!("drop {}\n", unused.join(" "))
+}
+
+/// The script `gsr schedule` finds computes the program: on every stack it leaves what the plain script leaves,
+/// and fails where that fails.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn scheduled_scripts_compute_their_programs() {
+    let core = Core::new();
+    let seeds: Vec<u64> = (0..600).collect();
+    let counts = each(&seeds, |&seed| {
+        let text = random_program(seed);
+        // a program that the sizes refuse, or that only names values, is not one to run
+        let Ok(program) = Program::parse(&text) else { return (0, 0, 0) };
+        let Ok(found) = schedule(&program, &[60]) else { return (0, 0, 0) };
+        let mut random = Random::new(seed + 1_000_000);
+        let (mut passed, mut failed) = (0, 0);
+        for _ in 0..6 {
+            let items = inputs(&text, &mut random);
+            let (wanted, left) = (expected(&core, &text, &items), piece(&core, &text, &found.script, &items));
+            match (&wanted, &left) {
+                (Ok(wanted), Ok(left)) if wanted == left => passed += 1,
+                (Err(_), Err(_)) => failed += 1,
+                _ => panic!("{text}on {items:x?}\n{} leaves {left:x?}, not {wanted:x?}", found.text()),
+            }
+        }
+        (1, passed, failed)
+    });
+    let (programs, passed, failed) = counts.iter().fold((0, 0, 0), |a, c| (a.0 + c.0, a.1 + c.1, a.2 + c.2));
+    eprintln!("{programs} programs: {passed} runs passed and {failed} failed, alike in both scripts");
+    assert!(programs > 400 && passed > 1500 && failed > 100, "{programs} {passed} {failed}");
+}
+
+/// A source for values: operations, swaps, loops, and branches on comparisons, which are 1 or empty.
+fn random_source(seed: u64) -> String {
+    fn block(random: &mut Random, names: &[&str], depth: usize, left: &mut usize) -> String {
+        let (pad, mut text) = (" ".repeat(4 * depth), String::new());
+        for _ in 0..1 + random.below(3) {
+            let (x, y) = (names[random.below(names.len())], names[random.below(names.len())]);
+            let nested = depth < 3 && *left > 0;
+            let line = match random.below(15) {
+                0 => format!("{x} = {x} {y} : CAT"),
+                1 => format!("{x} = {y} {x} : ADD"),
+                2 => format!("{x} = {x} : 1 RSHIFT"),
+                3 => format!("{x} = {x} {y} : XOR"),
+                4 if x != y => format!("{x}, {y} = {y}, {x}"),
+                5 => format!("t = {x} {y} : LESSTHAN\n{pad}raw {x} = {x} t : IF SHA256 ELSE HASH160 ENDIF"),
+                6..=8 if nested => {
+                    *left -= 1;
+                    let test = ["LESSTHAN", "NUMEQUAL", "2 MOD SWAP 2 MOD EQUAL"][random.below(3)];
+                    let mut branch =
+                        format!("t = {x} {y} : {test}\n{pad}if t:\n{}", block(random, names, depth + 1, left));
+                    if random.below(2) == 0 {
+                        branch += &format!("{pad}else:\n{}", block(random, names, depth + 1, left));
+                    }
+                    branch.trim_end().to_string()
+                }
+                9..=10 if nested => {
+                    *left -= 1;
+                    format!("repeat {}:\n{}", 2 + random.below(2), block(random, names, depth + 1, left))
+                        .trim_end()
+                        .to_string()
+                }
+                11 => format!("{x} = {x} : SHA256 5 LEFT"),
+                12 => format!("{x} = {x} 3 : MUL"),
+                13 => format!("{x} = {x} {y} : SUB"),
+                _ => format!("{x} = {x} : 2DIV"),
+            };
+            text += &format!("{pad}{line}\n");
+        }
+        text
+    }
+    let mut random = Random::new(seed);
+    let names = &["a", "b", "c", "d", "e"][..1 + random.below(5)];
+    let turned = random.below(names.len());
+    let out: Vec<&str> = (0..names.len()).map(|i| names[(i + turned) % names.len()]).collect();
+    let array = random.below(3) == 0;
+    let (given, taken) = match array {
+        true => ("xs[3] ", format!("for x in xs:\n    {0} = {0} x : CAT SHA256 6 LEFT\n", names[0])),
+        false => ("", String::new()),
+    };
+    format!("in {given}{}\nout {}\n{taken}{}", names.join(" "), out.join(" "), block(&mut random, names, 0, &mut 4))
+}
+
+/// What `gsr build` makes of a source computes the expanded program, before and after compression: the script
+/// with its macros leaves what the script without them leaves, and both what the plain script leaves.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn built_scripts_compute_their_programs() {
+    let core = Core::new();
+    let seeds: Vec<u64> = (0..400).collect();
+    let options = Options { beams: vec![40], piece: true, ..Options::default() };
+    let counts = each(&seeds, |&seed| {
+        let source = random_source(seed);
+        // a source that the build refuses: a loop without code, or a branch that the sizes decide
+        let Ok(built) = build(&source, &options) else { return (0, 0, 0, 0) };
+        let mut random = Random::new(seed + 2_000_000);
+        let (mut passed, mut failed) = (0, 0);
+        for _ in 0..5 {
+            let items = inputs(&built.program, &mut random);
+            let wanted = expected(&core, &built.program, &items);
+            for script in [&built.plain, &built.script] {
+                let left = core.run(script, &items);
+                match (&wanted, &left) {
+                    (Ok(wanted), Ok(left)) if wanted == left => passed += 1,
+                    (Err(_), Err(_)) => failed += 1,
+                    _ => panic!("{source}{}on {items:x?}\nleaves {left:x?}, not {wanted:x?}", built.program),
+                }
+            }
+        }
+        (1, passed, failed, (built.script != built.plain) as usize)
+    });
+    let sum = |f: fn(&(usize, usize, usize, usize)) -> usize| counts.iter().map(f).sum::<usize>();
+    let (sources, passed, failed, compressed) = (sum(|c| c.0), sum(|c| c.1), sum(|c| c.2), sum(|c| c.3));
+    eprintln!("{sources} sources, {compressed} with macros: {passed} runs passed and {failed} failed, alike");
+    assert!(
+        sources > 250 && compressed > 30 && passed > 1500 && failed > 20,
+        "{sources} {compressed} {passed} {failed}"
+    );
+}
+
+/// A Merkle path of eight levels, with the node on the right where the position is odd.
+const MERKLE: &str = "
+param ROOT
+const LEVELS = 8
+
+fn parent(node:32, sibling:32, pos) -> node:32, pos:
+    bit  = pos : 2 MOD
+    l, r = node, sibling
+    if bit:
+        l, r = r, l
+    node = l r : CAT SHA256
+    pos  = pos : 1 RSHIFT
+
+in  path[LEVELS]:32 leaf:116 pos:<256
+out ok
+node = leaf : SHA256
+for sibling in path:
+    node, pos = parent(node, sibling, pos)
+drop pos
+ok = node ROOT : EQUAL
+";
+
+/// A leaf does what its source says: the root is computed here, by the rule of the tree and with the interpreter
+/// only as the hash, and the leaf passes for the path of that root and for nothing else.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn a_built_leaf_passes_where_its_source_says() {
+    let core = Core::new();
+    let sha256 = |data: &[u8]| core.run(&[0xa8], &[data.to_vec()]).unwrap().pop().unwrap();
+    let positions: Vec<usize> = (0..256).step_by(5).collect();
+    let passed = each(&positions, |&pos| {
+        let mut random = Random::new(pos as u64);
+        let leaf: Vec<u8> = (0..116).map(|_| random.below(256) as u8).collect();
+        let path: Vec<Vec<u8>> = (0..8).map(|_| (0..32).map(|_| random.below(256) as u8).collect()).collect();
+        let mut node = sha256(&leaf);
+        for (level, sibling) in path.iter().enumerate() {
+            let pair =
+                if pos >> level & 1 == 1 { [&sibling[..], &node].concat() } else { [&node[..], sibling].concat() };
+            node = sha256(&pair);
+        }
+        let root = format!("0x{}", node.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let options = Options { params: vec![("ROOT".into(), root)], ..Options::default() };
+        let built = build(MERKLE, &options).unwrap();
+        // the witness as the build orders it: the last sibling first, the position on top
+        let number = |n: usize| if n == 0 { vec![] } else { vec![n as u8] };
+        let witness = |path: &[Vec<u8>], leaf: &[u8], pos: usize| {
+            path.iter().rev().cloned().chain([leaf.to_vec(), number(pos)]).collect::<Vec<_>>()
+        };
+        assert_eq!(built.witness[7..], ["path[0]", "leaf", "pos"]);
+        for script in [&built.script, &built.plain] {
+            let verdict = core.eval(script, &witness(&path, &leaf, pos));
+            assert!(verdict.success, "position {pos}: {verdict:?}");
+            // another position, leaf or sibling does not pass
+            let mut other_leaf = leaf.clone();
+            other_leaf[40] ^= 1;
+            let mut other_path = path.clone();
+            other_path[pos % 8][pos % 32] ^= 0x80;
+            let others = [
+                witness(&path, &leaf, pos ^ (1 << (pos % 8))),
+                witness(&path, &other_leaf, pos),
+                witness(&other_path, &leaf, pos),
+            ];
+            for other in others {
+                assert!(!core.eval(script, &other).success, "position {pos}");
+            }
+        }
+        1
+    });
+    assert_eq!(passed.len(), 52);
+}
+
+/// The opcode table has the interpreter's OP_SUCCESSx and stack effects.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn the_opcode_table_is_the_interpreters() {
+    let core = Core::new();
+    let bytes: Vec<u8> = (0x4f..=0xff).collect();
+    let checked = each(&bytes, |&byte| {
+        let op = Opcode::from_u8(byte);
+        // four empty items: no single opcode leaves exactly one true item of them, unless it is OP_SUCCESSx
+        let verdict = core.eval(&[byte], &vec![vec![]; 4]);
+        assert_eq!(verdict.success, op.is_op_success(), "{}: {verdict:?}", op.name());
+        let Some(effect) = op.stack_effect() else { return 0 };
+        // the effect, on items that most opcodes take: ones, or empty items
+        for item in [vec![1], vec![]] {
+            let before = 6 + effect.alt_pop as usize;
+            let script = [
+                vec![OP_TOALTSTACK; effect.alt_pop as usize],
+                vec![byte],
+                vec![OP_FROMALTSTACK; effect.alt_push as usize],
+            ];
+            if let Ok(left) = core.run(&script.concat(), &vec![item; before]) {
+                let after = 6 - effect.pop as usize + effect.push as usize + effect.alt_push as usize;
+                assert_eq!(left.len(), after, "{}", op.name());
+                return 1;
+            }
+        }
+        0
+    });
+    let checked: usize = checked.iter().sum();
+    eprintln!("the stack effect of {checked} opcodes");
+    assert!(checked > 80, "{checked}");
+}

@@ -48,6 +48,11 @@ mod parse;
 mod schedule;
 mod script;
 mod sizes;
+
+/// Bitcoin Core's interpreter, for the tests that compare with it.
+#[cfg(test)]
+#[path = "../tests/evalscript/mod.rs"]
+mod evalscript;
 mod suffix;
 mod symbolic;
 

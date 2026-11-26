@@ -31,13 +31,22 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
 | 16 | More of loops | signatures, Falcon | |
 | 17 | Readable data in listings | tree exit | |
 
-1. **Running on values, against consensus.** Nothing runs a built script on values today, and the check takes
-   the opcodes as unknown functions: a wrong belief about an opcode, a length or an encoding passes it. `gsr run`
-   evaluates a source and a script on given inputs and compares them, with each other and with test vectors. Then
-   random programs and built leaves, run by Bitcoin Core's interpreter (the generator in `contrib/bip441-vectors`
-   already drives its test binary). This covers what terms cannot see: lengths, encodings, what the opcodes
-   really do, and whether the front end is right. Needs an interpreter here or Core's test binary, which is not
-   decided.
+1. **Running on values, against consensus.** The check takes the opcodes as unknown functions: a wrong belief
+   about an opcode, a length or an encoding passes it. Done: tests that run scripts on values with Bitcoin
+   Core's interpreter, through `bitcoin-util evalscript` of the gsr branch (`tests/consensus.rs`, and with
+   `GSR_BITCOIN_UTIL` set): the opcodes against the model the size analysis is tested on, and what they leave
+   against the sizes derived for it; the rules a script only passes; the opcodes whose operands the check takes
+   as unordered; OP_SUCCESSx and the stack effects of the opcode table; scripts of `gsr schedule` and of
+   `gsr build`, with and without macros, against a script compiled from the same program without a search, on
+   random items; one leaf against the rule its source states, computed apart. Open:
+   - leaves that read the transaction or check a signature: the evaluator runs without a transaction, so
+     `OP_TX`, the locktime opcodes and every signature fail there (Core's test binary runs them, as the
+     generator in `contrib/bip441-vectors` uses it);
+   - `gsr run`, which evaluates a source and a script on given inputs and test vectors, for the author of a
+     leaf. It needs the evaluator at hand or an interpreter here;
+   - the varops the evaluator reports, compared with what the tools estimate (items 8 and 14);
+   - the tests run by hand: nothing runs them on a change, and the binary they ran on was built before the tip
+     of the branch.
 2. **A front end that is checked.** The check compares the script with the expanded program, not with the
    source. Inlining, unrolling, the names at loops and branches, constants and the sizes written into the program
    are trusted; `--program` shows the result. Open: the source evaluated on values without expanding it, compared
