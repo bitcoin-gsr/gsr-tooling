@@ -471,4 +471,5 @@ contrib/extract-core.py ~/bitcoin [commit]                # refresh tests/data/c
 `contrib/bip441-vectors/` generates the BIP 441 test vector files for the bips repository and Bitcoin Core, and
 `evaluator.py` there checks them independently; see [its README](contrib/bip441-vectors/README.md).
 
-[TODO.md](TODO.md) lists what is open, ordered by what the first users asked for.
+[TODO.md](TODO.md) lists what is open: first what a leaf that holds value has to be able to rely on, then the
+language, then smaller scripts.
