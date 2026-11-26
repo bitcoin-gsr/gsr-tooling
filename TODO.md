@@ -128,8 +128,12 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     (`to_text`). Done next: hints in `gsr schedule` and the builder, values from the witness that wait on the
     altstack in the order the schedule reads them, the order returned (13% of the bytes and a quarter of the
     varops off hints declared as inputs at the bottom, on 10,000 operations). Open next in that line: hints in
-    `gsr build` sources and inside its loops, where each round would read its own; tables read at a computed
-    depth; raw blocks and branches in long programs; a C or Python binding, only on request. Every user cut their script at each branch and joined the pieces with raw
+    `gsr build` sources and inside its loops, where each round would read its own; raw blocks and branches in
+    long programs; a C or Python binding, only on request. Done next: tables, values kept in place on the stack
+    and read with a computed index (`table T = …`, `x = T s : 15 AND PICK`, `ProgramBuilder::table`), each read
+    checked as a function of its index and the entries it reaches (a hash chain over windows of bits: 2,763 bytes
+    for 1,000 operations against 10,916 with the entries as operands). Open there: tables and hints in
+    `gsr build`; a table anchored from the bottom of the stack; reads with `ROLL`. Every user cut their script at each branch and joined the pieces with raw
     opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
     the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
     branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`
@@ -393,6 +397,8 @@ as a library, so that a project does not format them by hand.
   `docs/stack-scheduling.md#hints`).
 - `ProgramBuilder`: a straight-line program recorded from Rust, the same as its text (`to_text`)
   (`docs/stack-scheduling.md#from-rust`).
+- Tables: values kept in place on the stack and read with a computed index (`table` lines, reads
+  `x = T operands : … PICK`, `ProgramBuilder::table`, `lookup`, `read`; `docs/stack-scheduling.md#tables`).
 - The greedy script of a long program improved window by window with the search, by `gsr schedule` and by
   `gsr build` for a piece above 128 operations or 250 values (`docs/stack-scheduling.md`).
 - `gsr check` fails a script without instructions.

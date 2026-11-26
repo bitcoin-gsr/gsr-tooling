@@ -10,10 +10,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::greedy::{greedy, Wide};
+use crate::greedy::{greedy, Run, Wide};
 use crate::schedule::{
-    shuffle_items, Compact, Cost, Move, Program, Scheduled, OP_2DROP, OP_2DUP, OP_2OVER, OP_2ROT, OP_2SWAP, OP_3DUP,
-    OP_DROP, OP_DUP, OP_FROMALTSTACK, OP_NIP, OP_OVER, OP_ROT, OP_SWAP, OP_TOALTSTACK, OP_TUCK,
+    offset, shuffle_items, Compact, Cost, Kind, Move, Program, Scheduled, OP_2DROP, OP_2DUP, OP_2OVER, OP_2ROT,
+    OP_2SWAP, OP_3DUP, OP_DROP, OP_DUP, OP_FROMALTSTACK, OP_NIP, OP_OVER, OP_ROT, OP_SWAP, OP_TOALTSTACK, OP_TUCK,
 };
 
 /// The operations that run once in a window. A window whose program the search does not take is halved, down to
@@ -102,6 +102,9 @@ struct Window {
     program: Compact,
     lines: Vec<u32>,
     moves: Vec<Move>,
+    /// For a program with tables, the stacks it starts with: the search writes each read with the `<k>` of the
+    /// greedy moves, and what it finds is measured again from here.
+    entry: Option<Run>,
 }
 
 /// One pass: the windows between `cuts` searched in parallel, each cheaper result in place of its moves.
@@ -112,11 +115,21 @@ fn pass(wide: &Wide, moves: &[Move], cuts: &[usize], cost: Cost, substituted: u6
     let mut at = 0;
     for (w, found) in windows.iter().zip(found) {
         let Some(better) = found.filter(|better| fits(w, better)) else { continue };
+        let better: Vec<Move> = better
+            .iter()
+            .map(|&mv| match mv {
+                Move::Line(i) => Move::Line(w.lines[i as usize]),
+                mv => mv,
+            })
+            .collect();
+        if let Some(entry) = &w.entry {
+            let measure = |moves: &[Move]| wide.measure_from(entry, moves, cost, substituted);
+            if measure(&better) >= measure(&moves[w.from..w.to]) {
+                continue;
+            }
+        }
         out.extend(&moves[at..w.from]);
-        out.extend(better.iter().map(|&mv| match mv {
-            Move::Line(i) => Move::Line(w.lines[i as usize]),
-            mv => mv,
-        }));
+        out.extend(better);
         at = w.to;
     }
     out.extend(&moves[at..]);
@@ -153,12 +166,12 @@ fn search(windows: &[Window], cost: Cost, substituted: u64, beam: usize) -> Vec<
 /// The windows between `cuts` whose programs the search takes, halving those it does not.
 fn windows(wide: &Wide, moves: &[Move], cuts: &[usize]) -> Vec<Window> {
     let pushes = wide.pushes();
-    let (mut stack, mut alt) = wide.input.clone();
+    let mut run = Run::new(wide);
     let mut out = Vec::new();
     for span in cuts.windows(2) {
-        split(wide, &pushes, moves, (span[0], span[1]), (&stack, &alt), &mut out);
+        split(wide, &pushes, moves, (span[0], span[1]), &run, &mut out);
         for &mv in &moves[span[0]..span[1]] {
-            apply(wide, &mut stack, &mut alt, mv);
+            run.apply(wide, mv);
         }
     }
     out
@@ -166,14 +179,7 @@ fn windows(wide: &Wide, moves: &[Move], cuts: &[usize]) -> Vec<Window> {
 
 /// Adds the window of `moves[from..to]` that starts with `stacks`, or, if the search does not take it, the
 /// windows of its two halves.
-fn split(
-    wide: &Wide,
-    pushes: &[u32],
-    moves: &[Move],
-    (from, to): (usize, usize),
-    stacks: (&[u32], &[u32]),
-    out: &mut Vec<Window>,
-) {
+fn split(wide: &Wide, pushes: &[u32], moves: &[Move], (from, to): (usize, usize), stacks: &Run, out: &mut Vec<Window>) {
     if let Some(window) = Window::new(wide, pushes, moves, from, to, stacks) {
         out.push(window);
         return;
@@ -184,39 +190,39 @@ fn split(
     }
     let middle = once[once.len() / 2 - 1] + 1;
     split(wide, pushes, moves, (from, middle), stacks, out);
-    let (mut stack, mut alt) = (stacks.0.to_vec(), stacks.1.to_vec());
+    let mut run = stacks.clone();
     for &mv in &moves[from..middle] {
-        apply(wide, &mut stack, &mut alt, mv);
+        run.apply(wide, mv);
     }
-    split(wide, pushes, moves, (middle, to), (&stack, &alt), out);
+    split(wide, pushes, moves, (middle, to), &run, out);
 }
 
 impl Window {
     /// The window of `moves[from..to]` that starts with `stacks`, if the search takes its program: at most 128
-    /// operations, 250 values and `FRAME` items.
-    fn new(
-        wide: &Wide,
-        pushes: &[u32],
-        moves: &[Move],
-        from: usize,
-        to: usize,
-        (stack, alt): (&[u32], &[u32]),
-    ) -> Option<Window> {
-        // the frame: the lowest items of either stack the moves reach
-        let (mut st, mut al) = (stack.to_vec(), alt.to_vec());
-        let (mut low, mut alt_low) = (st.len(), al.len());
+    /// operations, 250 values and `FRAME` items, no pin of a table and no pinned item in the frame.
+    fn new(wide: &Wide, pushes: &[u32], moves: &[Move], from: usize, to: usize, stacks: &Run) -> Option<Window> {
+        let (stack, alt) = (&stacks.stack[..], &stacks.alt[..]);
+        // the frame: the lowest items of either stack the moves reach; and the `<k>` of each read of a table
+        let mut run = stacks.clone();
+        let (mut low, mut alt_low) = (stack.len(), alt.len());
+        let mut offsets: HashMap<u32, usize> = HashMap::new();
         for &mv in &moves[from..to] {
+            let (st, al) = (&run.stack, &run.alt);
             low = low.min(st.len() - reach(wide, mv));
             match mv {
                 Move::Op(OP_TOALTSTACK) => alt_low = alt_low.min(al.len()),
                 Move::Op(OP_FROMALTSTACK) => alt_low = alt_low.min(al.len() - 1),
+                Move::Line(i) if matches!(wide.lines[i as usize].kind, Kind::Pin(_)) => return None,
                 _ => {}
             }
-            apply(wide, &mut st, &mut al, mv);
+            if let (Move::Line(i), Some(k)) = (mv, run.apply(wide, mv)) {
+                offsets.insert(i, k);
+            }
         }
-        if stack.len() - low + alt.len() - alt_low > FRAME {
+        if stack.len() - low + alt.len() - alt_low > FRAME || stacks.pins[low..].iter().any(|&p| p != u32::MAX) {
             return None;
         }
+        let (st, al) = (&run.stack, &run.alt);
         let entry = (&stack[low..], &alt[alt_low..]);
         let exit = (&st[low..], &al[alt_low..]);
         // the operations: the ones it runs, in the order it runs them, and a push of each value it may push again
@@ -250,7 +256,17 @@ impl Window {
         }
         let number = |items: &[u32]| items.iter().map(|v| index[v]).collect::<Vec<u32>>();
         let (input, output) = ((number(entry.0), number(entry.1)), (number(exit.0), number(exit.1)));
-        let renumbered: Vec<_> = lines.iter().map(|&i| wide.lines[i as usize].renumber(|v| index[&v])).collect();
+        let mut renumbered: Vec<_> = lines.iter().map(|&i| wide.lines[i as usize].renumber(|v| index[&v])).collect();
+        // a read of a table, to the search, is its instructions with the `<k>` of the greedy moves
+        for (line, i) in renumbered.iter_mut().zip(&lines) {
+            if let Some(&k) = offsets.get(i) {
+                line.code.extend(offset(k));
+                line.code.push(crate::schedule::OP_PICK);
+                line.instructions += 2 * u64::from(k > 0);
+                line.varops = crate::schedule::BASE * line.instructions;
+                line.kind = Kind::Plain;
+            }
+        }
         let part = Wide {
             input,
             output,
@@ -258,6 +274,7 @@ impl Window {
             repeatable: values.iter().map(|&v| wide.repeatable[v as usize]).collect(),
             spans: values.iter().map(|&v| wide.spans[v as usize]).collect(),
             hints: Vec::new(),
+            tables: Vec::new(),
         };
         let program = Compact::of(&part)?;
         let local = |i: u32| lines.iter().position(|&l| l == i).expect("an operation of the window") as u32;
@@ -268,7 +285,8 @@ impl Window {
                 mv => mv,
             })
             .collect();
-        Some(Window { from, to, program, lines, moves })
+        let entry = (!wide.tables.is_empty()).then(|| stacks.clone());
+        Some(Window { from, to, program, lines, moves, entry })
     }
 }
 
@@ -327,18 +345,6 @@ fn reach_shuffle(mv: Move) -> usize {
         Move::Op(OP_2OVER | OP_2SWAP) => 4,
         Move::Op(OP_2ROT) => 6,
         Move::Op(_) | Move::Line(_) => unreachable!("not a copy or a move"),
-    }
-}
-
-/// Applies a move of the wide program to its stacks.
-fn apply(wide: &Wide, stack: &mut Vec<u32>, alt: &mut Vec<u32>, mv: Move) {
-    match mv {
-        Move::Line(i) => {
-            let line = &wide.lines[i as usize];
-            stack.truncate(stack.len() - line.operands.len());
-            stack.extend(&line.results);
-        }
-        mv => shuffle_items(stack, alt, mv),
     }
 }
 

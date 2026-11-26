@@ -38,6 +38,8 @@ pub(crate) enum Term {
     App { op: u8, args: Vec<TermId>, out: u8 },
     /// `then` where `cond` is true, else `other`: what a branch leaves.
     Select { cond: TermId, then: TermId, other: TermId },
+    /// Items that a read with a computed index can reach, the nearest first: an operand of `OP_PICK` only.
+    Items(Vec<TermId>),
 }
 
 /// The conditions an instruction runs under: for each branch around it, the condition and the side, sorted.
@@ -121,7 +123,7 @@ impl Terms {
     }
 
     /// An upper bound of the term as a number, if one is known.
-    fn bound(&self, id: TermId) -> Option<u64> {
+    pub(crate) fn bound(&self, id: TermId) -> Option<u64> {
         let constant = |id: TermId| match self.get(id) {
             Term::Const(data) => le_number(data),
             _ => None,
@@ -136,6 +138,7 @@ impl Terms {
                 _ => None,
             },
             Term::Select { then, other, .. } => Some(self.bound(*then)?.max(self.bound(*other)?)),
+            Term::Items(_) => None,
         }
     }
 
@@ -199,6 +202,13 @@ impl Terms {
                     self.write(part, names, out);
                 }
                 out.push(')');
+            }
+            Term::Items(items) => {
+                for (i, &item) in items.iter().enumerate() {
+                    out.push_str(if i == 0 { "[" } else { ", " });
+                    self.write(item, names, out);
+                }
+                out.push(']');
             }
         }
     }
@@ -268,6 +278,8 @@ pub(crate) struct Machine<'a> {
     pub(crate) guard: Guard,
     /// The raw instructions a script may hold: they are applied as one, and not looked into.
     pub(crate) blocks: Vec<Block>,
+    /// The program has tables: every `OP_PICK` with a computed index is read as a read of one.
+    pub(crate) tables: bool,
 }
 
 /// An `OP_IF` whose `OP_ENDIF` has not come.
@@ -283,7 +295,7 @@ struct Open {
 
 impl<'a> Machine<'a> {
     pub(crate) fn new(terms: &'a mut Terms, stack: Vec<TermId>, alt: Vec<TermId>) -> Self {
-        Machine { terms, stack, alt, applied: BTreeSet::new(), guard: Vec::new(), blocks: Vec::new() }
+        Machine { terms, stack, alt, applied: BTreeSet::new(), guard: Vec::new(), blocks: Vec::new(), tables: false }
     }
 
     /// Runs `code` with its branches, calling `each` after every instruction. Fails as [`Machine::run`] does, and
@@ -538,6 +550,11 @@ impl<'a> Machine<'a> {
             self.stack.push(x);
             return Ok(());
         }
+        if !roll {
+            if let Some((i, offset, bound)) = self.read(index) {
+                return self.pick_read(index, i, offset, bound);
+            }
+        }
         let bound = self.terms.bound(index).filter(|&b| b < MAX_WINDOW);
         let Some(bound) = bound else {
             return Err(format!("{op} with a computed index that has no known bound below {MAX_WINDOW}"));
@@ -555,6 +572,51 @@ impl<'a> Machine<'a> {
             args.extend_from_slice(&self.stack[self.stack.len() - window..]);
             self.apply(op.to_u8(), args, 1);
         }
+        Ok(())
+    }
+}
+
+impl Machine<'_> {
+    /// An `OP_PICK` index read as a read of a table: a bounded index, or one plus a constant (`<c> OP_ADD`), as the
+    /// index, the constant and the bound. Not where the rule for a window of operands holds: a bounded index of
+    /// fewer than [`MAX_WINDOW`] items, in a program without tables.
+    fn read(&self, index: TermId) -> Option<(TermId, u64, u64)> {
+        let constant = |id: TermId| match self.terms.get(id) {
+            Term::Const(data) => le_number(data),
+            _ => None,
+        };
+        if let Some(bound) = self.terms.bound(index) {
+            return (self.tables || bound >= MAX_WINDOW).then_some((index, 0, bound));
+        }
+        let Term::App { op: 0x93, args, .. } = self.terms.get(index) else { return None };
+        let &[a, b] = &args[..] else { return None };
+        let (i, c) = match (constant(a), constant(b)) {
+            (Some(c), None) => (b, c),
+            (None, Some(c)) => (a, c),
+            _ => return None,
+        };
+        Some((i, c, self.terms.bound(i)?))
+    }
+
+    /// `OP_PICK` of the item `offset + index` below the top (`whole`), `index` at most `bound`: the result is a function of
+    /// the index and of the items at depths `offset` to `offset + bound`, nearest first, held as one term. The
+    /// addition of the offset, which cannot fail on a bounded index, is not counted as applied: a read at any
+    /// offset of the same items with the same index is the same read.
+    fn pick_read(&mut self, whole: TermId, index: TermId, offset: u64, bound: u64) -> Result<(), String> {
+        let n = self.stack.len() as u64;
+        if offset.checked_add(bound).map_or(true, |last| last >= n) {
+            return Err("OP_PICK can reach below the stack".into());
+        }
+        let items: Vec<TermId> = (offset..=offset + bound).map(|d| self.stack[(n - 1 - d) as usize]).collect();
+        if offset > 0 {
+            let Term::App { args, .. } = self.terms.get(whole).clone() else { unreachable!("an addition") };
+            let mut guard = self.guard.clone();
+            guard.sort_unstable();
+            guard.dedup();
+            self.applied.remove(&(0x93, args, guard));
+        }
+        let items = self.terms.intern(Term::Items(items));
+        self.apply(0x79, vec![index, items], 1);
         Ok(())
     }
 }

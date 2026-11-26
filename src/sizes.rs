@@ -687,6 +687,11 @@ pub(crate) fn sizes(
                 Term::Const(data) => Size::of(data),
                 Term::App { op, args, .. } => made(*op, &args.iter().map(|&a| &of[a as usize]).collect::<Vec<_>>()),
                 Term::Select { then, other, .. } => of[*then as usize].join(&of[*other as usize]),
+                Term::Items(items) => {
+                    let mut sizes = items.iter().map(|&i| of[i as usize].clone());
+                    let first = sizes.next().expect("an item");
+                    sizes.fold(first, |all, size| all.join(&size))
+                }
             };
             let size = match facts.get(&id) {
                 None => size,

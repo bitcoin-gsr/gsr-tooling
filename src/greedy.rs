@@ -12,9 +12,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::schedule::{
-    emit, move_bytes, pick, roll, shuffle_items, shuffle_varops, write, Cost, Line, Move, Program, Scheduled, OP_2DROP,
-    OP_2DUP, OP_2OVER, OP_2ROT, OP_2SWAP, OP_3DUP, OP_DROP, OP_DUP, OP_FROMALTSTACK, OP_NIP, OP_OVER, OP_ROT, OP_SWAP,
-    OP_TOALTSTACK, OP_TUCK,
+    emit, move_bytes, offset, offset_varops, pick, roll, shuffle_items, shuffle_varops, write, Cost, Kind, Line, Move,
+    Program, Scheduled, OP_2DROP, OP_2DUP, OP_2OVER, OP_2ROT, OP_2SWAP, OP_3DUP, OP_DROP, OP_DUP, OP_FROMALTSTACK,
+    OP_NIP, OP_OVER, OP_PICK, OP_ROT, OP_SWAP, OP_TOALTSTACK, OP_TUCK,
 };
 
 /// No operation, or no value.
@@ -42,6 +42,8 @@ pub(crate) struct Wide {
     /// The hints not placed yet, in the order declared: the last altstack inputs, which the greedy takes off
     /// in whatever order it reads them.
     pub(crate) hints: Vec<u32>,
+    /// The length of each table.
+    pub(crate) tables: Vec<usize>,
 }
 
 /// Finds stack code for `program` of any length, for the least `cost`, in about linear time: 100,000 operations
@@ -108,28 +110,52 @@ impl Wide {
     }
 
     pub(crate) fn code(&self, moves: &[Move]) -> Vec<u8> {
-        emit(moves, |i| &self.lines[i as usize].code)
+        match self.tables.is_empty() {
+            true => emit(moves, |i| &self.lines[i as usize].code),
+            false => self.code_from(&mut Run::new(self), moves),
+        }
+    }
+
+    /// The script of `moves` run from `run`: each read of a table with the `<k> OP_ADD` that reaches the table
+    /// from where its index is.
+    pub(crate) fn code_from(&self, run: &mut Run, moves: &[Move]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &mv in moves {
+            match (mv, run.apply(self, mv)) {
+                (Move::Line(i), Some(k)) => {
+                    out.extend(&self.lines[i as usize].code);
+                    out.extend(offset(k));
+                    out.push(OP_PICK);
+                }
+                _ => out.extend(emit(&[mv], |i| &self.lines[i as usize].code)),
+            }
+        }
+        out
     }
 
     /// The varops of the copies, moves and pushes of `moves`, with `substituted` more for each of their
-    /// instructions, as `Compact::varops` counts them.
+    /// instructions, as `Compact::varops` counts them; and of the `<k> OP_ADD` of each read of a table.
     pub(crate) fn varops(&self, moves: &[Move], substituted: u64) -> u64 {
-        let (mut stack, mut alt) = self.input.clone();
+        self.varops_from(&mut Run::new(self), moves, substituted)
+    }
+
+    /// [`varops`](Self::varops) of `moves` run from `run`.
+    pub(crate) fn varops_from(&self, run: &mut Run, moves: &[Move], substituted: u64) -> u64 {
         let mut total = 0;
         for &mv in moves {
             match mv {
                 Move::Line(i) => {
                     let line = &self.lines[i as usize];
                     total += if line.repeatable { line.varops + substituted * line.instructions } else { 0 };
-                    stack.truncate(stack.len() - line.operands.len());
-                    stack.extend(&line.results);
                 }
                 _ => {
-                    let n = stack.len();
+                    let (stack, n) = (&run.stack, run.stack.len());
                     total += shuffle_varops(mv, |depth| write(self.spans[stack[n - 1 - depth] as usize]));
                     total += substituted * if matches!(mv, Move::Op(_)) { 1 } else { 2 };
-                    shuffle_items(&mut stack, &mut alt, mv);
                 }
+            }
+            if let Some(k) = run.apply(self, mv) {
+                total += offset_varops(k, substituted);
             }
         }
         total
@@ -137,11 +163,31 @@ impl Wide {
 
     /// What `moves` cost, `cost` first and the other second.
     pub(crate) fn measure(&self, moves: &[Move], cost: Cost, substituted: u64) -> (u64, u64) {
-        let (bytes, varops) = (self.code(moves).len() as u64, self.varops(moves, substituted));
+        self.measure_from(&Run::new(self), moves, cost, substituted)
+    }
+
+    /// [`measure`](Self::measure) of `moves` run from `run`.
+    pub(crate) fn measure_from(&self, run: &Run, moves: &[Move], cost: Cost, substituted: u64) -> (u64, u64) {
+        let bytes = match self.tables.is_empty() {
+            true => self.code(moves).len() as u64,
+            false => self.code_from(&mut run.clone(), moves).len() as u64,
+        };
+        let varops = self.varops_from(&mut run.clone(), moves, substituted);
         match cost {
             Cost::Bytes => (bytes, varops),
             Cost::Varops => (varops, bytes),
         }
+    }
+
+    /// Per table: its reads.
+    pub(crate) fn reads(&self) -> Vec<u32> {
+        let mut reads = vec![0; self.tables.len()];
+        for line in &self.lines {
+            if let Kind::Read(t) = line.kind {
+                reads[t as usize] += 1;
+            }
+        }
+        reads
     }
 
     /// Per value: the copies the outputs want, on both stacks.
@@ -229,6 +275,85 @@ impl Wide {
     }
 }
 
+/// The stacks as the moves of a [`Wide`] program run, with the table each item is pinned in (`NONE` for none):
+/// where a read of a table finds it.
+#[derive(Clone)]
+pub(crate) struct Run {
+    pub(crate) stack: Vec<u32>,
+    pub(crate) alt: Vec<u32>,
+    pub(crate) pins: Vec<u32>,
+    alt_pins: Vec<u32>,
+    /// Per table: the reads still to run.
+    left: Vec<u32>,
+}
+
+impl Run {
+    pub(crate) fn new(wide: &Wide) -> Run {
+        let (stack, alt) = wide.input.clone();
+        Run { pins: vec![NONE; stack.len()], alt_pins: vec![NONE; alt.len()], stack, alt, left: wide.reads() }
+    }
+
+    /// Applies `mv`. For a read of a table, returns the items between its index and the table: the `k` of its
+    /// `<k> OP_ADD`. A table is pinned where its pin finds the entries, and its items are ordinary again after
+    /// its last read; a copy of a pinned item is not pinned.
+    pub(crate) fn apply(&mut self, wide: &Wide, mv: Move) -> Option<usize> {
+        let n = self.stack.len();
+        let Move::Line(i) = mv else {
+            shuffle_items(&mut self.stack, &mut self.alt, mv);
+            shuffle_items(&mut self.pins, &mut self.alt_pins, mv);
+            match mv {
+                Move::Pick(_) | Move::Op(OP_DUP | OP_OVER | OP_2DUP | OP_3DUP | OP_2OVER) => self.pins[n..].fill(NONE),
+                Move::Op(OP_TUCK) => self.pins[n - 2] = NONE,
+                _ => {}
+            }
+            return None;
+        };
+        let line = &wide.lines[i as usize];
+        if let Kind::Pin(t) = line.kind {
+            let base = pin_base(&self.stack, &self.pins, &line.operands).expect("the entries of a table");
+            self.pins[base..base + line.operands.len()].fill(t);
+            self.read(t, 0);
+            return None;
+        }
+        let base = n - line.operands.len();
+        let k = match line.kind {
+            Kind::Read(t) => {
+                let top = self.pins.iter().rposition(|&p| p == t).expect("a table is pinned before it is read");
+                Some(base - 1 - top)
+            }
+            _ => None,
+        };
+        self.stack.truncate(base);
+        self.pins.truncate(base);
+        self.stack.extend(&line.results);
+        self.pins.resize(self.stack.len(), NONE);
+        if let Kind::Read(t) = line.kind {
+            self.read(t, 1);
+        }
+        k
+    }
+
+    /// Counts `reads` reads of table `t`, and releases its items if none is left.
+    fn read(&mut self, t: u32, reads: u32) {
+        self.left[t as usize] -= reads;
+        if self.left[t as usize] == 0 {
+            for p in self.pins.iter_mut().chain(&mut self.alt_pins).filter(|p| **p == t) {
+                *p = NONE;
+            }
+        }
+    }
+}
+
+/// Where a pin finds the entries of its table, `layout` bottom to top: the highest place where they lie next to
+/// each other in that order and none is pinned. Its operands are brought there, to the top, unless they lie so
+/// already.
+fn pin_base(stack: &[u32], pins: &[u32], layout: &[u32]) -> Option<usize> {
+    let len = layout.len();
+    (0..=stack.len().checked_sub(len)?)
+        .rev()
+        .find(|&base| stack[base..base + len] == layout[..] && pins[base..base + len].iter().all(|&p| p == NONE))
+}
+
 /// The stacks while a schedule is written: the items, each marked if it must stay where it is (an operand
 /// placed for an operation, an output in place), the copies of each value, and the moves so far.
 struct Stacks<'a> {
@@ -245,6 +370,13 @@ struct Stacks<'a> {
     pool: Vec<u32>,
     waiting: Vec<bool>,
     read: Vec<u32>,
+    /// Per item: the table it is pinned in, or `NONE`. A pinned item is fixed, and not among the copies of its
+    /// value until its table is released after its last read: nothing copies, moves or drops it.
+    pins: Vec<u32>,
+    /// Per table: the reads still to run.
+    left: Vec<u32>,
+    /// Per value: its pinned items, each of which serves an output once its table is released.
+    held: Vec<u32>,
 }
 
 impl<'a> Stacks<'a> {
@@ -263,16 +395,18 @@ impl<'a> Stacks<'a> {
             waiting[v as usize] = true;
         }
         let (pool, read, moves) = (wide.hints.clone(), Vec::new(), Vec::new());
-        Stacks { wide, fixed: vec![false; stack.len()], stack, alt, copies, on_alt, moves, pool, waiting, read }
+        let (fixed, pins, left) = (vec![false; stack.len()], vec![NONE; stack.len()], wide.reads());
+        let held = vec![0; wide.values()];
+        Stacks { wide, fixed, stack, alt, copies, on_alt, moves, pool, waiting, read, pins, left, held }
     }
 
     fn on_stack(&self, v: u32) -> u32 {
         self.copies[v as usize] - self.on_alt[v as usize]
     }
 
-    /// The place of the copy of `v` nearest the top that `can` take, from the bottom.
+    /// The place of the copy of `v` nearest the top that `can` take, from the bottom; never a pinned one.
     fn nearest(&self, v: u32, can: impl Fn(usize) -> bool) -> Option<usize> {
-        (0..self.stack.len()).rev().find(|&at| self.stack[at] == v && can(at))
+        (0..self.stack.len()).rev().find(|&at| self.stack[at] == v && self.pins[at] == NONE && can(at))
     }
 
     fn depth(&self, at: usize) -> usize {
@@ -286,16 +420,37 @@ impl<'a> Stacks<'a> {
         match mv {
             Move::Line(i) => {
                 let line = &self.wide.lines[i as usize];
+                if let Kind::Pin(t) = line.kind {
+                    // the entries stay where they are, fixed, out of the copies
+                    let len = line.operands.len();
+                    let base = pin_base(&self.stack, &self.pins, &line.operands).expect("the entries of a table");
+                    for at in base..base + len {
+                        self.copies[self.stack[at] as usize] -= 1;
+                        self.held[self.stack[at] as usize] += 1;
+                    }
+                    self.fixed[base..base + len].fill(true);
+                    self.pins[base..base + len].fill(t);
+                    self.moves.push(mv);
+                    self.read_table(t, 0);
+                    return;
+                }
                 let base = n - line.operands.len();
                 for &v in &self.stack[base..] {
                     self.copies[v as usize] -= 1;
                 }
                 self.stack.truncate(base);
                 self.fixed.truncate(base);
+                self.pins.truncate(base);
                 for &v in &line.results {
                     self.copies[v as usize] += 1;
                     self.stack.push(v);
                     self.fixed.push(false);
+                    self.pins.push(NONE);
+                }
+                if let Kind::Read(t) = line.kind {
+                    self.moves.push(mv);
+                    self.read_table(t, 1);
+                    return;
                 }
             }
             Move::Op(OP_DROP | OP_NIP) => {
@@ -303,10 +458,12 @@ impl<'a> Stacks<'a> {
                 self.copies[self.stack[at] as usize] -= 1;
                 self.stack.remove(at);
                 self.fixed.remove(at);
+                self.pins.remove(at);
             }
             Move::Op(OP_TOALTSTACK) => {
                 let v = self.stack.pop().expect("an item");
                 self.fixed.pop();
+                self.pins.pop();
                 self.on_alt[v as usize] += 1;
                 self.alt.push(v);
             }
@@ -315,17 +472,36 @@ impl<'a> Stacks<'a> {
                 self.on_alt[v as usize] -= 1;
                 self.stack.push(v);
                 self.fixed.push(false);
+                self.pins.push(NONE);
             }
             _ => {
                 shuffle_items(&mut self.stack, &mut Vec::new(), mv);
                 shuffle_items(&mut self.fixed, &mut Vec::new(), mv);
+                shuffle_items(&mut self.pins, &mut Vec::new(), mv);
                 if matches!(mv, Move::Pick(_) | Move::Op(OP_DUP | OP_OVER)) {
                     self.copies[self.stack[n] as usize] += 1;
                     self.fixed[n] = false;
+                    self.pins[n] = NONE;
                 }
             }
         }
         self.moves.push(mv);
+    }
+
+    /// Counts `reads` reads of table `t`; after the last, its items are ordinary ones again.
+    fn read_table(&mut self, t: u32, reads: u32) {
+        self.left[t as usize] -= reads;
+        if self.left[t as usize] > 0 {
+            return;
+        }
+        for at in 0..self.stack.len() {
+            if self.pins[at] == t {
+                self.pins[at] = NONE;
+                self.fixed[at] = false;
+                self.copies[self.stack[at] as usize] += 1;
+                self.held[self.stack[at] as usize] -= 1;
+            }
+        }
     }
 
     /// Takes a hint that waits off the altstack: one `OP_FROMALTSTACK`, as the hints will be placed in the order
@@ -335,6 +511,7 @@ impl<'a> Stacks<'a> {
         self.on_alt[v as usize] -= 1;
         self.stack.push(v);
         self.fixed.push(false);
+        self.pins.push(NONE);
         self.moves.push(Move::Op(OP_FROMALTSTACK));
         self.read.push(v);
     }
@@ -361,7 +538,7 @@ impl<'a> Stacks<'a> {
     fn fetch_plain(&mut self, v: u32, placed: usize, wanted: u32, push: u32) {
         let n = self.stack.len();
         let short = self.copies[v as usize] < wanted;
-        if let Some(at) = self.stack[..n - placed].iter().rposition(|&x| x == v) {
+        if let Some(at) = (0..n - placed).rev().find(|&at| self.stack[at] == v && self.pins[at] == NONE) {
             if short {
                 self.apply(pick(n - 1 - at));
             } else {
@@ -393,6 +570,8 @@ struct Trees {
     lazy: Vec<bool>,
     /// Per value: the roots that read it as an external value, in the order written.
     readers: Vec<Vec<u32>>,
+    /// Per root: the table of each read among its operations.
+    tables: Vec<Vec<u32>>,
 }
 
 impl Trees {
@@ -427,10 +606,14 @@ impl Trees {
         cut_chains(wide, &producer, &mut inlined);
         // the external values of each root, by a walk of its tree in the order the operands are placed
         let (mut external, mut reads_in) = (vec![Vec::new(); count], vec![Vec::new(); count]);
+        let mut tables = vec![Vec::new(); count];
         let mut seen = vec![(NONE, 0); values];
         for (root, _) in once().filter(|(i, _)| !inlined[*i]) {
             let mut walk: Vec<(u32, usize)> = vec![(root as u32, 0)];
             while let Some(top) = walk.last_mut() {
+                if let (Kind::Read(t), 0) = (wide.lines[top.0 as usize].kind, top.1) {
+                    tables[root].push(t);
+                }
                 let operands = &wide.lines[top.0 as usize].operands;
                 let Some(&v) = operands.get(top.1) else {
                     walk.pop();
@@ -453,14 +636,17 @@ impl Trees {
         }
         let mut lazy = vec![false; count];
         let mut readers = vec![Vec::new(); values];
-        for (root, _) in once().filter(|(i, _)| !inlined[*i]) {
+        for (root, line) in once().filter(|(i, _)| !inlined[*i]) {
             let given = |v: &u32| producer[*v as usize] != NONE && lazy[producer[*v as usize] as usize];
-            lazy[root] = external[root].iter().all(given);
+            // a pin, and a tree that reads a table, run when chosen: the one where it is wanted, the other after
+            // the pin
+            let tabled = matches!(line.kind, Kind::Pin(_)) || !tables[root].is_empty();
+            lazy[root] = !tabled && external[root].iter().all(given);
             for &v in &external[root] {
                 readers[v as usize].push(root as u32);
             }
         }
-        Trees { producer, inlined, external, reads: reads_in, lazy, readers }
+        Trees { producer, inlined, external, reads: reads_in, lazy, readers, tables }
     }
 }
 
@@ -541,8 +727,11 @@ struct Greedy<'a> {
     consumes: Vec<u32>,
     reads: Vec<u32>,
     keeps: Vec<u32>,
-    /// Per root: the external values that trees still to run give.
+    /// Per root: the external values that trees still to run give, and the tables it reads that are not pinned
+    /// yet.
     missing: Vec<u32>,
+    /// Per table: the roots that wait for its pin.
+    waiting: Vec<Vec<u32>>,
     /// The roots whose external values exist, and per root whether it is one of them.
     ready: BTreeSet<u32>,
     is_ready: Vec<bool>,
@@ -575,6 +764,7 @@ impl<'a> Greedy<'a> {
         let mut missing = vec![0; count];
         let mut ready = BTreeSet::new();
         let mut is_ready = vec![false; count];
+        let mut waiting = vec![Vec::new(); wide.tables.len()];
         for (root, external) in trees.external.iter().enumerate() {
             let line = &wide.lines[root];
             if line.repeatable || trees.inlined[root] || trees.lazy[root] {
@@ -585,6 +775,13 @@ impl<'a> Greedy<'a> {
                 p != NONE && !trees.lazy[p as usize]
             };
             missing[root] = external.iter().filter(made).count() as u32;
+            let mut tables = trees.tables[root].clone();
+            tables.sort_unstable();
+            tables.dedup();
+            for t in tables {
+                missing[root] += 1;
+                waiting[t as usize].push(root as u32);
+            }
             if missing[root] == 0 {
                 ready.insert(root as u32);
                 is_ready[root] = true;
@@ -601,6 +798,7 @@ impl<'a> Greedy<'a> {
             reads,
             keeps,
             missing,
+            waiting,
             ready,
             is_ready,
             cursor: vec![0; values],
@@ -655,7 +853,7 @@ impl<'a> Greedy<'a> {
         let v = v as usize;
         match self.wide().repeatable[v] {
             true => 0,
-            false => wanted(self.outputs[v], self.consumes[v], self.keeps[v]),
+            false => wanted(self.outputs[v].saturating_sub(self.st.held[v]), self.consumes[v], self.keeps[v]),
         }
     }
 
@@ -669,9 +867,14 @@ impl<'a> Greedy<'a> {
     /// consumes and what the others and the outputs want after it, whichever is more.
     fn need(&self, line: u32, v: u32) -> u32 {
         let line = &self.wide().lines[line as usize];
-        let (_, reads, consumes) = taken(line).find(|t| t.0 == v).expect("an operand");
+        let reads = line.operands.iter().filter(|&&o| o == v).count() as u32;
+        let consumes = line.consumes.iter().find(|c| c.0 == v).map_or(0, |c| c.1);
         let v = v as usize;
-        let after = wanted(self.outputs[v], self.consumes[v] - consumes, self.keeps[v] - (reads > consumes) as u32);
+        // the outputs that copies on the stack serve: not those that pinned items will, nor, for a pin, those
+        // that the items it pins will
+        let pinned = self.st.held[v] + if matches!(line.kind, Kind::Pin(_)) { reads } else { 0 };
+        let outputs = self.outputs[v].saturating_sub(pinned);
+        let after = wanted(outputs, self.consumes[v] - consumes, self.keeps[v] - (reads > consumes) as u32);
         reads.max(consumes + after)
     }
 
@@ -753,6 +956,13 @@ impl<'a> Greedy<'a> {
                 varops += shuffle_varops(mv, |_| write(self.wide().spans[v as usize]));
             }
         }
+        // each read of a table: the `<k> OP_ADD` to reach it from the top as the stack stands
+        let n = self.st.stack.len();
+        for &t in &self.trees.tables[root as usize] {
+            let k = (0..NEAR.min(n)).find(|&depth| self.st.pins[n - 1 - depth] == t).unwrap_or(NEAR);
+            bytes += offset(k).len() as u64;
+            varops += offset_varops(k, 0);
+        }
         self.measure(bytes, varops)
     }
 
@@ -784,16 +994,26 @@ impl<'a> Greedy<'a> {
                 continue;
             }
             for &reader in &self.trees.readers[r as usize] {
-                let reader = reader as usize;
-                self.missing[reader] -= 1;
-                if self.missing[reader] == 0 {
-                    self.ready.insert(reader as u32);
-                    self.is_ready[reader] = true;
-                }
+                self.arrive(reader);
+            }
+        }
+        if let Kind::Pin(t) = self.wide().lines[root as usize].kind {
+            for k in 0..self.waiting[t as usize].len() {
+                self.arrive(self.waiting[t as usize][k]);
             }
         }
         self.ready.remove(&root);
         self.is_ready[root as usize] = false;
+    }
+
+    /// One more of what `root` waits for exists.
+    fn arrive(&mut self, root: u32) {
+        let root = root as usize;
+        self.missing[root] -= 1;
+        if self.missing[root] == 0 {
+            self.ready.insert(root as u32);
+            self.is_ready[root] = true;
+        }
     }
 
     /// Runs a lazy tree and the lazy trees it reads from, each after those it reads from.
@@ -821,7 +1041,7 @@ impl<'a> Greedy<'a> {
     /// arrangements, and one computed inside the tree is computed where it goes. What is placed is fixed, so
     /// that the operations computed above it take only other copies.
     fn operations(&mut self, root: u32) {
-        let mut frames = vec![Frame { line: root, arrangement: self.arrange(root), placed: 0 }];
+        let mut frames = vec![Frame { line: root, arrangement: self.arrange(root), placed: self.in_place(root) }];
         while let Some(frame) = frames.last_mut() {
             let line = &self.wide().lines[frame.line as usize];
             if frame.placed < line.operands.len() {
@@ -843,6 +1063,23 @@ impl<'a> Greedy<'a> {
                 *self.st.fixed.last_mut().expect("the result") = true;
             }
         }
+    }
+
+    /// For a pin whose entries lie next to each other in order, none of them fixed, and each with as many copies
+    /// as the pin needs to take it: all its operands, as placed, so that it pins them where they are with no
+    /// moves. Else 0.
+    fn in_place(&mut self, root: u32) -> usize {
+        let line = &self.wide().lines[root as usize];
+        let (st, len) = (&self.st, line.operands.len());
+        if !matches!(line.kind, Kind::Pin(_)) {
+            return 0;
+        }
+        let Some(base) = pin_base(&st.stack, &st.pins, &line.operands) else { return 0 };
+        let free = (base..base + len).all(|at| !st.fixed[at]);
+        if !free || taken(line).any(|(v, _, _)| st.on_stack(v) < self.need(root, v)) {
+            return 0;
+        }
+        len
     }
 
     fn run_line(&mut self, i: u32) {
@@ -950,8 +1187,12 @@ impl<'a> Greedy<'a> {
         self.measure(bytes, varops)
     }
 
-    /// Drops what nothing wants any more from the top two items.
+    /// Drops what nothing wants any more from the top two items; with tables, first a long run of it below a few
+    /// items that are wanted.
     fn drop_dead(&mut self) {
+        if !self.wide().tables.is_empty() {
+            self.drop_below();
+        }
         loop {
             let n = self.st.stack.len();
             let dead =
@@ -1025,6 +1266,44 @@ impl<'a> Greedy<'a> {
             self.place(v, left[&v]);
             *left.get_mut(&v).expect("counted") -= 1;
             *self.st.fixed.last_mut().expect("the output") = true;
+        }
+    }
+
+    /// Drops a long run of items that nothing wants (a table after its last read) below a few that are wanted:
+    /// those few onto the altstack and back, and the run two at a time, instead of one `OP_NIP` or `OP_ROLL` each.
+    fn drop_below(&mut self) {
+        const KEPT: usize = 4;
+        let st = &self.st;
+        let n = st.stack.len();
+        let kept =
+            (0..n.min(KEPT + 1)).take_while(|&d| !st.fixed[n - 1 - d] && !self.surplus(st.stack[n - 1 - d])).count();
+        if kept > KEPT {
+            return;
+        }
+        // what `surplus` says of each as those above it are dropped
+        let mut dropped: HashMap<u32, u32> = HashMap::new();
+        let mut dead = |at: usize| {
+            let v = st.stack[at];
+            let gone = dropped.get(&v).copied().unwrap_or(0);
+            let (copies, on_stack) = (st.copies[v as usize] - gone, st.on_stack(v) - gone);
+            let surplus = !st.fixed[at] && copies > self.demand(v) && (on_stack > 1 || self.reads[v as usize] == 0);
+            if surplus {
+                *dropped.entry(v).or_default() += 1;
+            }
+            surplus
+        };
+        let run = (0..n - kept).rev().take_while(|&at| dead(at)).count();
+        if run < 4 * kept + 2 {
+            return;
+        }
+        for _ in 0..kept {
+            self.st.apply(Move::Op(OP_TOALTSTACK));
+        }
+        for _ in 0..run {
+            self.st.apply(Move::Op(OP_DROP));
+        }
+        for _ in 0..kept {
+            self.st.apply(Move::Op(OP_FROMALTSTACK));
         }
     }
 

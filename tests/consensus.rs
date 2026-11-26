@@ -725,6 +725,65 @@ fn hinted_scripts_compute_with_the_prologue() {
     }
 }
 
+/// A read of a table picks the entry its index names, on Bitcoin Core: tables of 16 and 256 entries, read at
+/// several indices (each bounded with `AND`, so 300 reads entry 44), with the reads at different distances from
+/// the table; and the bits of a number read into a hash chain leave what the same rounds without a table leave.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn table_reads_pick_the_entry_named() {
+    let core = Core::new();
+    for entries in [16usize, 256] {
+        let indices: Vec<u64> = vec![0, 1, 7, entries as u64 - 1, 300, 13, 0];
+        let layout: Vec<String> = (0..entries).rev().map(|j| format!("t{j}")).collect();
+        let named: Vec<String> = (0..indices.len()).map(|k| format!("i{k}")).collect();
+        let reads: Vec<String> = (0..indices.len()).map(|k| format!("e{k}")).collect();
+        let mut text = format!("in {} {}\nout {}\n", layout.join(" "), named.join(" "), reads.join(" "));
+        text += &format!("table T = {}\n", (0..entries).map(|j| format!("t{j}")).collect::<Vec<_>>().join(" "));
+        for k in 0..indices.len() {
+            text += &format!("e{k} = T i{k} : {} AND PICK\n", entries - 1);
+        }
+        let program = Program::parse(&text).unwrap();
+        let entry = |j: usize| vec![0xe0, (j >> 8) as u8, j as u8];
+        let items: Vec<Vec<u8>> = (0..entries).rev().map(entry).chain(indices.iter().map(|&i| number(i))).collect();
+        let wanted: Vec<Vec<u8>> = indices.iter().map(|&i| entry(i as usize & (entries - 1))).collect();
+        for cost in [Cost::Bytes, Cost::Varops] {
+            for script in [schedule_for(&program, &[50], cost).unwrap(), schedule_greedy(&program, cost).unwrap()] {
+                assert_eq!(core.run(&script.script, &items).as_ref(), Ok(&wanted), "{entries} {}", script.text());
+            }
+        }
+    }
+    // the bits program, against the rounds that take the 16 entries as operands
+    let rounds = 40;
+    let layout: Vec<String> = (0..16).rev().map(|j| format!("t{j}")).collect();
+    let (mut with, mut without) = (String::new(), String::new());
+    for text in [&mut with, &mut without] {
+        *text += &format!("in {} s0 acc0:32\nout acc{rounds}\n", layout.join(" "));
+    }
+    with += &format!("table T = {}\n", (0..16).map(|j| format!("t{j}")).collect::<Vec<_>>().join(" "));
+    for r in 0..rounds {
+        with += &format!("d{r} = s{r} : 15 AND\ne{r} = T d{r} : PICK\n");
+        let all = layout.join(" ");
+        without += &format!("{all} e{r} = {all} s{r} : 15 AND PICK\n");
+        for text in [&mut with, &mut without] {
+            *text += &format!("acc{} = acc{r} e{r} : CAT SHA256\ns{} = s{r} : 4 RSHIFT\n", r + 1, r + 1);
+        }
+    }
+    with += &format!("drop s{rounds}\n");
+    without += &format!("drop s{rounds}\n");
+    let (with, without) = (Program::parse(&with).unwrap(), Program::parse(&without).unwrap());
+    let mut random = Random::new(5);
+    let entries: Vec<Vec<u8>> = (0..16).map(|_| random.item()).collect();
+    let mut s = vec![0u8; 20];
+    s.iter_mut().for_each(|b| *b = random.below(256) as u8);
+    s[19] &= 0x7f;
+    let items: Vec<Vec<u8>> = entries.into_iter().chain([s, vec![0xac; 32]]).collect();
+    let wanted = core.run(&schedule(&without, &[]).unwrap().script, &items).expect("the rounds without a table run");
+    for cost in [Cost::Bytes, Cost::Varops] {
+        let found = schedule_for(&with, &[], cost).unwrap();
+        assert_eq!(core.run(&found.script, &items).as_ref(), Ok(&wanted), "{cost:?}");
+    }
+}
+
 /// The opcode table has the interpreter's OP_SUCCESSx and stack effects.
 #[test]
 #[ignore = "needs GSR_BITCOIN_UTIL"]

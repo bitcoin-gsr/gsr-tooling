@@ -196,7 +196,8 @@ The summary: `{"bytes": 10, "operations": 4, "plain_bytes": 18, "varops": 2202, 
 `varops` is what the copies, moves and pushes cost by BIP 440 ([varops](docs/stack-scheduling.md#varops)); `tried`
 has the size each beam width found. A program with `hint` lines, values from the witness that the script only
 checks, gets `"hints": [...]` too: the order the scheduler placed them in on the altstack, the first read on top
-([hints](docs/stack-scheduling.md#hints)).
+([hints](docs/stack-scheduling.md#hints)). A `table` line keeps values in place on the stack, read with a computed index
+(`x = T s : 15 AND PICK`; [tables](docs/stack-scheduling.md#tables)).
 
 `--trace`:
 
@@ -483,6 +484,8 @@ let found = gsr::schedule(&program, &gsr::DEFAULT_BEAMS)?;
 assert_eq!(found.text(), "DUP TOALTSTACK 2 MOD ROLL CAT SHA256 FROMALTSTACK 1 RSHIFT");
 // b.hint("q", Some("32"))? declares a value from the witness whose place the scheduler chooses: found.hints is
 // the order, found.hint_prologue() the code that puts them on the altstack, program.with_hints(..) the program
+// b.table("T", &[t0, t1, t2, t3])? keeps values in place on the stack, b.lookup(table, "3 AND", &[s])? reads the
+// entry at the index the instructions compute, b.read(table, i)? at an index bounded already
 
 // checks
 let report = gsr::check(&built.script);

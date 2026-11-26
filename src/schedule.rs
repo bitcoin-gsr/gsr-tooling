@@ -33,6 +33,9 @@ pub const DEFAULT_BEAMS: [usize; 3] = [300, 1000, 3000];
 /// The most operations and values a program may have for the search.
 const MAX_LINES: usize = 128;
 const MAX_VALUES: usize = 250;
+/// The most entries a table may have: each read is checked as a function of its index and of the entries it
+/// can reach, held as one term of up to this many items; the stacks hold at most 32,768 items.
+const MAX_TABLE: usize = 4096;
 /// An operation without operands of at most this many bytes may run again instead of being copied.
 const REPEAT_BYTES: usize = 2;
 /// How a state's rank weighs (outputs in the wrong order, items not in the order they are due), in twentieths of
@@ -71,6 +74,32 @@ pub(crate) fn write(span: u64) -> u64 {
 /// A number read from the stack.
 fn read(span: u64) -> u64 {
     350 + 2 * span
+}
+
+/// The instructions a read of a table runs between its index and its `OP_PICK` when `k` items lie between the
+/// index and the table: `<k> OP_ADD`, nothing for none.
+pub(crate) fn offset(k: usize) -> Vec<u8> {
+    match k {
+        0 => Vec::new(),
+        k => [minimal_push(k as u64), vec![OP_ADD]].concat(),
+    }
+}
+
+/// The varops of [`offset`]`(k)`: the push of `k`, and an `OP_ADD` of two numbers of one word (an index is
+/// below 4,096), with `substituted` more for each of the two instructions.
+pub(crate) fn offset_varops(k: usize, substituted: u64) -> u64 {
+    match k {
+        0 => 0,
+        _ => {
+            BASE + write(DEPTH_SPAN)
+                + BASE
+                + 2 * read(DEPTH_SPAN)
+                + 200
+                + 3 * DEPTH_SPAN
+                + write(DEPTH_SPAN)
+                + 2 * substituted
+        }
+    }
 }
 
 /// The top `entries` items of a stack taken off and put back.
@@ -126,6 +155,8 @@ pub struct Program {
     placed: Option<Vec<String>>,
     /// The altstack inputs below the hints.
     alt_inputs: usize,
+    /// The names of the tables: with one, a computed `OP_PICK` is read as a read of a table.
+    tables: Vec<String>,
 }
 
 /// A program as the search takes it: values as `u8` indices, at most 128 operations and 250 values, and nothing
@@ -158,6 +189,19 @@ impl Compact {
     }
 }
 
+/// What an operation is to the scheduler besides its instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Instructions on its operands.
+    Plain,
+    /// `table`: the operands, the entries of table `t` bottom to top, stay where they are placed, pinned, until
+    /// its last read. No instructions.
+    Pin(u32),
+    /// A read of table `t`: the instructions compute the index from the operands; `<k> OP_ADD OP_PICK` follows,
+    /// with `k` the items between the index and the table where it runs.
+    Read(u32),
+}
+
 /// An operation, with values as indices: `u8` for the search, `u32` for the [`Wide`] form.
 #[derive(Clone)]
 pub(crate) struct Line<I = u8> {
@@ -174,6 +218,7 @@ pub(crate) struct Line<I = u8> {
     pub(crate) consumes: Vec<(I, I)>,
     /// Runs wherever its value is wanted, not once.
     pub(crate) repeatable: bool,
+    pub(crate) kind: Kind,
 }
 
 impl Line<u32> {
@@ -189,6 +234,7 @@ impl Line<u32> {
             arrangements: self.arrangements.iter().map(|a| narrow(a)).collect(),
             consumes: self.consumes.iter().map(|&(v, k)| (v as u8, k as u8)).collect(),
             repeatable: self.repeatable,
+            kind: self.kind,
         }
     }
 
@@ -204,6 +250,7 @@ impl Line<u32> {
             arrangements: self.arrangements.iter().map(|a| renumber(a)).collect(),
             consumes: self.consumes.iter().map(|&(v, k)| (to(v), k)).collect(),
             repeatable: self.repeatable,
+            kind: self.kind,
         }
     }
 }
@@ -312,7 +359,7 @@ impl Program {
             wide.input.1.truncate(self.alt_inputs);
             wide.input.1.extend(ks.iter().map(|&k| by_hint[k]));
             wide.hints.clear();
-            placed.compact = Compact::of(wide).map(Box::new);
+            placed.compact = Compact::of(wide).filter(|_| self.tables.is_empty()).map(Box::new);
         }
         placed.placed = Some(order.iter().map(|n| n.to_string()).collect());
         Ok(placed)
@@ -356,6 +403,7 @@ impl Program {
         let mut terms = self.terms.clone();
         let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
         m.blocks = self.blocks.clone();
+        m.tables = !self.tables.is_empty();
         m.run_script(&script, |_, _| {})?;
         let (stack, alt, applied) = (m.stack, m.alt, settle(m.applied));
         let show = |items: &[TermId]| items.iter().map(|&t| terms.show(t, &self.names)).collect::<Vec<_>>().join(" ");
@@ -406,6 +454,7 @@ impl Program {
         let mut terms = self.terms.clone();
         let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
         m.blocks = self.blocks.clone();
+        m.tables = !self.tables.is_empty();
         let stacks = |m: &Machine| {
             let show =
                 |items: &[TermId]| items.iter().map(|&t| m.terms.show(t, &self.names)).collect::<Vec<_>>().join(" ");
@@ -451,6 +500,8 @@ pub(crate) struct Parser {
     applied_at: HashMap<(u8, Vec<TermId>), usize>,
     /// The hints, with the line of each.
     hints: Vec<(String, TermId, usize)>,
+    /// The tables, each with its entries, entry 0 first.
+    tables: Vec<(String, Vec<TermId>)>,
     /// What each line number stands for in messages, where it is not a line of text: the calls of a
     /// [`ProgramBuilder`](crate::ProgramBuilder).
     pub(crate) labels: Vec<String>,
@@ -499,6 +550,7 @@ struct Parsed {
     code: Vec<u8>,
     number: usize,
     orders: Vec<Vec<usize>>,
+    kind: Kind,
 }
 
 /// The name of a number or `0x…` written as an operand: `_240`, `_x0102`.
@@ -559,6 +611,16 @@ impl Parser {
             }
             return self.hint(names, sizes, number);
         }
+        // `table T = entries`: one name before the `=`, no instructions after it
+        let declared = rest.split_once('=').filter(|(n, v)| n.split_whitespace().count() == 1 && !v.contains(':'));
+        if let (true, Some((name, values))) = (word == "table", declared) {
+            self.closed = None;
+            let names = self.literals(values, number)?;
+            let entries =
+                names.split_whitespace().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
+            let entries = entries.collect::<Result<Vec<_>, _>>()?;
+            return self.table(name.trim(), entries, number);
+        }
         if word == "raw" && rest.contains('=') {
             self.closed = None;
             return self.raw(rest, number);
@@ -596,9 +658,130 @@ impl Parser {
         if !none.is_empty() || !none2.is_empty() {
             return Err("operations take from and leave on the stack, not the altstack".into());
         }
-        let operands = names.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
+        let table = names.first().and_then(|n| self.tables.iter().position(|t| &t.0 == n));
+        let rest = &names[usize::from(table.is_some())..];
+        if let Some(n) = rest.iter().find(|n| self.tables.iter().any(|t| &t.0 == *n)) {
+            return Err(format!("{n} is a table: a read names it as its first operand"));
+        }
+        let operands = rest.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
         let operands = operands.collect::<Result<Vec<_>, _>>()?;
-        self.operation(&results, sizes, operands, assemble(tokens)?, number)
+        match table {
+            Some(t) => self.read(&results, sizes, t, operands, assemble(tokens)?, number),
+            None => self.operation(&results, sizes, operands, assemble(tokens)?, number),
+        }
+    }
+
+    /// `table T = v0 v1 …`: the values, entry 0 first, kept next to each other on the stack, entry 0 nearest the
+    /// top, until the last read of the table.
+    pub(crate) fn table(&mut self, name: &str, entries: Vec<TermId>, number: usize) -> Result<(), String> {
+        if !name_ok(name) {
+            return Err(format!("{name} is not a name"));
+        }
+        if self.env.contains_key(name) || self.tables.iter().any(|t| t.0 == name) {
+            return Err(format!("{name} already names a value or a table"));
+        }
+        if entries.is_empty() || entries.len() > MAX_TABLE {
+            return Err(format!("a table has 1 to {MAX_TABLE} entries"));
+        }
+        // a computed OP_PICK is read as a read of a table once there are tables: none may come before
+        if self.tables.is_empty() && self.applications.iter().any(|a| a.0 == OP_PICK) {
+            return Err(
+                "an operation with a computed OP_PICK comes before the first table: declare tables first".into()
+            );
+        }
+        let t = self.tables.len() as u32;
+        self.tables.push((name.to_string(), entries.clone()));
+        let layout: Vec<TermId> = entries.into_iter().rev().collect();
+        let orders = vec![(0..layout.len()).collect()];
+        // no results: the entries stay where they are, and come back as ordinary items after the last read
+        self.lines.push(Parsed {
+            operands: layout,
+            results: Vec::new(),
+            code: Vec::new(),
+            number,
+            orders,
+            kind: Kind::Pin(t),
+        });
+        Ok(())
+    }
+
+    /// `x = T operands : instructions PICK`: entry `i` of table `t`, with `i` what the instructions before the
+    /// `OP_PICK` compute from the operands. The script must establish a bound on `i` below the table's length.
+    pub(crate) fn read(
+        &mut self,
+        results: &[String],
+        sizes: Vec<(String, String)>,
+        t: usize,
+        operands: Vec<TermId>,
+        code: Vec<u8>,
+        number: usize,
+    ) -> Result<(), String> {
+        if results.len() != 1 {
+            return Err(format!("a read of {} leaves one value", self.tables[t].0));
+        }
+        let (x, before, applied) = self.read_value(t, &operands, &code)?;
+        self.bind(&results[0], x)?;
+        for (name, size) in sizes {
+            self.declare(&name, &size, number, false)?;
+        }
+        for a in &applied {
+            self.applied_at.entry((a.0, a.1.clone())).or_insert(number);
+        }
+        if applied.is_subset(&self.applications) && self.lines.iter().any(|l| l.results.contains(&x)) {
+            return Ok(());
+        }
+        self.applications.extend(applied);
+        let orders = vec![(0..operands.len()).collect()];
+        self.lines.push(Parsed {
+            operands,
+            results: vec![x],
+            code: before,
+            number,
+            orders,
+            kind: Kind::Read(t as u32),
+        });
+        Ok(())
+    }
+
+    /// What a read of table `t` with `code` on `operands` gives, once checked: the value, the instructions
+    /// before its `OP_PICK`, and what it applies.
+    pub(crate) fn read_value(
+        &mut self,
+        t: usize,
+        operands: &[TermId],
+        code: &[u8],
+    ) -> Result<(TermId, Vec<u8>, BTreeSet<Application>), String> {
+        let (name, entries) = self.tables[t].clone();
+        let last =
+            decode(code).ok().and_then(|d| d.main.last().map(|&(t, at)| (matches!(t, Token::Op([OP_PICK])), at)));
+        let Some((true, at)) = last else {
+            return Err(format!("a read of {name} ends with PICK"));
+        };
+        let before = code[..at].to_vec();
+        let (left, _) =
+            self.run(&before, operands.to_vec()).map_err(|e| format!("the index of a read of {name}: {e}"))?;
+        let [index] = left[..] else {
+            return Err(format!("the instructions before PICK leave {} items, not the index alone", left.len()));
+        };
+        let len = entries.len() as u64;
+        let bounded = format!("end the index with `{} AND` or `{} MIN`, or `{len} MOD`", len - 1, len - 1);
+        if matches!(self.terms.get(index), Term::Const(_)) {
+            return Err(format!("a read of {name} at a constant index: name the entry instead"));
+        }
+        match self.terms.bound(index) {
+            None => {
+                return Err(format!(
+                    "the index of a read of {name} has no bound that the script establishes: {bounded}"
+                ))
+            }
+            Some(b) if b >= len => {
+                return Err(format!("the index of a read of {name} may be {b}, past its {len} entries: {bounded}"))
+            }
+            Some(_) => {}
+        }
+        let stack: Vec<TermId> = entries.iter().rev().chain(operands).copied().collect();
+        let (left, applied) = self.run(code, stack)?;
+        Ok((left[left.len() - 1], before, applied))
     }
 
     /// `in`: the inputs on the stack and the altstack, bottom to top, and the sizes declared for them. A name
@@ -718,7 +901,7 @@ impl Parser {
             }
         }
         self.applications.extend(applied);
-        self.lines.push(Parsed { operands, results: left, code, number, orders });
+        self.lines.push(Parsed { operands, results: left, code, number, orders, kind: Kind::Plain });
         Ok(())
     }
 
@@ -825,7 +1008,7 @@ impl Parser {
         guard.dedup();
         self.applications.insert((RAW, args, guard));
         let orders = vec![(0..operands.len()).collect()];
-        self.lines.push(Parsed { operands, results: made, code, number, orders });
+        self.lines.push(Parsed { operands, results: made, code, number, orders, kind: Kind::Plain });
         Ok(())
     }
 
@@ -896,6 +1079,7 @@ impl Parser {
     ) -> Result<(Vec<TermId>, BTreeSet<Application>), String> {
         let mut m = Machine::new(&mut self.terms, operands, Vec::new());
         m.guard = self.guard.clone();
+        m.tables = !self.tables.is_empty();
         m.run(code).map_err(|e| format!("{e} (an operation reaches only its operands)"))?;
         if !m.alt.is_empty() {
             return Err("the instructions leave items on the altstack".into());
@@ -961,6 +1145,7 @@ impl Parser {
             hint_terms: self.hints.iter().map(|h| h.1).collect(),
             placed: None,
             alt_inputs: input.1.len(),
+            tables: self.tables.iter().map(|t| t.0.clone()).collect(),
         };
         // the sizes: no opcode that cannot pass, and every value of the size declared for it
         for (name, size) in std::mem::take(&mut self.declared_out) {
@@ -1021,7 +1206,9 @@ impl Parser {
         let hinted = (input.0.clone(), [&input.1[..], &program.hint_terms].concat());
         let mut wide = wide(&self.lines, &hinted, &output, &of);
         wide.hints = wide.input.1[input.1.len()..].to_vec();
-        program.compact = Compact::of(&wide).map(Box::new);
+        wide.tables = self.tables.iter().map(|t| t.1.len()).collect();
+        // the search does not know tables: a program with one goes to the greedy scheduler and the windows
+        program.compact = Compact::of(&wide).filter(|_| self.tables.is_empty()).map(Box::new);
         program.wide = Some(Box::new(wide));
         Ok(program)
     }
@@ -1048,7 +1235,7 @@ fn wide(
     };
     let input = (index(&input.0), index(&input.1));
     let mut lines = Vec::with_capacity(parsed.len());
-    for Parsed { operands, results, code, orders, .. } in parsed {
+    for Parsed { operands, results, code, orders, kind, .. } in parsed {
         let (operands, results) = (index(operands), index(results));
         let mut consumes: Vec<(u32, u32)> = Vec::new();
         for &v in &operands {
@@ -1060,7 +1247,8 @@ fn wide(
         }
         let repeatable = operands.is_empty() && results.len() == 1 && code.len() <= REPEAT_BYTES;
         // a repeatable one is priced below, as a push of its value
-        let instructions = decode(code).map_or(code.len(), |d| d.main.len()).max(1) as u64;
+        let picks = u64::from(matches!(kind, Kind::Read(_)));
+        let instructions = (decode(code).map_or(code.len(), |d| d.main.len()) as u64 + picks).max(1);
         lines.push(Line {
             arrangements: orders.iter().map(|o| o.iter().map(|&i| operands[i]).collect()).collect(),
             repeatable,
@@ -1070,6 +1258,7 @@ fn wide(
             consumes,
             operands,
             results,
+            kind: *kind,
         });
     }
     let output = (index(&output.0), index(&output.1));
@@ -1081,7 +1270,7 @@ fn wide(
     for line in lines.iter_mut().filter(|l| l.repeatable) {
         line.varops = BASE + write(spans[line.results[0] as usize]);
     }
-    Wide { input, output, lines, repeatable, spans, hints: Vec::new() }
+    Wide { input, output, lines, repeatable, spans, hints: Vec::new(), tables: Vec::new() }
 }
 
 pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
@@ -1259,11 +1448,12 @@ pub(crate) const OP_DROP: u8 = 0x75;
 pub(crate) const OP_DUP: u8 = 0x76;
 pub(crate) const OP_NIP: u8 = 0x77;
 pub(crate) const OP_OVER: u8 = 0x78;
-const OP_PICK: u8 = 0x79;
+pub(crate) const OP_PICK: u8 = 0x79;
 const OP_ROLL: u8 = 0x7a;
 pub(crate) const OP_ROT: u8 = 0x7b;
 pub(crate) const OP_SWAP: u8 = 0x7c;
 pub(crate) const OP_TUCK: u8 = 0x7d;
+const OP_ADD: u8 = 0x93;
 
 /// Ranks are in twentieths of a byte.
 const UNIT: u32 = 20;

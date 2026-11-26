@@ -69,7 +69,7 @@ use std::fmt;
 pub use anchor::{anchor, anchor_auto, Anchored, Tried, CANDIDATE_MIN_DEPTHS};
 pub use attribute::{attribute, Attribution, LabelBytes, LabelledRange};
 pub use build::{build, expand_source, Block, Built, Options};
-pub use builder::{ProgramBuilder, Results, Value};
+pub use builder::{ProgramBuilder, Results, Table, Value};
 pub use check::{check, Decoding, Diagnostic, Report, Rule, Severity};
 pub use disasm::{disasm, instruction_text};
 pub use grammar::Start;

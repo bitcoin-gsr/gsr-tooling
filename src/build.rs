@@ -332,6 +332,10 @@ fn statement(text: &str) -> Result<Stmt, String> {
     if let Some(rest) = keyword(text, "drop") {
         return Ok(Stmt::Drop(names(rest)?));
     }
+    let table = keyword(text, "table").and_then(|rest| rest.split_once('='));
+    if table.is_some_and(|(name, values)| name.split_whitespace().count() == 1 && !values.contains(':')) {
+        return Err("`table` is for `gsr schedule` and `ProgramBuilder`: `gsr build` does not take tables yet".into());
+    }
     if keyword(text, "hint").is_some() && !text.contains('=') {
         return Err("`hint` is for `gsr schedule` and `ProgramBuilder`: `gsr build` does not take hints yet".into());
     }

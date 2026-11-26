@@ -23,6 +23,13 @@ pub struct Value {
     index: u32,
 }
 
+/// A table of a [`ProgramBuilder`]: values kept next to each other on the stack, read with a computed index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Table {
+    builder: u32,
+    index: u32,
+}
+
 /// The values an operation leaves, bottom to top.
 #[derive(Clone, Debug)]
 pub struct Results {
@@ -59,6 +66,10 @@ enum Record {
     Drop(Vec<Value>),
     /// `hint name:size`.
     Hint(Value, Option<String>),
+    /// `table name = entries`.
+    Table(u32, Vec<Value>),
+    /// `result = table operands : instructions PICK`.
+    Read { result: Value, table: u32, operands: Vec<Value>, instructions: String },
 }
 
 /// Records a straight-line [`Program`] from host code: inputs, operations over value handles, and outputs, as the
@@ -110,6 +121,8 @@ pub struct ProgramBuilder {
     outputs: [Vec<Value>; 2],
     made: usize,
     failed: Option<String>,
+    /// Per table: its name and the terms of its entries, entry 0 first.
+    tables: Vec<(String, Vec<TermId>)>,
 }
 
 impl Default for ProgramBuilder {
@@ -144,6 +157,7 @@ impl ProgramBuilder {
             outputs: [Vec::new(), Vec::new()],
             made: 0,
             failed: None,
+            tables: Vec::new(),
         }
     }
 
@@ -254,6 +268,69 @@ impl ProgramBuilder {
         Ok(())
     }
 
+    /// A table named `name` of `entries`, entry 0 first, as `table name = entries` declares one: the values,
+    /// kept next to each other on the stack until its last read, entry 0 nearest the top.
+    pub fn table(&mut self, name: &str, entries: &[Value]) -> Result<Table, String> {
+        self.start()?;
+        self.check_name(name)?;
+        if self.parser.value_of(name).is_some() || self.tables.iter().any(|t| t.0 == name) {
+            return self.fail(format!("the table {name}: {name} already names a value or a table"));
+        }
+        let terms: Vec<TermId> =
+            self.attempt(|b| entries.iter().map(|&v| b.index(v).map(|v| b.terms[v])).collect::<Result<_, _>>())?;
+        let number = self.label(format!("the table {name}"));
+        let declared = self.parser.table(name, terms.clone(), number);
+        self.attempt(|_| declared.map_err(|e| format!("the table {name}: {e}")))?;
+        let index = self.tables.len() as u32;
+        self.tables.push((name.to_string(), terms));
+        self.records.push(Record::Table(index, entries.to_vec()));
+        self.operations += 1;
+        Ok(Table { builder: self.id, index })
+    }
+
+    /// The entry of `table` at the index that `instructions` (as in the text, `15 AND`; empty for none) compute
+    /// from `operands`, as `x = T operands : instructions PICK` reads it. The instructions must bound the index
+    /// below the table's length: a size declared for an operand does not.
+    pub fn lookup(&mut self, table: Table, instructions: &str, operands: &[Value]) -> Result<Value, String> {
+        self.start()?;
+        if table.builder != self.id || table.index as usize >= self.tables.len() {
+            return self.fail("a table of another builder".into());
+        }
+        let t = table.index as usize;
+        let text = instructions.split_whitespace().chain(["PICK"]).collect::<Vec<_>>().join(" ");
+        let what = format!("operation {} ({} {text})", self.operations + 1, self.tables[t].0);
+        let code = self.attempt(|_| assemble(&text).map_err(|e| format!("{what}: {e}")))?;
+        let operand_terms: Vec<TermId> =
+            self.attempt(|b| operands.iter().map(|&v| b.index(v).map(|v| b.terms[v])).collect::<Result<_, _>>())?;
+        let ran = self.parser.read_value(t, &operand_terms, &code).map_err(|e| format!("{what}: {e}"));
+        let (x, _, _) = self.attempt(|_| ran)?;
+        let known = self.values.get(&x).copied();
+        let name_of = match known {
+            Some(v) => self.names[v as usize].clone(),
+            None => format!("_v{}", self.made + 1),
+        };
+        let number = self.label(what.clone());
+        let applied = self.parser.read(std::slice::from_ref(&name_of), Vec::new(), t, operand_terms, code, number);
+        self.attempt(|_| applied.map_err(|e| format!("{what}: {e}")))?;
+        let result = match known {
+            Some(index) => Value { builder: self.id, index },
+            None => {
+                self.made += 1;
+                self.new_value(x, name_of, true)
+            }
+        };
+        let instructions = text[..text.len() - "PICK".len()].trim_end().to_string();
+        self.records.push(Record::Read { result, table: table.index, operands: operands.to_vec(), instructions });
+        self.operations += 1;
+        Ok(result)
+    }
+
+    /// The entry of `table` at `index`, which the script must already bound below the table's length: as
+    /// [`lookup`](Self::lookup) with no instructions.
+    pub fn read(&mut self, table: Table, index: Value) -> Result<Value, String> {
+        self.lookup(table, "", &[index])
+    }
+
     /// Results that are meant to go unused, as `drop` does.
     pub fn drop(&mut self, values: &[Value]) -> Result<(), String> {
         self.start()?;
@@ -326,6 +403,15 @@ impl ProgramBuilder {
                 Record::Hint(value, size) => {
                     let size = size.as_ref().map_or(String::new(), |s| format!(":{s}"));
                     format!("hint {}{size}\n", self.names[value.index as usize])
+                }
+                Record::Table(t, entries) => {
+                    format!("table {} = {}\n", self.tables[*t as usize].0, names(entries).join(" "))
+                }
+                Record::Read { result, table, operands, instructions } => {
+                    let operands = names(operands).join(" ");
+                    let code = if instructions.is_empty() { "PICK".into() } else { format!("{instructions} PICK") };
+                    let (result, table) = (&self.names[result.index as usize], &self.tables[*table as usize].0);
+                    format!("{result} = {table} {operands} : {code}\n")
                 }
             };
         }

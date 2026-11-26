@@ -38,7 +38,8 @@ pos2   = pos              : 1 RSHIFT
 - The instructions may reach only their operands and must run straight through: no `OP_DEPTH`, `OP_IFDUP`,
   `OP_CODESEPARATOR`, conditionals, macros or OP_SUCCESSx. `OP_TX` needs its selector pushed right before it.
   `OP_PICK` and `OP_ROLL` may take a computed index if it has a bound: the result of `<c> OP_AND`, `<c> OP_MIN`,
-  `<c> OP_MOD` or a comparison. Then every item the index can reach must be an operand.
+  `<c> OP_MOD` or a comparison. Then every item the index can reach must be an operand. Values read at a computed
+  index where they lie are a [table](#tables).
 - Every result must be used, by an operation or as an output, so that no operation is left out. `drop name`
   says that a result is meant to go unused; the code then drops it.
 - `name = value` gives a value another name.
@@ -68,7 +69,8 @@ sizes taken as given; `apply("ROLL CAT", &[node, sibling, bit])` runs instructio
 they leave (`.one()`, or `.take::<2>()` for `SIZE`), `apply_code` the same with the instructions as bytes and
 `apply_sized` with sizes on the results; `literal("240")` is a number or data pushed; `name` gives a value a name,
 `size` declares one that is checked, `drop` marks results meant to go unused, `hint` declares a
-[hint](#hints), and `output` and `alt_output` give the stacks at the end. `finish` returns the `Program`, and `to_text` the program as text, which `Program::parse`
+[hint](#hints), `table` a [table](#tables) and `lookup` and `read` read one, and `output` and `alt_output` give
+the stacks at the end. `finish` returns the `Program`, and `to_text` the program as text, which `Program::parse`
 reads as the same program: the same sizes, the same checks, the same scripts; `gsr schedule --verify` and
 `--trace` take it.
 
@@ -132,6 +134,96 @@ queue to 26,334 and 15,568,785. Inputs on top bury the values the rounds work on
 altstack input between hints, the queue fits badly: every hint still waiting comes off the altstack before it.
 With `y` of the rounds on the altstack, 1,000 operations take 4,469 bytes instead of 2,634.
 
+## Tables
+
+A verifier reads one of many values at an index it computes: a window of bits of a scalar picks a precomputed
+point, a digit picks a row. Taken as operands, the values would be fetched to the top for every read. A table
+keeps them where they lie and reads at a computed depth:
+
+```text
+in  t3 t2 t1 t0 s:32 acc:32
+out acc4
+table T = t0 t1 t2 t3          # existing values, entry 0 first
+d1 = s : 3 AND
+e1 = T d1 : PICK               # the table first; the instructions end in PICK
+acc1 = acc e1 : CAT SHA256
+e2 = T s : 2 RSHIFT 3 AND PICK # what comes before PICK computes the index from the other operands
+…
+```
+
+**Layout.** The entries lie next to each other on the stack, bottom to top `t3 t2 t1 t0`: entry 0 nearest the
+top. The `table` line is an operation of the schedule, a pin: it takes one copy of each value (a copy where the
+value is still read elsewhere) and leaves them in place. Where the values already lie next to each other in that
+order, are not placed for something else, and none has to stay free for other reads, the pin takes them where they
+are, with no moves; otherwise the scheduler brings them to the top in order. A pinned item is never moved, copied
+or dropped until the table's last read; the items below it may still be rolled or picked. After the last read the
+entries are ordinary values again: dropped when nothing wants them, or outputs where the outputs want them.
+
+**Reads.** `x = T operands : instructions PICK` reads entry `i` of `T`, with `i` what the instructions before
+`PICK` compute from the operands (none: `x = T d : PICK`). The index must have a bound below the table's length
+that the script establishes by the rules of the [check](#the-check): `<c> AND`, `<c> MIN`, `<c> MOD` or a
+comparison. A size declared for an input is taken as given, so it bounds nothing. Otherwise the program is
+refused, with how to bound the index:
+
+```text
+line 5: the index of a read of T has no bound that the script establishes: end the index with `3 AND` or `3 MIN`, or `4 MOD`
+line 5: the index of a read of T may be 7, past its 4 entries: end the index with `3 AND` or `3 MIN`, or `4 MOD`
+```
+
+A read is written `<k> ADD PICK` after the instructions, or `PICK` alone for `k` = 0, with `k` the items between the
+index and entry 0 where the read runs, as the stacks stand in the script. A read leaves one value; a constant
+index is refused (name the entry instead). A table has 1 to 4,096 entries, and a program declares its tables
+before any operation with a computed `OP_PICK`. A program with a table goes to the greedy scheduler and the
+windows, whatever its length.
+
+`ProgramBuilder::table("T", &[t0, t1, t2, t3])` declares one and returns a `Table`;
+`lookup(table, "3 AND", &[s])` reads it with instructions before the `PICK`, and `read(table, d)` with an index
+bounded already. `to_text` writes `table T = …` and `x = T s : 3 AND PICK`.
+
+**The check.** An `OP_PICK` whose index is `ADD(i, c)` or `ADD(c, i)`, with `c` a constant and `i` bounded by
+`b`, leaves one term: a function of `i` and of the items at depths `c` to `c + b`, nearest first, written
+`PICK(i, [x_c, …, x_c+b])`. A bare bounded `i` reads the items at depths `0` to `b` the same way, in a program with
+tables or where it can reach more than 16 items; the rule for a window of operands holds otherwise. The program's
+read applies `PICK(i, [entry 0, …, entry b])`, so a script passes only if every read reaches those items, in that
+order, with the same index: an offset one too small reaches the item above the table, one too large an item
+below it or the next entry first; another mask, another order of the entries or `1ADD` for `1 ADD` is another
+term. The addition of the offset cannot fail on a bounded index and is not counted as applied. A table has at
+most 4,096 entries: each read is held as one term with an item for each entry it can reach, which the check
+copies and compares, and the stacks hold at most 32,768 items on both stacks together (8,000,000 bytes in all),
+so a larger table leaves little room for anything else; `4095 AND` is still a push of two bytes.
+
+**The scheduler.** The greedy scheduler runs the pin as the root of a tree whose operands are the entries, and a
+read as an operation whose operands are the index's; the table itself is not fetched. A tree that reads a table
+runs after its pin. A read is priced, when the greedy chooses the next tree, by the `<k> ADD` it would take as the
+stacks stand; emission and the prices of the schedules run the moves on the stacks to write each `<k>`. A long
+run of entries that nothing wants any more, under a few items that are wanted, is dropped two at a time with those
+few on the altstack. The windows leave the tables below their frames: a window that pins a table, or whose frame
+reaches a pinned item, keeps its greedy moves. A read inside a window is searched with the `<k>` of the greedy
+moves, and what the search finds is measured again on the real stacks and kept only if it is cheaper there. Hints
+can be entries: the pin takes them off the altstack in the order of the table, deepest first, which is the order
+they are placed in.
+
+The bits of a number read four (or eight) at a time into a hash chain, `d = s : 15 AND`, `e = T d : PICK`,
+`acc = acc e : CAT SHA256`, `s = s : 4 RSHIFT`, against the same rounds without the table, where each round takes
+the 16 (or 256) entries as operands with `15 AND PICK` (`255 AND PICK`); by bytes, then the varops of the copies,
+moves, pushes and offsets:
+
+| Entries | Rounds | Operations | With the table | Without | Without, by varops |
+|---|---|---|---|---|---|
+| 16 | 250 | 1,001 / 750 | 2,763 / 1,295,688 | 10,916 / 11,076,589 | 15,915 / 11,737,794 |
+| 16 | 2,500 | 10,001 / 7,500 | 27,513 / 12,907,938 | 118,916 / 185,124,214 | 159,915 / 118,079,544 |
+| 256 | 250 | 1,001 / 750 | 3,133 / 1,280,168 | 260,752 / 514,431,156 | 261,499 / 514,088,348 |
+| 256 | 2,500 | 10,001 / 7,500 | 30,133 / 12,388,418 | 2,605,252 / 5,207,774,781 | 2,612,749 / 5,139,726,098 |
+
+With the table a round is 11 bytes (12 with `255 AND`), `OVER 15 AND 2 ADD PICK CAT SHA256 SWAP 4 RSHIFT` or the
+like, the same for either cost; the table is never moved. Without it, every round fetches the entries. The
+schedules with the table take 0.2 to 4 seconds; without it, `--cost varops` for 7,500 operations of 16 entries
+takes 197 seconds, as each window holds operations of 17 operands. The check of the 10,000 operations takes 0.04
+seconds with 16 entries and 0.05 with 256, reading the program included (without the table: 0.06 and 0.39).
+
+Not done: tables in `gsr build`; a table anchored from the bottom of the stack (the depth counted from the
+bottom, through `OP_DEPTH`); reads with `ROLL`, for an entry read once.
+
 ## The check
 
 `Program::verify(script)` runs the script on the inputs as terms. Copies and moves are executed exactly; every
@@ -140,6 +232,8 @@ script passes if
 
 1. it leaves exactly the outputs, on both stacks, and never reaches below the inputs;
 2. the opcodes it applies, each with its operands, are exactly those the operations of the program apply.
+
+A read of a [table](#tables) is one such application: the index and the items it can reach.
 
 Then the script computes the same outputs as the program read line by line, and fails on the same inputs:
 each opcode gets the same operands in both, whatever it does with them.
