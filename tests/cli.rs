@@ -31,6 +31,28 @@ fn compress_and_unroll() {
     assert_eq!(String::from_utf8(unrolled.stdout).unwrap(), input); // sample2 has no macros of its own
 }
 
+/// With the varops of the spend, macros are chosen for its weight.
+#[test]
+fn compress_for_the_weight_of_a_spend() {
+    let input = data("sample2.hex");
+    // a spend that its varops limit: fewer macros, more bytes, less weight than the 2,105 of the smallest script
+    let out = gsr(&["compress", "--varops", "20000000"], input.as_bytes());
+    let summary = String::from_utf8(out.stderr).unwrap();
+    for field in ["\"output_bytes\": 2077", "\"declarations\": 6", "\"unrolling_charge\": 152168", "\"weight\": 2080"] {
+        assert!(summary.contains(field), "{summary}");
+    }
+    let unrolled = gsr(&["unroll"], &out.stdout);
+    assert_eq!(String::from_utf8(unrolled.stdout).unwrap(), input);
+    // one that its size limits gets the smallest script
+    let out = gsr(&["compress", "--varops", "1000000", "--weight", "5000"], input.as_bytes());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), data("sample2.out.hex"));
+    assert!(String::from_utf8(out.stderr).unwrap().contains("\"weight\": 6709"));
+    // without macros where the varops are far above the size
+    let out = gsr(&["compress", "--varops", "100000000"], input.as_bytes());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), input);
+    assert!(!gsr(&["compress", "--weight", "5"], input.as_bytes()).status.success());
+}
+
 #[test]
 fn info_prints_json() {
     let out = gsr(&["info", "--bounds"], data("sample2.out.hex").as_bytes());
@@ -162,7 +184,7 @@ fn build_writes_a_checked_leaf() {
     let script = String::from_utf8(out.stdout).unwrap();
     let summary = String::from_utf8(out.stderr).unwrap();
     assert!(summary.contains(&format!(
-        "\"bytes\": {}, \"plain_bytes\": 12, \"unrolling_charge\": 0, \"operations\": 4",
+        "\"bytes\": {}, \"plain_bytes\": 12, \"unrolling_charge\": 0, \"weight\": null, \"operations\": 4",
         script.trim().len() / 2
     )));
     assert!(summary.contains("\"witness\": [\"x[2]\", \"x[1]\", \"x[0]\", \"acc\"]"), "{summary}");

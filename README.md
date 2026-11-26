@@ -92,7 +92,8 @@ The script is 67 bytes (142 before compression). The summary on stderr:
 | Field | Meaning |
 |---|---|
 | `bytes`, `plain_bytes` | The script, and the script before compression |
-| `unrolling_charge` | What the macros cost in varops. A spend limited by its varops can be lighter with `--plain` |
+| `unrolling_charge` | What the macros cost in varops. A spend limited by its varops is lighter with `--varops` |
+| `weight` | With `--varops`: the weight the spend pays for, by its size or by its varops |
 | `witness` | The witness items in the order to provide them, first item first |
 | `witness_sizes` | The size of each witness item |
 | `given` | The sizes of `in` that nothing in the leaf checks: whoever provides the item must see to them |
@@ -133,6 +134,7 @@ out at loops and branches, what is checked and what is not, and the limits.
 | `--param NAME=VALUE` | The value of a `param`: a number, `0x…` or `"text"`. Give it once per parameter |
 | `-o FILE` | Write the result to a file |
 | `--plain` | Write the script before compression, every round of a loop written out |
+| `--varops N`, `--weight W` | Choose the macros for the weight of the spend, as [`gsr compress`](#gsr-compress-unroll-and-info-macros) does: `N` is what the plain script runs with |
 | `--program` | Write the expanded program the script is verified against: no functions, no loops, every value named |
 | `--trace` | Write a listing of the uncompressed script with the named stack after every instruction |
 | `--sizes` | Write every value of the expanded program with its size |
@@ -291,6 +293,7 @@ the same script, minimizing the committed size.
 ```sh
 gsr compress plain.hex -o out.hex        # 142 → 67 bytes for the Merkle path above
 gsr compress --protect 2949 plain.hex    # keep the main script's first 2949 bytes literal at their offsets
+gsr compress --varops 9956890 plain.hex  # for the least weight of a spend whose script runs with that many varops
 gsr unroll out.hex                       # the script it runs: plain.hex again
 gsr info out.hex                         # sizes and the unrolling charge as JSON
 gsr info --bounds out.hex                # also lower bounds on any macro encoding
@@ -307,9 +310,19 @@ gsr info --bounds out.hex                # also lower bounds on any macro encodi
 - Six search configurations run in parallel. A 160 kB script takes 2 to 30 seconds, an anchored one up to two
   minutes.
 
-A spend weighs max(bytes, (varops + 500,000) / 10,000), so a script limited by its varops can get heavier
-through compression: compare with `info`. The cost model and the results are in
-[docs/macro-optimization.md](docs/macro-optimization.md).
+A spend weighs max(bytes, (varops + 500,000) / 10,000), and a macro costs varops: a script that its varops
+limit gets heavier through compression. With `--varops N` the macros are chosen for the weight instead:
+
+- `N` is what the script runs with for the witness of the spend, without macros. Bitcoin Core's
+  `bitcoin-util evalscript` reports it for the unrolled script.
+- `--weight W` is the weight of the transaction without the script (default 0).
+- Starting from the smallest script, the macros that cost the most varops for the bytes they save are written
+  out again, while that makes the spend lighter. The summary has the `weight` that results.
+- A Keccak-f permutation of 24 rounds: 781 bytes and 1,300 WU by size alone, 879 bytes and 1,271 WU with
+  `--varops`: the round stays one macro, the four small macros inside it are gone. For a spend that its size
+  limits, the result is the same as without the option.
+
+The cost model and the results are in [docs/macro-optimization.md](docs/macro-optimization.md).
 
 ## `gsr anchor`: deep reads that compress
 
@@ -445,6 +458,8 @@ let items = report.witness_items;                             // Some([10]): the
 // macros
 let (anchored, _) = gsr::anchor(&built.plain, 256, 0)?;       // or why it cannot prove the rewrite; anchor_auto
 let (out, stats) = gsr::compress(&anchored, 0)?;              // unrolls to exactly `anchored`
+let spend = gsr::Spend { varops: 9_956_890, weight: 0 };      // what the script runs with, and the rest of the tx
+let (light, _) = gsr::compress_for(&anchored, 0, Some(&spend))?;   // macros chosen for the weight of the spend
 assert_eq!(gsr::unroll(&out)?, anchored);
 let info = gsr::info(&out)?;                                  // declarations, unrolled size, unrolling charge
 let bounds = gsr::lower_bounds(&out)?;

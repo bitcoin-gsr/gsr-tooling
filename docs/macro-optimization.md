@@ -135,8 +135,20 @@ to the input and keeps the protected prefix.
 - **Index order:** the Lagrangian closure (binary search on `λ`, Dinic minimum cut), filled greedily by uses, or
   the plain greedy fill if better; then a topological order with the hot set first.
 
+**For the weight.** The search above minimizes `|C|`, which is `min W*` only while the budget does not bind.
+`gsr compress --varops E --weight W_0` (`compress_for`) minimizes `W*` for `c = 1`: from the smallest grammar it
+writes rules out again while `E + K + 500,000 > 10,000 · W`. Writing rule `j` out everywhere saves 300 varops
+for every visit of a reference to it, and 300 more for each of its instructions where the reference was in `M`;
+it costs the bytes the rule saved. The rules are ranked by varops saved per byte, as many are written out at
+once as the estimates say keep the varops the larger side, and the step is kept if the exact
+`max(10,000 · W, E + K + 500,000)` falls; otherwise half as many are tried, then single ones. A grammar whose
+size is what the spend pays for is left as it is. It writes out whole rules: one use of a rule written out
+where the others stay is not tried. On a Keccak-f permutation (`E` = 9,956,890) the smallest grammar is 781
+bytes with `K` = 2,533,192, which pays for 1,300 WU; the one for the weight is 879 bytes with `K` = 2,251,192
+and pays for 1,271: one rule for the round is left, and the 940 visits of the four rules inside it are gone.
+
 Six configurations (start from the generator's macros or from the fully unrolled script, `min` ∈ {0, 1, 2}) run
-in parallel; the smallest result is kept. The run is deterministic, and the result does not depend on the values
+in parallel; the smallest result is kept, or with `--varops` the lightest. The run is deterministic, and the result does not depend on the values
 of protected instructions, which the rollup's fixed point needs. About 15 s for the RISC Zero verifier.
 
 ## Results

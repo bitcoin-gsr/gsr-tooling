@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gsr::{
-    anchor, anchor_auto, attribute, build, check, compress, disasm, info, lower_bounds, near_duplicates, schedule,
-    unroll, Attribution, LabelledRange, NearDuplicate, Options, Program, Report, Severity, Start, DEFAULT_BEAMS,
+    anchor, anchor_auto, attribute, build, check, compress_for, disasm, info, lower_bounds, near_duplicates, schedule,
+    unroll, Attribution, LabelledRange, NearDuplicate, Options, Program, Report, Severity, Spend, Start, DEFAULT_BEAMS,
 };
 
 #[derive(Parser)]
@@ -45,6 +45,14 @@ enum Command {
         /// Keep the main script's first N bytes literal at their offsets
         #[arg(long, value_name = "N", default_value_t = 0)]
         protect: usize,
+        /// The varops the script runs with, without what macros add (`bitcoin-util evalscript` reports them for
+        /// the unrolled script): macros are then chosen for the least weight of the spend, max(bytes, (varops +
+        /// unrolling charge + 500,000) / 10,000), and not for the fewest bytes
+        #[arg(long, value_name = "N")]
+        varops: Option<u64>,
+        /// With --varops: the weight of the transaction without this script
+        #[arg(long, value_name = "N", requires = "varops", default_value_t = 0)]
+        weight: u64,
     },
     /// Address deep stack reads from the bottom, so they repeat and compress
     ///
@@ -172,6 +180,14 @@ enum Command {
         /// Write every value of the expanded program with its size, instead of the script
         #[arg(long, conflicts_with_all = ["program", "trace"])]
         sizes: bool,
+        /// The varops the script runs with, without what macros add (`bitcoin-util evalscript` reports them for
+        /// the unrolled script): macros are then chosen for the least weight of the spend, max(bytes, (varops +
+        /// unrolling charge + 500,000) / 10,000), and not for the fewest bytes
+        #[arg(long, value_name = "N")]
+        varops: Option<u64>,
+        /// With --varops: the weight of the transaction without this script
+        #[arg(long, value_name = "N", requires = "varops", default_value_t = 0)]
+        weight: u64,
         /// States kept per script size; give several to try each (default: 300, 1000 and 3000)
         #[arg(long, value_name = "N", value_delimiter = ',')]
         beam: Vec<usize>,
@@ -454,10 +470,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 || deny >= Some(Deny::Lints) && r.count(Severity::Lint) > 0;
             return Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS });
         }
-        Command::Compress { input, output, protect } => {
+        Command::Compress { input, output, protect, varops, weight } => {
             let script = read_script(&input)?;
             let t0 = Instant::now();
-            let (out, st) = compress(&script, protect).map_err(|e| e.to_string())?;
+            let spend = varops.map(|varops| Spend { varops, weight });
+            let (out, st) = compress_for(&script, protect, spend.as_ref()).map_err(|e| e.to_string())?;
             let charge = info(&out).map_err(|e| e.to_string())?.unrolling_charge;
             write_script(&output, &out)?;
             let start = match st.start {
@@ -472,6 +489,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     ("declarations", st.declarations.to_string()),
                     ("decl_len", st.decl_len.to_string()),
                     ("unrolling_charge", charge.to_string()),
+                    ("weight", spend.map_or("null".to_string(), |s| s.weight_of(out.len(), charge).to_string())),
                     ("start", start.to_string()),
                     ("min_saving", st.min_saving.to_string()),
                     ("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())),
@@ -563,14 +581,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 ])
             );
         }
-        Command::Build { input, output, param, piece, plain, program, trace, sizes, beam } => {
+        Command::Build { input, output, param, piece, plain, program, trace, sizes, varops, weight, beam } => {
             let pair = |p: &String| {
                 let (name, value) = p.split_once('=').ok_or(format!("--param {p}: expected NAME=VALUE"))?;
                 Ok((name.trim().to_string(), value.trim().to_string()))
             };
             let params = param.iter().map(pair).collect::<Result<Vec<_>, String>>()?;
             let t0 = Instant::now();
-            let built = build(&read_text(&input)?, &Options { params, beams: beam, piece })?;
+            let spend = varops.map(|varops| Spend { varops, weight });
+            let built = build(&read_text(&input)?, &Options { params, beams: beam, piece, spend })?;
+            let charge = info(&built.script).map_err(|e| e.to_string())?.unrolling_charge;
             if program {
                 write_text(&output, &built.program)?;
             } else if trace {
@@ -589,7 +609,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 json(&[
                     ("bytes", built.script.len().to_string()),
                     ("plain_bytes", built.plain.len().to_string()),
-                    ("unrolling_charge", info(&built.script).map_err(|e| e.to_string())?.unrolling_charge.to_string()),
+                    ("unrolling_charge", charge.to_string()),
+                    (
+                        "weight",
+                        spend.map_or("null".to_string(), |s| s.weight_of(built.script.len(), charge).to_string())
+                    ),
                     ("operations", built.operations.to_string()),
                     ("witness", list(built.witness.iter().map(|w| json_str(w)).collect())),
                     ("witness_sizes", list(built.witness_sizes.iter().map(|w| json_str(w)).collect())),

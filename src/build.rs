@@ -38,6 +38,9 @@ pub struct Options {
     /// The source is a part of a leaf: it may start with an altstack and end with any stack, and the errors of
     /// [`check`] do not fail the build.
     pub piece: bool,
+    /// The spend the script is for: macros are then chosen for its weight and not for the fewest bytes
+    /// ([`compress_for`](crate::compress_for)).
+    pub spend: Option<crate::Spend>,
 }
 
 /// A stretch of the script: straight code, the rounds of a loop, a branch, or raw instructions.
@@ -1667,7 +1670,7 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     blocks.retain(|b| b.bytes > 0 || b.line > 0);
     let wrong = |what: &str, e: String| format!("internal error, the {what} does not compute the source: {e}");
     expanded.verify(&plain).map_err(|e| wrong("script", e))?;
-    let (script, _) = crate::compress(&plain, 0).map_err(|e| e.to_string())?;
+    let (script, _) = crate::compress_for(&plain, 0, options.spend.as_ref()).map_err(|e| e.to_string())?;
     expanded.verify(&script).map_err(|e| wrong("compressed script", e))?;
     let report = check(&script);
     if !options.piece {

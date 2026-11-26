@@ -31,7 +31,8 @@
 //! The declaration order puts a dependency-closed set of at most 253 macros with the most references first (a
 //! Lagrangian minimum-cut closure, filled greedily), so they get one-byte indices. Six configurations (starting
 //! from the script's own macros or from the unrolled script, with a minimum saving of 0, 1 or 2 bytes per new
-//! macro) run in parallel and the smallest result is kept.
+//! macro) run in parallel and the smallest result is kept. [`compress_for`] chooses the macros for the weight of
+//! a spend instead: a macro costs varops, which a spend that its varops limit pays for.
 
 mod anchor;
 mod attribute;
@@ -55,6 +56,7 @@ mod sizes;
 mod evalscript;
 mod suffix;
 mod symbolic;
+mod weight;
 
 use std::fmt;
 
@@ -69,6 +71,7 @@ pub use near::{near_duplicates, NearDuplicate, Varying};
 pub use schedule::{schedule, Program, Scheduled, DEFAULT_BEAMS};
 use script::{decode, Token};
 pub use symbolic::assemble;
+pub use weight::Spend;
 
 /// A script that is not well formed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +163,14 @@ fn search(mut g: Grammar, min_saving: i64) -> Grammar {
 /// first macro reference among them: for scripts that read their own bytes at fixed offsets. The result does not
 /// depend on the values of the protected instructions.
 pub fn compress(script: &[u8], protect: usize) -> Result<(Vec<u8>, Stats), Error> {
+    compress_for(script, protect, None)
+}
+
+/// [`compress`] for the least weight of `spend` instead of the fewest bytes, if one is given. A macro costs
+/// varops, and a spend that its varops limit pays for them: starting from the smallest script, the macros that
+/// cost the most varops for the bytes they save are written out again, while that makes the spend lighter. For
+/// a spend that its size limits, the result is that of [`compress`].
+pub fn compress_for(script: &[u8], protect: usize, spend: Option<&Spend>) -> Result<(Vec<u8>, Stats), Error> {
     let d = decode(script)?;
     let results: Vec<(Vec<u8>, usize)> = std::thread::scope(|s| {
         let handles: Vec<_> = CONFIGS
@@ -168,13 +179,19 @@ pub fn compress(script: &[u8], protect: usize) -> Result<(Vec<u8>, Stats), Error
                 let d = &d;
                 s.spawn(move || {
                     let (terms, g) = from_script(d, start, protect);
-                    encode(&terms, &in_declaration_order(&search(g, min_saving)))
+                    let g = search(g, min_saving);
+                    encode(&terms, &spend.map_or_else(|| in_declaration_order(&g), |spend| weight::lighten(&g, spend)))
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("search thread panicked")).collect()
     });
-    let k = (0..CONFIGS.len()).min_by_key(|&i| (results[i].0.len(), i)).unwrap();
+    // the lightest for the spend, or the smallest
+    let weight = |out: &[u8]| {
+        let charge = info(out).expect("the encoder emits well-formed scripts").unrolling_charge;
+        spend.map(|spend| spend.weight_of(out.len(), charge))
+    };
+    let k = (0..CONFIGS.len()).min_by_key(|&i| (weight(&results[i].0), results[i].0.len(), i)).unwrap();
     let (out, decl_len) = results.into_iter().nth(k).unwrap();
     let od = decode(&out).expect("the encoder emits well-formed scripts");
     assert!(od.unroll() == d.unroll(), "unrolled scripts differ");

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use evalscript::{each, Core, Random};
 use gsr::opcodes::Opcode;
-use gsr::{assemble, build, schedule, Options, Program};
+use gsr::{assemble, build, compress_for, info, schedule, Options, Program, Spend};
 
 const OP_IF: u8 = 0x63;
 const OP_ELSE: u8 = 0x67;
@@ -350,12 +350,30 @@ fn built_scripts_compute_their_programs() {
     let counts = each(&seeds, |&seed| {
         let source = random_source(seed);
         // a source that the build refuses: a loop without code, or a branch that the sizes decide
-        let Ok(built) = build(&source, &options) else { return (0, 0, 0, 0) };
+        let Ok(built) = build(&source, &options) else { return (0, 0, 0, 0, 0) };
         let mut random = Random::new(seed + 2_000_000);
-        let (mut passed, mut failed) = (0, 0);
+        let (mut passed, mut failed, mut lighter) = (0, 0, 0);
         for _ in 0..5 {
             let items = inputs(&built.program, &mut random);
             let wanted = expected(&core, &built.program, &items);
+            // the macros cost the varops that `info` says, and a script made for the weight of this spend
+            // computes the same and is no heavier than the smallest script and the one without macros
+            if let (Some(varops), Some(with)) = (core.varops(&built.plain, &items), core.varops(&built.script, &items))
+            {
+                // (the script is run with two more bytes at its end, which the charge for writing it counts)
+                let charged = |script: &[u8]| info(&[script, &[0x51, 0x51]].concat()).unwrap().unrolling_charge;
+                let charge = info(&built.script).unwrap().unrolling_charge;
+                assert_eq!(with - varops, charged(&built.script), "{source}");
+                let spend = Spend { varops, weight: 0 };
+                let (light, _) = compress_for(&built.plain, 0, Some(&spend)).unwrap();
+                assert_eq!(core.run(&light, &items).ok(), wanted.clone().ok(), "{source}");
+                let light_charge = info(&light).unwrap().unrolling_charge;
+                assert_eq!(core.varops(&light, &items), Some(varops + charged(&light)), "{source}");
+                let weight = spend.weight_of(light.len(), light_charge);
+                let others = [spend.weight_of(built.script.len(), charge), spend.weight_of(built.plain.len(), 0)];
+                assert!(weight <= others[0] && weight <= others[1], "{weight} {others:?}\n{source}");
+                lighter += (weight < others[0] && weight < others[1]) as usize;
+            }
             for script in [&built.plain, &built.script] {
                 let left = core.run(script, &items);
                 match (&wanted, &left) {
@@ -365,11 +383,12 @@ fn built_scripts_compute_their_programs() {
                 }
             }
         }
-        (1, passed, failed, (built.script != built.plain) as usize)
+        (1, passed, failed, (built.script != built.plain) as usize, lighter)
     });
-    let sum = |f: fn(&(usize, usize, usize, usize)) -> usize| counts.iter().map(f).sum::<usize>();
+    let sum = |f: fn(&(usize, usize, usize, usize, usize)) -> usize| counts.iter().map(f).sum::<usize>();
     let (sources, passed, failed, compressed) = (sum(|c| c.0), sum(|c| c.1), sum(|c| c.2), sum(|c| c.3));
     eprintln!("{sources} sources, {compressed} with macros: {passed} runs passed and {failed} failed, alike");
+    eprintln!("{} spends lighter with macros chosen for their weight", sum(|c| c.4));
     assert!(
         sources > 250 && compressed > 30 && passed > 1500 && failed > 20,
         "{sources} {compressed} {passed} {failed}"

@@ -20,6 +20,8 @@ pub struct Verdict {
     pub error: Option<String>,
     /// The stack where it stopped. After a success it is empty: the one item is taken.
     pub stack: Vec<Vec<u8>>,
+    /// The varops it charged. Where an opcode failed, the interpreter reports none.
+    pub varops: u64,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -63,7 +65,16 @@ impl Core {
         let error = error.strip_prefix('"').map(|rest| rest.split_once('"').unwrap().0.to_string());
         let stack = after("\"stack-after\":[").split_once(']').unwrap().0;
         let stack = stack.split(',').filter(|item| !item.is_empty()).map(|item| unhex(item.trim_matches('"')));
-        Verdict { success: after("\"success\":").starts_with("true"), error, stack: stack.collect() }
+        let left = after("\"varops-budget-remaining\":").trim_end_matches(['}', '\n']).parse::<u64>().unwrap();
+        let varops = u32::MAX as u64 - left;
+        Verdict { success: after("\"success\":").starts_with("true"), error, stack: stack.collect(), varops }
+    }
+
+    /// The varops `script` runs with on `stack`, if it runs to its end. The two items that [`Core::run`] adds
+    /// are there as well, so that a script may leave any stack; they cost the same for every script.
+    pub fn varops(&self, script: &[u8], stack: &[Vec<u8>]) -> Option<u64> {
+        let verdict = self.eval(&[script, &[0x51, 0x51]].concat(), stack);
+        (verdict.error.as_deref() == Some(NOT_ONE_ITEM)).then_some(verdict.varops)
     }
 
     /// Every item `script` leaves on `stack`, or the error it fails with. Two more items are left on top for

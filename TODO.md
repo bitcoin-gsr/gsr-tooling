@@ -122,7 +122,12 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     (done); byte ties broken by the varops of copies and moves, and the varops reported (a prototype patch with
     the cost of each stack opcode exists; about 60 WU on a 14,700 WU spend); a budget for `compress` and `build`,
     which stop where compression stops paying; then varops as the objective, which needs the sizes of values
-    (item 9). The author can already choose `--plain`. Measured on a verifier limited by its varops: Keccak-f
+    (item 9). Done: `--varops N` on `gsr compress` and `gsr build` (`compress_for`) chooses the macros for the
+    weight of a spend whose script runs with `N` varops: rules are written out again while that makes the spend
+    lighter (the Keccak-f below: 781 bytes and 1,300 WU by size, 879 bytes and 1,271 WU for the weight). Open
+    there: one use of a macro written out where the others stay; `N` found by the tool (item 8) instead of
+    measured with Bitcoin Core's evaluator; the varops of the script itself, which the scheduler does not
+    count: the hand-written Keccak-f is at 1,220 WU. Measured on a verifier limited by its varops: Keccak-f
     from `gsr build` is 70 bytes smaller than by hand and 0.8M varops (80 WU) heavier. About 0.3M of that is the
     compressor putting small macros inside the macro of a round (964 calls at 300 varops): a limit on macros
     inside macros, or a least size for one, is the first step that pays.

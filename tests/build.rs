@@ -1,6 +1,6 @@
 //! `gsr::build` on small leaves.
 
-use gsr::{build, disasm, Block, Options, Program};
+use gsr::{build, disasm, info, Block, Options, Program, Spend};
 
 /// A Merkle path of eight levels to a root that the leaf commits to.
 const MERKLE: &str = "
@@ -38,7 +38,7 @@ drop j
 
 fn options(params: &[(&str, &str)], piece: bool) -> Options {
     let params = params.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
-    Options { params, beams: vec![100], piece }
+    Options { params, beams: vec![100], piece, spend: None }
 }
 
 fn error(source: &str) -> String {
@@ -391,7 +391,7 @@ fn random_source(seed: u64) -> String {
 fn builds_random_sources() {
     // GSR_FUZZ sets how many sources to try
     let count = std::env::var("GSR_FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
-    let options = Options { params: Vec::new(), beams: vec![20], piece: true };
+    let options = Options { params: Vec::new(), beams: vec![20], piece: true, spend: None };
     let mut built = 0;
     for seed in 0..count {
         let source = random_source(seed);
@@ -406,6 +406,26 @@ fn builds_random_sources() {
     }
     eprintln!("{built} of {count} built");
     assert!(4 * built > 3 * count, "{built}");
+}
+
+/// For a spend that its varops limit, the rounds of a loop are written out as far as that makes it lighter.
+#[test]
+fn builds_for_the_weight_of_a_spend() {
+    let root = format!("0x{}", "ab".repeat(32));
+    let with = |spend: Option<Spend>| {
+        let built = build(MERKLE, &Options { spend, ..options(&[("ROOT", &root)], false) }).unwrap();
+        let charge = info(&built.script).unwrap().unrolling_charge;
+        (built.script, built.plain, charge)
+    };
+    let (smallest, plain, charge) = with(None);
+    assert!(smallest.len() < plain.len() && charge > 0);
+    // the size is what the spend pays for: the smallest script
+    assert_eq!(with(Some(Spend { varops: 100_000, weight: 400 })).0, smallest);
+    // the varops are: no macros, and a weight below that of the smallest script
+    let spend = Spend { varops: 6_000_000, weight: 400 };
+    let (script, _, none) = with(Some(spend));
+    assert_eq!((&script, none), (&plain, 0));
+    assert!(spend.weight_of(script.len(), 0) < spend.weight_of(smallest.len(), charge));
 }
 
 /// The Merkle path with the sizes of its values declared.

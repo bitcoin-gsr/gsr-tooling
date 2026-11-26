@@ -59,6 +59,7 @@ gsr build leaf.gsr … --trace      # each instruction with the named stack afte
 gsr build leaf.gsr … --program    # the expanded program the script is verified against
 gsr build leaf.gsr … --sizes      # every value of the expanded program with its size
 gsr build leaf.gsr … --plain      # script before compression
+gsr build leaf.gsr … --varops N   # macros chosen for the weight of a spend whose plain script runs with N varops
 gsr build part.gsr --piece        # a part of a leaf: any stacks, e.g. `in a b | c`
 ```
 
