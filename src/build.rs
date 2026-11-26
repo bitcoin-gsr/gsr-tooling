@@ -20,8 +20,17 @@ const KEYWORDS: [&str; 11] = ["in", "out", "fn", "param", "const", "repeat", "fo
 const LAYOUT_BEAM: [usize; 1] = [100];
 /// Up to this many values kept across a loop's rounds are tried in every order.
 const MAX_PERMUTED: usize = 4;
+/// Up to this many values kept across a loop's rounds are tried in every order with every number of them on the
+/// altstack: 24 ways for three values.
+const MAX_SPLIT: usize = 3;
 /// How many of the layouts with the smallest loop round or branch are tried with the code around them.
 const SHORTLIST: usize = 4;
+/// What bounds the layouts that one loop is tried in, divided by the cube of the bytes of a round: a round of
+/// 37 bytes is tried in up to 197 layouts, one of 100 in 10, and one of 216 or more in the orders on the stack
+/// only. A long round takes longer to schedule, gains less, and its sizes at the narrow beam say less.
+const LAYOUT_WORK: usize = 10_000_000;
+/// What a round counts when the script has its code already: a macro holds it, and this is a reference.
+const SHARED: usize = 2;
 const OP_IF: u8 = 0x63;
 const OP_NOTIF: u8 = 0x64;
 const OP_ELSE: u8 = 0x67;
@@ -702,6 +711,8 @@ fn write(
 type Env = HashMap<String, String>;
 /// Scripts by the program they were scheduled from and the beam widths.
 type Scheduled = HashMap<(String, Vec<usize>), Vec<u8>>;
+/// The code of the rounds and sides that are in the script, and the ways they are laid out.
+type Settled = (HashSet<Vec<u8>>, Vec<Way>);
 /// The names of a stack and an altstack, bottom to top.
 type Layout = (Vec<String>, Vec<String>);
 
@@ -742,6 +753,8 @@ struct Expander<'a> {
     owned: Vec<(String, usize, String)>,
     /// The scripts of the programs scheduled so far, by program and beam widths.
     scheduled: Arc<Mutex<Scheduled>>,
+    /// The rounds and sides that are in the script so far, as scheduled to compare layouts, and their layouts.
+    settled: Arc<Mutex<Settled>>,
     /// The sizes the source declares, each for the value its name stands for there.
     declared: Vec<Stated>,
 }
@@ -1105,17 +1118,31 @@ impl Expander<'_> {
         Ok(script)
     }
 
+    /// The size a round or side counts in the script: its own, or that of a reference if the script has the
+    /// code already.
+    fn counted(&self, (script, once): &(Vec<u8>, usize)) -> usize {
+        let known = self.settled.lock().expect("no thread panicked").0.contains(script);
+        if known {
+            (*once).min(SHARED)
+        } else {
+            *once
+        }
+    }
+
     /// The script that takes the stacks from `input` to `output` by running `items`. The code between loops and
     /// branches is scheduled piece by piece, a loop as one round, a branch as its two sides. Around each of them
-    /// the stacks are laid out the way that makes the code shortest. `blocks` is given the size of every piece.
+    /// the stacks are laid out the way that makes the code shortest, a round of a loop counted once as a macro
+    /// holds it: the script comes with its size counted that way. `settled` says that the code is part of the
+    /// script and not one of the ways compared. `blocks` is given the size of every piece.
     fn compile(
         &self,
         items: &[Item],
         input: Layout,
         output: &Layout,
         beams: &[usize],
+        settled: bool,
         mut blocks: Option<&mut Vec<Block>>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(Vec<u8>, usize), String> {
         // only the outermost code tries its layouts in threads
         let threads = blocks.is_some();
         // what is read after each item
@@ -1126,7 +1153,7 @@ impl Expander<'_> {
             live.extend(read(std::slice::from_ref(item)));
         }
         later.reverse();
-        let mut script = Vec::new();
+        let (mut script, mut once) = (Vec::new(), 0);
         let (mut at, mut pending): (Layout, Vec<&Op>) = (input, Vec::new());
         let mut last = None;
         for (i, item) in items.iter().enumerate() {
@@ -1139,7 +1166,7 @@ impl Expander<'_> {
                 Item::Loop(l) => self.repeated(l, &at, &pending, &later[i])?,
                 Item::If(b) => self.branched(b, &at, &pending, &later[i]),
             };
-            let Join { what, line, rounds, layouts, body } = &join;
+            let Join { what, line, rounds, first, every, near, layout, body } = &join;
             let fail = |e: String| format!("the {what} at line {line}: {e}");
             // the layout with the smallest code, counting the code that leads to it and, where only operations
             // follow, the code after it
@@ -1150,36 +1177,111 @@ impl Expander<'_> {
                     _ => None,
                 })
                 .collect();
-            let mut best = 0;
-            if layouts.len() > 1 {
-                let ways: Vec<usize> = (0..layouts.len()).collect();
-                let sizes = each(&ways, threads, |&k| body(k, &LAYOUT_BEAM).map(|s| s.len()));
-                let sizes = sizes.into_iter().collect::<Result<Vec<_>, _>>().map_err(fail)?;
-                let least = sizes.iter().min().copied().unwrap_or(0);
-                let mut short: Vec<usize> = ways.into_iter().filter(|&k| sizes[k] <= least + 2).collect();
-                short.sort_by_key(|&k| sizes[k]);
-                short.truncate(SHORTLIST);
-                let total = |&k: &usize| -> Result<usize, String> {
-                    let before = self.code(&at, &layouts[k].0, &pending, &LAYOUT_BEAM)?.len();
+            let mut best = first[0].clone();
+            if first.len() > 1 || every.is_some() {
+                // the size of a way's code, and whether the script has that code already
+                let size = |ways: &[Way]| {
+                    let one = |w: &Way| body(w, &LAYOUT_BEAM, false).map(|s| (self.counted(&s), s.1));
+                    let sizes = each(ways, threads, one).into_iter().collect::<Result<Vec<_>, _>>().map_err(fail)?;
+                    Ok::<_, String>(
+                        sizes.into_iter().map(|(counted, own)| (counted, counted < own)).collect::<Vec<_>>(),
+                    )
+                };
+                let mut ways = first.clone();
+                let mut sizes = size(&ways)?;
+                // how many more are tried depends on the size of a round: all of them, or from the smallest the
+                // ways next to it, as long as that finds a smaller one
+                let least = sizes.iter().map(|s| s.0).min().unwrap_or(0).max(1);
+                // (none if the script has the code of one of them already)
+                let search = every.is_some() && !sizes.iter().any(|s| s.1);
+                let tries = if search { LAYOUT_WORK / least.saturating_pow(3) } else { 0 };
+                if let Some(every) = every.as_ref().filter(|every| every.len() <= tries) {
+                    let more: Vec<Way> = every.iter().filter(|w| !ways.contains(w)).cloned().collect();
+                    sizes.extend(size(&more)?);
+                    ways.extend(more);
+                }
+                let mut widened = vec![false; ways.len()];
+                while ways.len() < tries {
+                    let least = sizes.iter().map(|s| s.0).min().unwrap_or(0);
+                    let Some(from) = (0..ways.len()).find(|&k| !widened[k] && sizes[k].0 == least) else { break };
+                    widened[from] = true;
+                    let mut more: Vec<Way> = Vec::new();
+                    for way in near(&ways[from]) {
+                        if !ways.contains(&way) && !more.contains(&way) {
+                            more.push(way);
+                        }
+                    }
+                    more.truncate(tries - ways.len());
+                    sizes.extend(size(&more)?);
+                    widened.resize(ways.len() + more.len(), false);
+                    ways.extend(more);
+                }
+                // with the code around it, scheduled with `beams`
+                let whole = |k: usize, beams: &[usize]| -> Result<usize, String> {
+                    let (stacks, then) = layout(&ways[k]);
+                    let before = self.code(&at, &stacks, &pending, beams)?.len();
                     let after = match &rest {
-                        Some(rest) => self.code(&layouts[k].1, output, rest, &LAYOUT_BEAM)?.len(),
+                        Some(rest) => self.code(&then, output, rest, beams)?.len(),
                         None => 0,
                     };
-                    Ok(before + sizes[k] + after)
+                    let round = match sizes[k].1 || beams == LAYOUT_BEAM {
+                        true => sizes[k].0,
+                        false => body(&ways[k], beams, false)?.1,
+                    };
+                    Ok(before + round + after)
                 };
-                let totals = each(&short, threads, total).into_iter().collect::<Result<Vec<_>, _>>().map_err(fail)?;
-                best = short[(0..short.len()).min_by_key(|&k| totals[k]).unwrap_or(0)];
+                let choose = |among: Vec<usize>| -> Result<Option<usize>, String> {
+                    let least = among.iter().map(|&k| sizes[k].0).min().unwrap_or(0);
+                    let mut short: Vec<usize> = among.into_iter().filter(|&k| sizes[k].0 <= least + 2).collect();
+                    short.sort_by_key(|&k| sizes[k].0);
+                    short.truncate(SHORTLIST);
+                    let totals = each(&short, threads, |&k| whole(k, &LAYOUT_BEAM));
+                    let totals = totals.into_iter().collect::<Result<Vec<_>, _>>().map_err(fail)?;
+                    Ok((0..short.len()).min_by_key(|&k| totals[k]).map(|k| short[k]))
+                };
+                let all = choose((0..ways.len()).collect())?.unwrap_or(0);
+                // a way with values on the altstack is searched for further than the others and so more often
+                // looks smaller than it is: it is taken if it still is smaller with the narrowest beam of the
+                // script, where that is wider than the one the ways are compared with
+                let wider: Vec<usize> =
+                    beams.iter().copied().min().filter(|&b| b > LAYOUT_BEAM[0]).into_iter().collect();
+                let on_stack = match ways[all].1 > 0 && !wider.is_empty() {
+                    true => choose((0..ways.len()).filter(|&k| ways[k].1 == 0).collect())?,
+                    false => None,
+                };
+                best = match on_stack {
+                    Some(plain) => {
+                        let (with, without) = (whole(all, &wider).map_err(fail)?, whole(plain, &wider).map_err(fail)?);
+                        ways[if with < without { all } else { plain }].clone()
+                    }
+                    None => ways[all].clone(),
+                };
             }
-            let before = self.code(&at, &layouts[best].0, &pending, beams);
+            let (stacks, then) = layout(&best);
+            let before = self.code(&at, &stacks, &pending, beams);
             let before = before.map_err(|e| format!("the code before the {what} at line {line}: {e}"))?;
-            let round = body(best, beams).map_err(fail)?;
+            let made = body(&best, beams, settled).map_err(fail)?;
+            // code that the script has already counts as a reference to it
+            let compared = match settled || beams != LAYOUT_BEAM {
+                true => body(&best, &LAYOUT_BEAM, false).map_err(fail)?,
+                false => made.clone(),
+            };
+            let (round, counted) = (made.0, made.1.min(self.counted(&compared)));
+            if settled {
+                let mut known = self.settled.lock().expect("no thread panicked");
+                known.0.insert(compared.0);
+                if every.is_some() && !known.1.contains(&best) {
+                    known.1.push(best.clone());
+                }
+            }
             if let Some(blocks) = blocks.as_deref_mut() {
                 blocks.push(Block { line: 0, rounds: 1, bytes: before.len() });
                 blocks.push(Block { line: *line, rounds: *rounds, bytes: round.len() });
             }
+            once += before.len() + counted;
             script.extend(before);
             script.extend(round.repeat(*rounds));
-            (at, pending, last) = (layouts[best].1.clone(), Vec::new(), Some((*what, *line)));
+            (at, pending, last) = (then, Vec::new(), Some((*what, *line)));
         }
         let end = self.code(&at, output, &pending, beams).map_err(|e| match last {
             Some((what, line)) => format!("the code after the {what} at line {line}: {e}"),
@@ -1188,8 +1290,9 @@ impl Expander<'_> {
         if let Some(blocks) = blocks {
             blocks.push(Block { line: 0, rounds: 1, bytes: end.len() });
         }
+        once += end.len();
         script.extend(end);
-        Ok(script)
+        Ok((script, once))
     }
 
     /// Where the values lie that a loop or a branch leaves alone. It comes at the stacks `at` after `pending`,
@@ -1240,13 +1343,16 @@ impl Expander<'_> {
         let used: Vec<&String> = op.operands.iter().collect();
         let Rest { bottom, aside, .. } = self.rest(at, pending, later, &used, &[], &[]);
         let below = |above: &[String]| (bottom.iter().chain(above).cloned().collect::<Vec<_>>(), aside.clone());
-        let layouts = vec![(below(&op.operands), below(&op.results))];
+        let stacks = (below(&op.operands), below(&op.results));
         Ok(Join {
             what: "raw instructions",
             line: op.line,
             rounds: 1,
-            layouts,
-            body: Box::new(move |_, _| Ok(code.clone())),
+            first: numbered(1),
+            every: None,
+            near: Box::new(|_| Vec::new()),
+            layout: Box::new(move |_| stacks.clone()),
+            body: Box::new(move |_, _, _| Ok((code.clone(), code.len()))),
         })
     }
 
@@ -1301,23 +1407,71 @@ impl Expander<'_> {
         let all_taken: Vec<String> = l.takes.iter().rev().flatten().cloned().collect();
         let used: Vec<&String> = slots.iter().map(|s| &s[0]).collect();
         let Rest { bottom, between, aside } = self.rest(at, pending, later, &used, &left, &all_taken);
-        // the order of the kept values
-        let kept = |order: &[usize], round: usize| {
-            between.iter().cloned().chain(order.iter().map(|&k| slots[k][round].clone())).collect::<Vec<_>>()
+        // the order of the kept values, and how many of them, the last of the order, lie on the altstack
+        // between the rounds: a round then reaches the array without going past them
+        let n = slots.len();
+        let kept = move |(order, away): &Way, round: usize| -> Layout {
+            let values = |part: &[usize]| part.iter().map(|&k| slots[k][round].clone()).collect::<Vec<_>>();
+            let (stack, alt) = order.split_at(order.len() - away);
+            (between.iter().cloned().chain(values(stack)).collect(), values(alt))
         };
-        let layout = |order: &[usize], round: usize| {
+        let around = kept.clone();
+        let layout = move |way: &Way, round: usize| -> Layout {
             let taken = all_taken.iter().filter(|_| round == 0).cloned();
-            (bottom.iter().cloned().chain(taken).chain(kept(order, round)).collect::<Vec<_>>(), aside.clone())
+            let (stack, alt) = around(way, round);
+            (bottom.iter().cloned().chain(taken).chain(stack).collect(), aside.iter().cloned().chain(alt).collect())
         };
-        let orders = orders(slots.len());
-        let layouts = orders.iter().map(|o| (layout(o, 0), layout(o, count))).collect();
-        let round = |o: &Vec<usize>| (taken.iter().cloned().chain(kept(o, 0)).collect::<Vec<_>>(), kept(o, 1));
-        let stacks: Vec<(Vec<String>, Vec<String>)> = orders.iter().map(round).collect();
-        let body = move |k: usize, beams: &[usize]| {
-            let (before, after) = stacks[k].clone();
-            self.compile(first, (before, Vec::new()), &(after, Vec::new()), beams, None)
+        let round = move |way: &Way| {
+            let ((stack, alt), after) = (kept(way, 0), kept(way, 1));
+            ((taken.iter().cloned().chain(stack).collect::<Vec<_>>(), alt), after)
         };
-        Ok(Join { what: "loop", line: l.line, rounds: count, layouts, body: Box::new(body) })
+        let body = move |way: &Way, beams: &[usize], settled: bool| {
+            let (before, after) = round(way);
+            self.compile(first, before, &after, beams, settled, None)
+        };
+        // the orders on the stack first, and those of the loops before it, as a round like one of theirs is
+        // their macro. Then, for a few values, every order with every number of values on the altstack: of two
+        // ways with code of one size the earlier is taken
+        let mut ways: Vec<Way> = orders(n).into_iter().map(|o| (o, 0)).collect();
+        {
+            let known = self.settled.lock().expect("no thread panicked");
+            let like: Vec<Way> = known.1.iter().filter(|w| w.0.len() == n && !ways.contains(w)).cloned().collect();
+            ways.extend(like);
+        }
+        let every = (n <= MAX_SPLIT).then(|| {
+            let orders = permutations(n);
+            (0..=n).flat_map(|away| orders.iter().map(move |o| (o.clone(), away))).collect::<Vec<Way>>()
+        });
+        let near = move |(order, away): &Way| {
+            let on = n - away;
+            let mut next: Vec<Way> = Vec::new();
+            let moved = |from: usize, to: usize, away: usize| {
+                let mut order = order.clone();
+                let value = order.remove(from);
+                order.insert(to, value);
+                (order, away)
+            };
+            // a value of the stack to the top of the altstack, and one of the altstack to the top of the stack
+            next.extend((0..on).map(|i| moved(i, n - 1, away + 1)));
+            next.extend((on..n).map(|i| moved(i, on, away - 1)));
+            // a value to another place of its stack
+            for (low, high) in [(0, on), (on, n)] {
+                for from in low..high {
+                    next.extend((low..high).filter(|&to| to != from).map(|to| moved(from, to, *away)));
+                }
+            }
+            next
+        };
+        Ok(Join {
+            what: "loop",
+            line: l.line,
+            rounds: count,
+            first: ways,
+            every: Some(every.unwrap_or_default()).filter(|_| n > 0),
+            near: Box::new(near),
+            layout: Box::new(move |way| (layout(way, 0), layout(way, count))),
+            body: Box::new(body),
+        })
     }
 
     /// The ways to lay out the stacks around a branch. The values its sides work on lie on top, the condition
@@ -1361,37 +1515,68 @@ impl Expander<'_> {
             let before = below(&s.0).into_iter().chain([b.cond.clone()]).collect();
             ((before, aside.clone()), (below(&s.1), aside.clone()))
         };
-        let layouts = stacks.iter().map(layout).collect();
-        let body = move |k: usize, beams: &[usize]| {
-            let (before, after) = &stacks[k];
+        let layouts: Vec<(Layout, Layout)> = stacks.iter().map(layout).collect();
+        let body = move |way: &Way, beams: &[usize], settled: bool| {
+            let (before, after) = &stacks[way.0[0]];
             let side = |items: &[Item], source: usize| {
                 let value = |v: &String| b.merges.iter().find(|m| &m[0] == v).map_or(v, |m| &m[source]).clone();
                 let after = (after.iter().map(value).collect(), Vec::new());
-                self.compile(items, (before.clone(), Vec::new()), &after, beams, None)
+                self.compile(items, (before.clone(), Vec::new()), &after, beams, settled, None)
             };
-            let (then, other) = (side(&b.then, 1)?, side(&b.other, 2)?);
-            Ok(match (then.is_empty(), other.is_empty()) {
+            let ((then, then_once), (other, other_once)) = (side(&b.then, 1)?, side(&b.other, 2)?);
+            let once = then_once + other_once + if then.is_empty() || other.is_empty() { 2 } else { 3 };
+            let script = match (then.is_empty(), other.is_empty()) {
                 (true, false) => [vec![OP_NOTIF], other, vec![OP_ENDIF]].concat(),
                 (_, true) => [vec![OP_IF], then, vec![OP_ENDIF]].concat(),
                 _ => [vec![OP_IF], then, vec![OP_ELSE], other, vec![OP_ENDIF]].concat(),
-            })
+            };
+            Ok((script, once))
         };
-        Join { what: "branch", line: b.line, rounds: 1, layouts, body: Box::new(body) }
+        Join {
+            what: "branch",
+            line: b.line,
+            rounds: 1,
+            first: numbered(layouts.len()),
+            every: None,
+            near: Box::new(|_| Vec::new()),
+            layout: Box::new(move |way| layouts[way.0[0]].clone()),
+            body: Box::new(body),
+        }
     }
 }
 
 /// The code of one of the ways to lay out a loop or a branch, scheduled with the beams given.
-type Body<'a> = Box<dyn Fn(usize, &[usize]) -> Result<Vec<u8>, String> + Sync + 'a>;
+type Body<'a> = Box<dyn Fn(&Way, &[usize], bool) -> Result<(Vec<u8>, usize), String> + Sync + 'a>;
+/// The ways next to one.
+type Near<'a> = Box<dyn Fn(&Way) -> Vec<Way> + Sync + 'a>;
+/// The stacks before and after a loop or a branch that is laid out one way.
+type Around<'a> = Box<dyn Fn(&Way) -> (Layout, Layout) + Sync + 'a>;
+
+/// One of the ways to lay out the stacks around a loop or a branch. For a loop, the order of the values it
+/// keeps and how many of them, the last of the order, lie on the altstack; for a branch, its number.
+type Way = (Vec<usize>, usize);
 
 /// A loop or a branch, and the ways to lay out the stacks around it.
 struct Join<'a> {
     what: &'static str,
     line: usize,
     rounds: usize,
-    /// The stacks before and after, for each way.
-    layouts: Vec<(Layout, Layout)>,
-    /// The code of one round.
+    /// The ways that are tried first.
+    first: Vec<Way>,
+    /// For a loop, all its ways if they are few: all are tried if the size of a round allows that many, and
+    /// else the ways next to the smallest. `None` if `first` is all there are.
+    every: Option<Vec<Way>>,
+    /// The ways next to one.
+    near: Near<'a>,
+    /// The stacks before and after.
+    layout: Around<'a>,
+    /// The code of one round, and its size with the rounds of the loops in it counted once.
     body: Body<'a>,
+}
+
+/// The ways of a join that has `n` of them and none next to another.
+fn numbered(n: usize) -> Vec<Way> {
+    (0..n).map(|k| (vec![k], 0)).collect()
 }
 
 /// Where the values lie that a loop or a branch leaves alone: at the bottom of the stack, between a loop's array
@@ -1501,6 +1686,7 @@ fn expand<'a>(
         own,
         owned: Vec::new(),
         scheduled: Arc::default(),
+        settled: Arc::default(),
         declared: Vec::new(),
     };
     // the constants and parameters
@@ -1691,7 +1877,7 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     let beams = if options.beams.is_empty() { &crate::DEFAULT_BEAMS[..] } else { &options.beams };
     let mut blocks = Vec::new();
     let stack = input.0.clone();
-    let plain = x.compile(&items, input, &output, beams, Some(&mut blocks))?;
+    let (plain, _) = x.compile(&items, input, &output, beams, true, Some(&mut blocks))?;
     blocks.retain(|b| b.bytes > 0 || b.line > 0);
     let wrong = |what: &str, e: String| format!("internal error, the {what} does not compute the source: {e}");
     expanded.verify(&plain).map_err(|e| wrong("script", e))?;

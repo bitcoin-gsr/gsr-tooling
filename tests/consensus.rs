@@ -466,6 +466,71 @@ fn a_built_leaf_passes_where_its_source_says() {
     assert_eq!(passed.len(), 52);
 }
 
+/// The same path with the siblings as one item: the loop keeps the position on the altstack.
+const PACKED: &str = "
+param ROOT
+fn level(node, path, pos) -> node, path, pos:
+    sib  = path : 32 LEFT
+    path = path : 256 RSHIFT
+    bit  = pos : 1 AND
+    node = node sib bit : ROLL CAT SHA256
+    pos  = pos : 1 RSHIFT
+
+in  path:256 leaf:116 pos:<256
+out ok
+node = leaf : SHA256
+repeat 8:
+    node, path, pos = level(node, path, pos)
+drop path
+drop pos
+ok = node ROOT : EQUAL
+";
+
+/// A leaf whose loop keeps a value on the altstack passes with the witness its source describes, and with no
+/// other.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn a_leaf_with_a_value_on_the_altstack_passes_where_its_source_says() {
+    let core = Core::new();
+    let sha256 = |data: &[u8]| core.run(&[0xa8], &[data.to_vec()]).unwrap().pop().unwrap();
+    let positions: Vec<usize> = (0..256).step_by(5).collect();
+    let passed = each(&positions, |&pos| {
+        let mut random = Random::new(pos as u64);
+        let leaf: Vec<u8> = (0..116).map(|_| random.below(256) as u8).collect();
+        let path: Vec<u8> = (0..256).map(|_| random.below(256) as u8).collect();
+        let mut node = sha256(&leaf);
+        for (level, sibling) in path.chunks(32).enumerate() {
+            let pair = if pos >> level & 1 == 1 { [sibling, &node].concat() } else { [&node[..], sibling].concat() };
+            node = sha256(&pair);
+        }
+        let root = format!("0x{}", node.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let options = Options { params: vec![("ROOT".into(), root)], ..Options::default() };
+        let built = build(PACKED, &options).unwrap();
+        assert!(built.plain.contains(&0x6b) && built.plain.contains(&0x6c), "nothing on the altstack");
+        let number = |n: usize| if n == 0 { vec![] } else { vec![n as u8] };
+        let witness = |path: &[u8], leaf: &[u8], pos: usize| vec![path.to_vec(), leaf.to_vec(), number(pos)];
+        assert_eq!(built.witness, ["path", "leaf", "pos"]);
+        for script in [&built.script, &built.plain] {
+            let verdict = core.eval(script, &witness(&path, &leaf, pos));
+            assert!(verdict.success, "position {pos}: {verdict:?}");
+            let mut other_leaf = leaf.clone();
+            other_leaf[40] ^= 1;
+            let mut other_path = path.clone();
+            other_path[32 * (pos % 8) + pos % 32] ^= 0x80;
+            let others = [
+                witness(&path, &leaf, pos ^ (1 << (pos % 8))),
+                witness(&path, &other_leaf, pos),
+                witness(&other_path, &leaf, pos),
+            ];
+            for other in others {
+                assert!(!core.eval(script, &other).success, "position {pos}");
+            }
+        }
+        1
+    });
+    assert_eq!(passed.len(), 52);
+}
+
 /// The opcode table has the interpreter's OP_SUCCESSx and stack effects.
 #[test]
 #[ignore = "needs GSR_BITCOIN_UTIL"]

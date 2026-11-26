@@ -121,9 +121,23 @@ layout before every round:
 what lives past the loop | the array | what the loop does not read | the values the rounds keep
 ```
 
-- The values a round keeps are the names it rebinds and the values of before the loop that it reads. The build
-  tries their orders (all of them up to four values) and takes the one with the least code in the round, the
-  code before the loop and, after the last loop, the code that follows.
+and on the altstack, above what lay there before, the other values the rounds keep.
+
+- The values a round keeps are the names it rebinds and the values of before the loop that it reads. Each lies
+  on the stack above the array or on the altstack. With a value on the altstack a round reaches the array and
+  the other values without going past it, and pays an `OP_FROMALTSTACK` and an `OP_TOALTSTACK` for it: a Merkle
+  level that keeps its position there is 19 bytes and not 20, one with four more values 35 and not 37.
+- The build tries the orders on the stack (all of them up to four values). Then it tries layouts with values on
+  the altstack: all of them up to three values, and for more the layouts next to the smallest found (one value
+  moved to the other stack or to another place of its own), as long as that finds a smaller round. How many
+  layouts it tries in all falls with the size of a round: up to 197 for a round of 37 bytes, 10 for one of 100
+  bytes, and from 216 bytes the orders on the stack only. A long round takes longer to schedule and gains less.
+- It takes the layout with the least code in the round, the code before the loop and, after the last loop, the
+  code that follows. A loop inside the round counts with one of its rounds, as a macro holds it once. A layout
+  with values on the altstack is compared at a narrow beam with many others, so it is taken only if it is still
+  the smaller one at the narrowest beam of the build (300 by default).
+- A round whose code the script has already counts as a reference to it. Two loops that run the same function
+  so get the same layout where they can, and share one macro.
 - A value that is read after the loop but not in it stays below the array if it is there already. Otherwise it
   lies above the array and every round reaches past it, which costs nothing per value up to a depth of 16.
 - A constant is pushed where it is read, in every round: once the round is a macro it is there once.

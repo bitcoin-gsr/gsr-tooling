@@ -425,6 +425,42 @@ fn a_leaf_may_leave_items_on_the_altstack() {
     assert_eq!(program, built.program);
 }
 
+/// A Merkle path of eight levels whose siblings are one item of the witness.
+const PACKED: &str = "
+param ROOT
+fn level(node, path, pos) -> node, path, pos:
+    sib  = path : 32 LEFT
+    path = path : 256 RSHIFT
+    bit  = pos : 1 AND
+    node = node sib bit : ROLL CAT SHA256
+    pos  = pos : 1 RSHIFT
+
+in  path leaf pos
+out ok
+node = leaf : SHA256
+repeat 8:
+    node, path, pos = level(node, path, pos)
+drop path
+drop pos
+ok = node ROOT : EQUAL
+";
+
+/// A value that a loop keeps lies on the altstack between its rounds where that makes the round shorter.
+#[test]
+fn a_loop_keeps_a_value_on_the_altstack() {
+    let root = format!("0x{}", "ab".repeat(32));
+    let built = build(PACKED, &options(&[("ROOT", &root)], false)).unwrap();
+    // the position: a round fetches it once, and the node and the path lie next to each other
+    let round = "TUCK 32 LEFT FROMALTSTACK DUP 1 RSHIFT TOALTSTACK 1 AND ROLL CAT SHA256 SWAP 256 RSHIFT";
+    assert_eq!(
+        text(&built.plain),
+        format!("TOALTSTACK SHA256 SWAP{} FROMALTSTACK 2DROP <32B> EQUAL", format!(" {round}").repeat(8))
+    );
+    let blocks = [(0, 1, 3), (13, 8, 19), (0, 1, 36)].map(|(line, rounds, bytes)| Block { line, rounds, bytes });
+    assert_eq!(built.blocks, blocks);
+    assert_eq!(built.report.witness_items, Some(vec![3]));
+}
+
 /// For a spend that its varops limit, the rounds of a loop are written out as far as that makes it lighter.
 #[test]
 fn builds_for_the_weight_of_a_spend() {
