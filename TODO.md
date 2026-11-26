@@ -122,7 +122,10 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     (done); byte ties broken by the varops of copies and moves, and the varops reported (a prototype patch with
     the cost of each stack opcode exists; about 60 WU on a 14,700 WU spend); a budget for `compress` and `build`,
     which stop where compression stops paying; then varops as the objective, which needs the sizes of values
-    (item 9). The author can already choose `--plain`.
+    (item 9). The author can already choose `--plain`. Measured on a verifier limited by its varops: Keccak-f
+    from `gsr build` is 70 bytes smaller than by hand and 0.8M varops (80 WU) heavier. About 0.3M of that is the
+    compressor putting small macros inside the macro of a round (964 calls at 300 varops): a limit on macros
+    inside macros, or a least size for one, is the first step that pays.
 15. **A search that does not depend on how the source is written.** The same lines in another order give 71 or 73
     bytes: start from several orders. Try mirrored comparisons (`a b : LESSTHANOREQUAL` is `b a :
     GREATERTHANOREQUAL`). Point out waste the source makes visible: a constant pushed twice, the same `OP_TX` call
@@ -200,6 +203,26 @@ Also open: `gsr anchor` as a step of `gsr build` (the check does not follow `OP_
   layouts and cuts chosen by the tool (items 10 and 13), a batch mode (item 5), slices (item 4), loops with a
   round number (item 16), declared macros, opaque branches and named layouts (item 10), sizes (item 9). About
   2,200 schedules were run in a loop around the tool to choose layouts.
+
+- **The same verifier, on `gsr build`** (2026-11-26): better for writing and checking, heavier to spend. All 20
+  pieces schedule to the same bytes as before. The sizes find the one bug of the hand-written code (`R is 0 to 80
+  bytes, not 80 bytes as declared`), `--trace` makes generated code reviewable, and Keccak-f and one stage of
+  the verifier built and ran right at the first try, the stage in 32 lines that read like the specification.
+  But both spends are limited by their varops:
+
+  | | by hand, scheduled in pieces | `gsr build` |
+  |---|---|---|
+  | Keccak-f | 851 bytes, 11.69M varops | 781 bytes, 12.49M varops |
+  | one stage | 556 bytes, 9.81M varops | 445 bytes, 10.43M varops; with loops throughout 226 bytes, 19.57M |
+
+  The two parts would add about 780 WU to a spend of about 14,300. The causes, all in item 14 or behind it:
+  small macros inside the macro of a round (964 calls for one permutation, 300 varops each); no round number
+  and no constants per round, so that the readable loop costs twice the varops and the version written out
+  still needs a generator (item 16); nothing parked on the altstack between rounds (item 13); no cut inside a
+  round chosen by the tool, which a `repeat 1` forced by hand (item 10). A trap of the sizes: a large number
+  standing in for a parameter is refused, as it can never equal a length; `gsr schedule` should take parameters
+  and declared macro calls itself (item 10). Its verdict: `gsr build` for scripts limited by their bytes, the
+  scheduled pieces for this verifier until varops count.
 
 ## Done
 
