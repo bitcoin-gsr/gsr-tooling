@@ -315,10 +315,11 @@ fn random_source(seed: u64) -> String {
                 }
                 9..=10 if nested => {
                     *left -= 1;
-                    // a loop, one that reads its round number, or one that reads a list by it
+                    // a loop, one that reads its round number, an expression of it, or a list by it
                     let (rounds, j) = (2 + random.below(2), format!("j{depth}"));
-                    let head = match random.below(3) {
+                    let head = match random.below(4) {
                         0 => format!("repeat {rounds}:\n"),
+                        3 => format!("for {j} in 1..{rounds} + 1:\n{pad}    {x} = {x} (3 * {j} + LIST[0]) : ADD\n"),
                         1 => {
                             let from = random.below(3);
                             format!("for {j} in {from}..{}:\n{pad}    {x} = {x} {j} : ADD\n", from + rounds)

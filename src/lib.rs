@@ -40,6 +40,7 @@ mod bound;
 mod build;
 mod check;
 mod disasm;
+mod expr;
 mod grammar;
 mod irr;
 mod near;

@@ -41,6 +41,18 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
   instructions, as the length of an array and as the number of rounds. A number or `0x…` may also be written
   where an operand goes: `ok = spent 5000 : LESSTHANOREQUAL`. `const NAME = [a, b, c]` is a list, with one value
   for each round of a loop: `NAME[j]` is its value for the round whose number is `j`, and `NAME[2]` its third.
+- **Expressions.** Where a constant gets its value, an expression may stand: `const SIGLEN = 531 + IDX + 16 *
+  LEVELS`, also as the default of a `param` and as a value of a list. The numbers are whole, not negative and
+  of any size (`2^64 + 12288`); `+`, `-`, `*`, `/` (rounded down), `%` and `^` (to the power of) group as in
+  arithmetic, and a constant takes the constants above it. Data (`0x…`, text) is not a number;
+  `bytes(255 - LEVELS, 1)` is a number as data of that many bytes, lowest first, for a byte or a field that a
+  script compares as data. In a line, an expression stands in brackets where a number goes: among the operands
+  (`a (64 - 8 * IDX) : LSHIFT`) and among the instructions (`sig : (16 * LEVELS) RIGHT`). Without brackets it
+  is the number of rounds (`repeat N - 1:`), an end of a range (`for j in 0..2 * N:`) and the index of a list
+  (`W[2 * j + 1]`). With the round number of a loop in it, it is a value of the round like the number itself,
+  and goes among the operands. So a source takes the parameters a protocol has, and carries the formulas for
+  the rest: a leaf of a signature verifier that took eight parameters for its depth, seven of them computed by
+  its caller, takes one.
 - **Names are rebound.** `node = node sibling : CAT SHA256` gives `node` a new value. `a, b = b, a` and
   `start = node` only name values.
 - **Functions.** `fn name(values) -> results:` with an indented body. A call is `results = name(values)`, or
@@ -195,9 +207,11 @@ Not checked:
 
 - The order of the rules is the tool's: which of two failing rules fails first is not fixed.
 - No loop whose number of rounds depends on the witness.
-- A round number or a value of a list cannot stand among the instructions (`x : j ADD`), where every round would
-  need code of its own. There is no arithmetic on it in the source (`2 * j`): a list holds such values. A loop
-  over an array does not name its number.
+- A round number, a value of a list or an expression of a round number cannot stand among the instructions
+  (`x : j ADD`), where every round would need code of its own, and an expression reads the number of one loop,
+  not of two. A loop over an array does not name its number.
+- An expression is of constants: there is none of the values of the stack (`left - (ain - aout)` is still
+  `left ain aout : SUB SUB`). `--param` takes a value, not an expression, and a size (`name:size`) a constant.
 - The code between two loops or branches is one program for the scheduler: at most 128 operations and 250
   values. The scheduler does not look across them: the layouts around a loop or a branch are chosen with the
   code next to it, not with all of the leaf.

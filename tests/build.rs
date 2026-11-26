@@ -364,7 +364,7 @@ fn a_loop_reads_its_round_number() {
     );
     for (source, wanted) in [
         ("in a\nout a\nfor j in 3..3:\n    a = a j : ADD", "line 3: the range 3..3 has no round"),
-        ("in a\nout a\nfor j in 0..x:\n    a = a j : ADD", "line 3: x is not a count"),
+        ("in a\nout a\nfor j in 0..x:\n    a = a j : ADD", "line 3: x is not a count: x is not defined"),
         (
             "in a\nout a\nfor j, k in 0..2:\n    a = a j : ADD",
             "line 3: a loop over a range names one value, the round number",
@@ -373,7 +373,7 @@ fn a_loop_reads_its_round_number() {
         ("in a\nout a j\nfor j in 0..2:\n    a = a j : ADD", "line 2: j is not defined"),
         (
             "in a\nout a\nfor j in 0..2:\n    a = a : j ADD",
-            "line 4: j is the round number: name it among the operands, before the `:`",
+            "line 4: j differs from round to round: name it among the operands, before the `:`",
         ),
     ] {
         assert_eq!(error(source), wanted);
@@ -397,7 +397,7 @@ fn a_loop_reads_a_list_by_its_round_number() {
         ("const W = [1, 2]\nin a\nout a\na = a W : ADD", "line 4: W is a list: `W[j]` is its value for round j"),
         (
             "const W = [1, 2]\nin a\nout a\na = a W[a] : ADD",
-            "line 4: a is not the round number of a loop (`for a in 0..8:`)",
+            "line 4: a is a value of the stack: an expression is of constants and round numbers",
         ),
         ("const W = [1, 2]\nin a\nout a\na = a W[9] : ADD", "line 4: W has 2 values: there is no W[9]"),
         (
@@ -406,12 +406,70 @@ fn a_loop_reads_a_list_by_its_round_number() {
         ),
         (
             "const W = [1, 2]\nin a\nout a\nfor j in 0..2:\n    a = a : W[j] ADD",
-            "line 5: W[j] is a value of a list: name it among the operands, before the `:`",
+            "line 5: W[j] differs from round to round: name it among the operands, before the `:`",
         ),
         ("const W = [1, 2]\nin a\nout a\nW = a : SHA256", "line 4: W is a list of constants"),
         ("const W = [1, 2\nin a\nout a", "line 1: a `[` is not closed"),
-        ("const W = []\nin a\nout a", "line 1: a list has at least one value"),
+        ("const W = []\nin a\nout a", "line 1: a list has at least one value, and none of them is empty"),
         ("param W = [1]\nin a\nout a", "line 1: a list is a `const`"),
+    ] {
+        assert_eq!(error(source), wanted);
+    }
+}
+
+/// An expression over constants stands where a number goes: as a constant, an operand, an instruction, a count.
+#[test]
+fn expressions_over_constants() {
+    let plain = |source: &str, params: &[(&str, &str)]| text(&build(source, &options(params, true)).unwrap().plain);
+    let derived = "param IDX\nconst LEVELS = 8 * IDX\nconst SIGLEN = 531 + IDX + 16 * LEVELS\n\
+                   in a\nout a\na = a SIGLEN : ADD";
+    assert_eq!(plain(derived, &[("IDX", "2")]), "789 ADD");
+    assert_eq!(plain(derived, &[("IDX", "8")]), "1563 ADD");
+    for (source, wanted) in [
+        ("param IDX = 2\nin a\nout a\na = a (64 - 8 * IDX) : ADD", "48 ADD"),
+        ("param IDX = 2\nin a\nout a\na = a : (64 - 8 * IDX) LSHIFT (2^IDX) RIGHT", "48 LSHIFT 4 RIGHT"),
+        ("param N = 3\nin a\nout a\nrepeat N - 1:\n    a = a : SHA256", "SHA256 SHA256"),
+        ("param N = 3\nin a\nout a\nfor j in N - 2..2 * N - 3:\n    a = a j : ADD", "1 ADD 2 ADD"),
+        ("param P = 2^8 + 1\nin a\nout a\na = a P : ADD", "257 ADD"),
+        ("fn f(a, n) -> a:\n    a = a n : ADD\nin a\nout a\na = f(a, (3 * 4))", "12 ADD"),
+        // a value of a list may be an expression, and so may its index
+        (
+            "const N = 4\nconst W = [2^N, N * N + 1, bytes(N, 2)]\nin a\nout a\na = a W[0] W[N - 3] W[2] : ADD ADD CAT",
+            "16 17 0x0400 ADD ADD CAT",
+        ),
+        ("const W = [3, 5, 9, 11]\nin a\nout a\nfor j in 0..2:\n    a = a W[2 * j + 1] : ADD", "5 ADD 11 ADD"),
+        // with a round number it is a value of the round, pushed before it and once
+        (
+            "in a\nout a\nfor j in 0..3:\n    a = a (2 * j + 1) (2 * j + 1) : ADD ADD",
+            "1 DUP ADD ADD 3 DUP ADD ADD 5 DUP ADD ADD",
+        ),
+    ] {
+        assert_eq!(plain(source, &[]), wanted, "{source}");
+    }
+    // a number of any size, and a number as the bytes a script compares
+    let big = build("const BIG = 2^64 + 12288\nin a\nout a\na = a BIG : ADD", &options(&[], true)).unwrap();
+    assert!(big.program.contains("BIG = : 18446744073709563904\n"), "{}", big.program);
+    let byte = build("param D = 8\nconst HB = bytes(255 - D, 1)\nin a\nout a\na = a HB : CAT", &options(&[], true));
+    assert!(byte.unwrap().program.contains("HB = : 0xf7\n"));
+    for (source, wanted) in [
+        ("const K = 3 - 5\nin a\nout a", "line 1: 3 - 5 is negative"),
+        ("const A = B + 1\nconst B = 2\nin a\nout a", "line 1: B is not defined"),
+        ("const K = 0x01 + 1\nin a\nout a", "line 1: 0x01 is data, not a number: it cannot stand next to `+`"),
+        (
+            "in a\nout a\na = a (a + 1) : ADD",
+            "line 3: a is a value of the stack: an expression is of constants and round numbers",
+        ),
+        (
+            "in a\nout a\nfor j in 0..2:\n    for k in 0..2:\n        a = a (2 * j + k) : ADD",
+            "line 5: (2 * j + k) reads the numbers of two loops: a value is pushed before the rounds of one",
+        ),
+        (
+            "in a\nout a\nfor j in 0..2:\n    a = a : (j + 1) ADD",
+            "line 4: (j + 1) differs from round to round: name it among the operands, before the `:`",
+        ),
+        ("in a\nout a\na = a (2 + : ADD", "line 3: a `(` is not closed"),
+        ("in a\nout a\na = a : (2 + ADD", "line 3: a `(` is not closed"),
+        ("in a\nout a\nrepeat 2 - 2:\n    a = a : SHA256", "line 3: a loop has 1 to 4096 rounds, not 0"),
     ] {
         assert_eq!(error(source), wanted);
     }
@@ -442,10 +500,11 @@ fn random_source(seed: u64) -> String {
                 }
                 9..=10 if nested => {
                     *left -= 1;
-                    // a loop, one that reads its round number, or one that reads a list by it
+                    // a loop, one that reads its round number, an expression of it, or a list by it
                     let (rounds, j) = (2 + random(2), format!("j{depth}"));
-                    let head = match random(3) {
+                    let head = match random(4) {
                         0 => format!("repeat {rounds}:\n"),
+                        3 => format!("for {j} in 1..{rounds} + 1:\n{pad}    {x} = {x} (3 * {j} + LIST[0]) : ADD\n"),
                         1 => {
                             let from = random(3);
                             format!("for {j} in {from}..{}:\n{pad}    {x} = {x} {j} : ADD\n", from + rounds)

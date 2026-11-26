@@ -183,6 +183,19 @@ impl Num {
         if self.less_one().bits() < self.bits() {
             return format!("2^{}", self.bits() - 1);
         }
+        self.decimal()
+    }
+
+    /// Its `length` lowest bytes, the lowest first.
+    pub(crate) fn low_bytes(&self, length: usize) -> Vec<u8> {
+        (0..length).map(|i| *self.0.get(i).unwrap_or(&0)).collect()
+    }
+
+    /// In decimal.
+    pub(crate) fn decimal(&self) -> String {
+        if self.is_zero() {
+            return "0".into();
+        }
         let (mut rest, mut groups) = (self.clone(), Vec::new());
         while !rest.is_zero() {
             let (quotient, group) = rest.divided(1_000_000_000_000_000_000);

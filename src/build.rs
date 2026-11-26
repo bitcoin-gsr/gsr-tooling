@@ -149,8 +149,8 @@ enum Arg {
     Name(String),
     Value(String),
     Call(Call),
-    /// `LIST[j]`: the value of a list for the round whose number `j` names, or for a number written out.
-    Item(String, String),
+    /// An expression over constants and round numbers: `(64 - 8 * IDX)`, `LIST[j]`.
+    Expr(String),
 }
 
 struct Call {
@@ -360,7 +360,7 @@ fn statement(text: &str) -> Result<Stmt, String> {
         };
     };
     let operands = values(operands)?;
-    let code: Vec<String> = code.split_whitespace().map(str::to_string).collect();
+    let code = pieces(code)?;
     if code.is_empty() {
         return Err("no instructions".into());
     }
@@ -370,16 +370,30 @@ fn statement(text: &str) -> Result<Stmt, String> {
 /// Names, numbers and calls `name(values)`, whose values may be calls themselves.
 fn values(text: &str) -> Result<Vec<Arg>, String> {
     let (mut tokens, mut word) = (Vec::new(), String::new());
-    for c in text.chars() {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
         if c.is_ascii_alphanumeric() || c == '_' {
             word.push(c);
+            continue;
+        }
+        // `LIST[index]`, and `(an expression)` where no name stands before the `(`: one word, to its end
+        if (c == '[' && !word.is_empty()) || (c == '(' && word.is_empty()) {
+            let (close, mut depth) = (if c == '[' { ']' } else { ')' }, 1);
+            word.push(c);
+            while depth > 0 {
+                let Some(next) = chars.next() else { return Err(format!("a `{c}` is not closed")) };
+                depth += (next == c) as usize;
+                depth -= (next == close) as usize;
+                word.push(next);
+            }
+            tokens.push(std::mem::take(&mut word));
             continue;
         }
         if !word.is_empty() {
             tokens.push(std::mem::take(&mut word));
         }
         match c {
-            '(' | ')' | '[' | ']' => tokens.push(c.to_string()),
+            '(' | ')' => tokens.push(c.to_string()),
             c if c == ',' || c.is_whitespace() => {}
             _ => return Err(format!("unexpected `{c}`")),
         }
@@ -392,6 +406,31 @@ fn values(text: &str) -> Result<Vec<Arg>, String> {
     Ok(values)
 }
 
+/// `text` at its spaces, with what stands in `(…)` or `[…]` kept in one piece.
+fn pieces(text: &str) -> Result<Vec<String>, String> {
+    let (mut out, mut word, mut open) = (Vec::new(), String::new(), Vec::new());
+    for c in text.chars() {
+        match c {
+            '(' | '[' => open.push(c),
+            ')' | ']' => match open.pop() {
+                Some(o) if (o == '(') == (c == ')') => {}
+                _ => return Err(format!("a `{c}` closes nothing")),
+            },
+            c if c.is_whitespace() && open.is_empty() => {
+                out.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+                continue;
+            }
+            _ => {}
+        }
+        word.push(c);
+    }
+    if let Some(o) = open.pop() {
+        return Err(format!("a `{o}` is not closed"));
+    }
+    out.extend((!word.is_empty()).then_some(word));
+    Ok(out)
+}
+
 fn call(text: &str) -> Result<Call, String> {
     match values(text)?.pop() {
         Some(Arg::Call(call)) if text.trim_end().ends_with(')') => Ok(call),
@@ -400,16 +439,10 @@ fn call(text: &str) -> Result<Call, String> {
 }
 
 fn expression(tokens: &[String], at: &mut usize) -> Result<Arg, String> {
-    let plain = |w: &&String| !["(", ")", "[", "]"].contains(&w.as_str());
-    let word = tokens.get(*at).filter(plain).ok_or("expected a name or a value")?;
+    let word = tokens.get(*at).filter(|w| *w != "(" && *w != ")").ok_or("expected a name or a value")?;
     *at += 1;
-    if tokens.get(*at).map(String::as_str) == Some("[") {
-        let index = tokens.get(*at + 1).filter(plain).ok_or("expected `LIST[j]`")?;
-        if tokens.get(*at + 2).map(String::as_str) != Some("]") {
-            return Err("expected `LIST[j]`".into());
-        }
-        *at += 3;
-        return Ok(Arg::Item(name(word)?, index.clone()));
+    if word.starts_with('(') || word.contains('[') {
+        return Ok(Arg::Expr(word.clone()));
     }
     if tokens.get(*at).map(String::as_str) != Some("(") {
         return if word.starts_with(|c: char| c.is_ascii_digit()) {
@@ -448,21 +481,39 @@ fn parse(text: &str) -> Result<Source, String> {
         let declared = keyword(text, "param").map(|r| (r, true)).or(keyword(text, "const").map(|r| (r, false)));
         if let Some((rest, param)) = declared {
             let (n, v) = rest.split_once('=').map_or((rest, None), |(n, v)| (n.trim(), Some(v.trim())));
-            // `[a, b, c]`: one value for each round of a loop
+            // `[a, b, c]`: one value for each round of a loop. Values are expressions, read once the
+            // constants above them have theirs
             let list = match v.and_then(|v| v.strip_prefix('[')).map(|v| v.strip_suffix(']')) {
                 Some(_) if param => return Err(fail("a list is a `const`".into())),
                 Some(None) => return Err(fail("a `[` is not closed".into())),
                 Some(Some(items)) => {
-                    let items = items.split(|c: char| c == ',' || c.is_whitespace()).filter(|i| !i.is_empty());
-                    let list = items.map(value).collect::<Result<Vec<_>, _>>().map_err(fail)?;
-                    if list.is_empty() {
-                        return Err(fail("a list has at least one value".into()));
+                    let list: Vec<String> = match items.contains(',') {
+                        true => {
+                            // at the commas that stand in no `(…)`
+                            let (mut depth, mut list) = (0usize, vec![String::new()]);
+                            for c in items.chars() {
+                                depth = match c {
+                                    '(' | '[' => depth + 1,
+                                    ')' | ']' => depth.saturating_sub(1),
+                                    _ => depth,
+                                };
+                                match c == ',' && depth == 0 {
+                                    true => list.push(String::new()),
+                                    false => list.last_mut().expect("it starts with one").push(c),
+                                }
+                            }
+                            list.iter().map(|i| i.trim().to_string()).collect()
+                        }
+                        false => items.split_whitespace().map(str::to_string).collect(),
+                    };
+                    if list.iter().any(String::is_empty) || list.is_empty() {
+                        return Err(fail("a list has at least one value, and none of them is empty".into()));
                     }
                     Some(list)
                 }
                 None => None,
             };
-            let v = v.filter(|_| list.is_none()).map(value).transpose().map_err(fail)?;
+            let v = v.filter(|v| list.is_none() && !v.is_empty()).map(str::to_string);
             if v.is_none() && list.is_none() && !param {
                 return Err(fail("expected `const NAME = value`".into()));
             }
@@ -868,8 +919,49 @@ impl Expander<'_> {
     }
 
     fn number(&self, text: &str) -> Result<usize, String> {
-        let digits = self.values.get(text).map_or(text, String::as_str);
+        let digits = self.constant(text).map_err(|e| format!("{text} is not a count: {e}"))?;
         digits.parse().map_err(|_| format!("{text} is not a count"))
+    }
+
+    /// The value of an expression over constants and, with `env`, round numbers: as a source writes it, and
+    /// the values of the round numbers it reads.
+    fn evaluate(&self, text: &str, env: &Env) -> Result<(String, Vec<String>), String> {
+        let mut rounds: Vec<String> = Vec::new();
+        let mut names = |name: &str, index: Option<usize>| -> Result<String, String> {
+            if let Some(n) = index {
+                let Some(values) = self.lists.get(name) else {
+                    return Err(format!("{name} is not a list of constants"));
+                };
+                let none = || format!("{name} has {} values: there is no {name}[{n}]", values.len());
+                return values.get(n).cloned().ok_or_else(none);
+            }
+            match (env.get(name), self.values.get(name)) {
+                (Some(value), _) => match self.numbers.get(value) {
+                    Some(number) => {
+                        rounds.extend((!rounds.contains(value)).then(|| value.clone()));
+                        Ok(number.to_string())
+                    }
+                    None => {
+                        Err(format!("{name} is a value of the stack: an expression is of constants and round numbers"))
+                    }
+                },
+                (None, Some(text)) => Ok(text.clone()),
+                (None, None) if self.lists.contains_key(name) => {
+                    Err(format!("{name} is a list: `{name}[j]` is its value for round j"))
+                }
+                (None, None) => Err(format!("{name} is not defined")),
+            }
+        };
+        let literal = crate::expr::evaluate(text, &mut names)?.text();
+        Ok((value(&literal)?, rounds))
+    }
+
+    /// The value of an expression over constants. A number or data alone stays as it is written.
+    fn constant(&self, text: &str) -> Result<String, String> {
+        match value(text) {
+            Ok(literal) => Ok(literal),
+            Err(_) => self.evaluate(text, &Env::new()).map(|v| v.0),
+        }
     }
 
     fn resolve(
@@ -893,30 +985,30 @@ impl Expander<'_> {
                 self.values.insert(name.clone(), v.clone());
                 Ok(name)
             }
-            Arg::Item(list, index) => {
-                let Some(values) = self.lists.get(list) else {
-                    return Err(format!("{list} is not a list of constants"));
-                };
-                let item = |n: usize| {
-                    values.get(n).cloned().ok_or(format!("{list} has {} values: there is no {list}[{n}]", values.len()))
-                };
-                // a number written out is a constant like any other
-                if let Ok(n) = index.parse() {
-                    return self.resolve(&Arg::Value(item(n)?), line, env, scope, out);
-                }
-                let round = env.get(index).ok_or(format!("{index} is not defined"))?;
-                let Some(&n) = self.numbers.get(round) else {
-                    return Err(format!("{index} is not the round number of a loop (`for {index} in 0..8:`)"));
+            Arg::Expr(text) => {
+                let (literal, rounds) = self.evaluate(text, env)?;
+                // without a round number it is a constant like any other
+                let round = match rounds.as_slice() {
+                    [] => return self.resolve(&Arg::Value(literal), line, env, scope, out),
+                    [round] => round.clone(),
+                    _ => {
+                        let why = "a value is pushed before the rounds of one";
+                        return Err(format!("{text} reads the numbers of two loops: {why}"));
+                    }
                 };
                 // one value for a round, however often the round reads it
-                if let Some(known) = self.listed.iter().find(|(r, l, _)| r == round && l == list) {
+                let key: String = text.split_whitespace().collect();
+                if let Some(known) = self.listed.iter().find(|(r, k, _)| *r == round && *k == key) {
                     return Ok(known.2.results[0].clone());
                 }
-                let (code, round) = (item(n)?, round.clone());
-                let value = self.fresh(list);
+                // named after its list, or after the round number
+                let head: String = key.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let number = round.split('\'').next().unwrap_or_default();
+                let base = if self.lists.contains_key(&head) { head } else { format!("{number}_") };
+                let value = self.fresh(&base);
                 let (results, operands) = (vec![value.clone()], Vec::new());
-                let op = Op { results, operands, code, line, via: scope.via, raw: false };
-                self.listed.push((round, list.clone(), op));
+                let op = Op { results, operands, code: literal, line, via: scope.via, raw: false };
+                self.listed.push((round, key, op));
                 Ok(value)
             }
             Arg::Call(c) => {
@@ -989,13 +1081,22 @@ impl Expander<'_> {
                 let operands =
                     operands.iter().map(|a| self.resolve(a, line, env, scope, out)).collect::<Result<Vec<_>, _>>()?;
                 // a round number or a value of a list is pushed before the round, not where it is read
-                let numbered = |t: &&String| env.get(*t).is_some_and(|v| self.numbers.contains_key(v));
-                if let Some(t) = code.iter().find(|t| numbered(t) || t.contains('[')) {
-                    let what = if t.contains('[') { "a value of a list" } else { "the round number" };
-                    return Err(format!("{t} is {what}: name it among the operands, before the `:`"));
-                }
-                let token = |t: &String| self.values.get(t).filter(|_| is_name(t)).unwrap_or(t).clone();
-                let code = code.iter().map(token).collect::<Vec<_>>().join(" ");
+                // an expression among the instructions is a constant
+                let token = |t: &String| -> Result<String, String> {
+                    if !t.starts_with('(')
+                        && !t.contains('[')
+                        && !env.get(t).is_some_and(|v| self.numbers.contains_key(v))
+                    {
+                        return Ok(self.values.get(t).filter(|_| is_name(t)).unwrap_or(t).clone());
+                    }
+                    match self.evaluate(t, env)? {
+                        (value, rounds) if rounds.is_empty() => Ok(value),
+                        _ => {
+                            Err(format!("{t} differs from round to round: name it among the operands, before the `:`"))
+                        }
+                    }
+                };
+                let code = code.iter().map(token).collect::<Result<Vec<_>, _>>()?.join(" ");
                 let mut made = Vec::new();
                 for r in results {
                     self.bindable(r)?;
@@ -1851,14 +1952,18 @@ fn expand<'a>(
         }
     }
     for d in &source.declared {
+        let fail = |e: String| format!("line {}: {e}", d.line);
         if let Some(list) = &d.list {
-            x.lists.insert(d.name.clone(), list.clone());
+            let values = list.iter().map(|v| x.constant(v)).collect::<Result<Vec<_>, _>>().map_err(fail)?;
+            x.lists.insert(d.name.clone(), values);
             continue;
         }
         let given = options.params.iter().rev().find(|(n, _)| d.param && n == &d.name).map(|(_, v)| value(v));
         let given = given.transpose().map_err(|e| format!("param {}: {e}", d.name))?;
-        let Some(v) = given.or(d.value.clone()) else {
-            return Err(format!("line {}: param {} has no value: give one with --param {}=…", d.line, d.name, d.name));
+        let v = match (given, &d.value) {
+            (Some(given), _) => given,
+            (None, Some(text)) => x.constant(text).map_err(fail)?,
+            (None, None) => return Err(fail(format!("param {0} has no value: give one with --param {0}=…", d.name))),
         };
         x.values.insert(d.name.clone(), v);
     }

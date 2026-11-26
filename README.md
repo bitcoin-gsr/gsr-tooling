@@ -120,6 +120,7 @@ the last one on top, and leave the results there. Blocks are indented with space
 | `repeat N:` | run the body N times |
 | `for j in 0..8:` | run the body eight times, with the round number `j` as a value: `x = acc j : ADD` |
 | `const W = [3, 5, 9]` | a list with one value per round: `W[j]` in a `for j in` loop, `W[2]` anywhere |
+| `const SIGLEN = 531 + IDX + 16 * LEVELS` | an expression over constants: `+ - * / % ^`, numbers of any size, `bytes(n, k)` for a number as data. In a line it stands in brackets: `a (64 - 8 * IDX) : LSHIFT` |
 | `for item in array:` | run the body once per item of an array of `in`, from the top down; `for a, b in pairs:` takes two |
 | `if value:` … `else:` | branch. The value must be 1 or empty: take a low bit with `2 MOD`, not `1 AND` |
 | `raw r = a b : IFDUP …` | keep instructions as written that the build cannot look into (`OP_IF`, `OP_IFDUP`, `OP_DEPTH`) |

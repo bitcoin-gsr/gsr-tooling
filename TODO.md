@@ -60,11 +60,22 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
    interpreter; a review by someone who did not write it; a test that plants mistakes in scripts that pass (an
    instruction deleted or replaced, two operands exchanged) and wants each rejected, or shown to compute the same
    on values (item 1); a second, simpler checker to compare with.
-4. **Expressions, slices, `require` and `OP_TX` fields by name.** `left - (ain - aout)` instead of `left ain aout :
-   SUB SUB`; a rule stated as a rule (`require spent <= left`) instead of relying on an opcode that happens to
-   fail; `OP_TX` fields by name instead of selector bytes, where a swapped field still passes every check, with
-   calls on the same scope merged into one. A slice `chunk[2:4]` that chooses `OP_LEFT`, `OP_RIGHT` or `OP_SUBSTR`
-   and consumes the source at its last use. Constant expressions (`2^64 + 12288`).
+4. **Expressions, slices, `require` and `OP_TX` fields by name.** Done: expressions over constants, of numbers of
+   any size (`const SIGLEN = 531 + IDX + 16 * LEVELS`, `2^64 + 12288`, `bytes(255 - LEVELS, 1)` for a number as
+   data), where a constant gets its value, in brackets among the operands and the instructions, and as a count,
+   an end of a range and an index of a list; with a round number, a value of the round. A leaf of a signature
+   verifier that took eight parameters for its depth, seven of them computed by its caller, takes one, and
+   expands to the same program line for line at three depths: the formulas are in the source that is
+   reviewed. Open:
+   - expressions over values of the stack: `left - (ain - aout)` instead of `left ain aout : SUB SUB`, with the
+     opcodes chosen by the build;
+   - a rule stated as a rule (`require spent <= left`) instead of relying on an opcode that happens to fail;
+   - `OP_TX` fields by name instead of selector bytes, where a swapped field still passes every check, with
+     calls on the same scope merged into one;
+   - a slice `chunk[2:4]` that chooses `OP_LEFT`, `OP_RIGHT` or `OP_SUBSTR` and consumes the source at its last
+     use;
+   - an expression as the value of `--param` and in a size (`name:16 * LEVELS`), and the length of data
+     (`len(PREFIX)`).
 5. **Reproducible builds and a batch mode.** A lock file with the verified script of each stretch of code, the
    hash of its program and the tool version, so that a build re-verifies instead of searching again. A mode that
    takes many programs in one call (JSON in and out, a thread pool, a cache by program text): searches around the
@@ -166,7 +177,7 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     Open:
     - a loop the build writes out, whose number stands among the instructions and in slices, with a round of
       its own code for each number: what a spend limited by its varops wants, and what still takes a generator
-      today. Needs arithmetic on constants (`2 * j`, item 4);
+      today. The arithmetic on constants is there (`2 * j`, item 4);
     - lists of lists (`RHO[x][y]`), a list as a `param`, and the round number of a loop over an array;
     - the order of what is pushed before a round is the number, then the lists as the round reads them: the
       build does not try others.

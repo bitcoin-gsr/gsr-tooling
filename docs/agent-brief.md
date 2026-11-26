@@ -39,6 +39,9 @@ ok = node ROOT : EQUAL
 - `repeat N:` runs N rounds. `for x in arr:` runs one round per item of an `in` array; `for a, b in arr:` takes
   two per round. `for j in 0..8:` names the round number, and `const W = [3, 5, 9]` is a list read as `W[j]`:
   both are values, named among the operands (`x = acc j W[j] : ADD MUL`), never among the instructions.
+- Constants take expressions: `const AUTH = 16 * LEVELS`, `2^64 + 12288`, `bytes(255 - LEVELS, 1)` for a number
+  as data. In a line an expression goes in brackets, `a (64 - 8 * IDX) : LSHIFT` or `sig : (16 * LEVELS) RIGHT`.
+  Write the formulas in the source and take only the protocol's own parameters with `param`.
 - In a loop, a name bound before the loop carries its new value to the next round and past the loop. A name first
   bound inside the loop is gone after each round. Loops nest; only a loop at the top level takes an array.
 - `if value:` with an optional `else:` at the same indentation. The value must be 1 or empty (tapscript fails
