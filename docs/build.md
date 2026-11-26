@@ -128,8 +128,8 @@ Bitcoin Core's `bitcoin-util evalscript`), and `--weight W` the weight of the tr
 summary then has the `weight` the spend pays for. `--cost varops` schedules the code of each piece for the fewest
 varops of its copies and moves instead of the fewest bytes ([stack-scheduling.md](stack-scheduling.md#varops)), with
 300 more for each instruction, as the compression makes most of the code the body of a macro, which pays that for
-every instruction it substitutes; the layouts of loops are still compared by their bytes. `--plain` writes the
-script before compression, and `--trace` lists it with the named stack after every instruction.
+every instruction it substitutes, and compares the layouts of loops by the varops of every round ([Loops](#loops)).
+`--plain` writes the script before compression, and `--trace` lists it with the named stack after every instruction.
 
 ### Loops
 
@@ -155,6 +155,11 @@ and on the altstack, above what lay there before, the other values the rounds ke
   code that follows. A loop inside the round counts with one of its rounds, as a macro holds it once. A layout
   with values on the altstack is compared at a narrow beam with many others, so it is taken only if it is still
   the smaller one at the narrowest beam of the build (300 by default).
+- With `--cost varops` the layouts are compared by the varops of their copies and moves instead: those of the
+  code before the loop, of every round and of the code after it. Which layouts are tried still depends on the
+  bytes of a round. On a Keccak-f permutation of 24 rounds this gains nothing over the layout chosen by bytes,
+  even with 40 layouts tried: at the narrow beam the layouts are compared with, the search varies by more than
+  the layouts differ.
 - A round whose code the script has already counts as a reference to it. Two loops that run the same function
   so get the same layout where they can, and share one macro.
 - A value that is read after the loop but not in it stays below the array if it is there already. Otherwise it

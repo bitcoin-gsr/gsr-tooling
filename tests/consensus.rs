@@ -547,6 +547,37 @@ fn a_leaf_with_a_value_on_the_altstack_passes_where_its_source_says() {
     assert_eq!(passed.len(), 52);
 }
 
+/// Built for the fewest varops, a leaf passes as the one built for the fewest bytes does, and runs with no more
+/// varops.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn a_leaf_built_for_varops_passes_and_runs_with_fewer() {
+    let core = Core::new();
+    let sha256 = |data: &[u8]| core.run(&[0xa8], &[data.to_vec()]).unwrap().pop().unwrap();
+    let pos = 0b1011_0110;
+    let mut random = Random::new(7);
+    let leaf: Vec<u8> = (0..116).map(|_| random.below(256) as u8).collect();
+    let path: Vec<u8> = (0..256).map(|_| random.below(256) as u8).collect();
+    let mut node = sha256(&leaf);
+    for (level, sibling) in path.chunks(32).enumerate() {
+        let pair = if pos >> level & 1 == 1 { [sibling, &node].concat() } else { [&node[..], sibling].concat() };
+        node = sha256(&pair);
+    }
+    let root = format!("0x{}", node.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let packed = vec![path.clone(), leaf.clone(), vec![pos as u8]];
+    let siblings = path.chunks(32).rev().map(<[u8]>::to_vec).chain([leaf.clone(), vec![pos as u8]]).collect();
+    for (source, witness) in [(PACKED, packed), (MERKLE, siblings)] {
+        let varops = [gsr::Cost::Bytes, gsr::Cost::Varops].map(|cost| {
+            let options = Options { params: vec![("ROOT".into(), root.clone())], cost, ..Options::default() };
+            let built = build(source, &options).unwrap();
+            let verdict = core.eval(&built.script, &witness);
+            assert!(verdict.success, "{cost:?}: {verdict:?}");
+            verdict.varops
+        });
+        assert!(varops[1] <= varops[0], "{varops:?}");
+    }
+}
+
 /// The opcode table has the interpreter's OP_SUCCESSx and stack effects.
 #[test]
 #[ignore = "needs GSR_BITCOIN_UTIL"]

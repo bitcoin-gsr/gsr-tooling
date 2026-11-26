@@ -816,8 +816,17 @@ fn write(
 }
 
 type Env = HashMap<String, String>;
-/// Scripts by the program they were scheduled from and the beam widths.
-type Scheduled = HashMap<(String, Vec<usize>), Vec<u8>>;
+/// Scripts and the varops of their copies and moves, by the program they were scheduled from and the beam widths.
+type Scheduled = HashMap<(String, Vec<usize>), (Vec<u8>, u64)>;
+
+/// Code, with its bytes counted as the script holds them, the rounds of loops in it once as a macro does, and the
+/// varops of its copies and moves each time it runs, every round of the loops in it included.
+#[derive(Clone)]
+struct Made {
+    script: Vec<u8>,
+    once: usize,
+    varops: u64,
+}
 /// The code of the rounds and sides that are in the script, and the ways they are laid out.
 type Settled = (HashSet<Vec<u8>>, Vec<Way>);
 /// The names of a stack and an altstack, bottom to top.
@@ -1345,36 +1354,39 @@ impl Expander<'_> {
         Some(text + &self.drops(ops.iter().flat_map(|o| &o.results).collect()))
     }
 
-    fn code(&self, before: &Layout, after: &Layout, ops: &[&Op], beams: &[usize]) -> Result<Vec<u8>, String> {
-        let Some(text) = self.piece(before, after, ops) else { return Ok(Vec::new()) };
+    /// The code of a piece, and the varops of its copies and moves.
+    fn code(&self, before: &Layout, after: &Layout, ops: &[&Op], beams: &[usize]) -> Result<(Vec<u8>, u64), String> {
+        let Some(text) = self.piece(before, after, ops) else { return Ok((Vec::new(), 0)) };
         let key = (text, beams.to_vec());
-        if let Some(script) = self.scheduled.lock().expect("no thread panicked").get(&key) {
-            return Ok(script.clone());
+        if let Some(code) = self.scheduled.lock().expect("no thread panicked").get(&key) {
+            return Ok(code.clone());
         }
         // for varops, code that the compression makes the body of a macro pays 300 more for each instruction: the
         // rounds of loops, and most of the rest
         let substituted = if self.cost == Cost::Varops { SUBSTITUTED } else { 0 };
-        let script = schedule_charged(&Program::parse(&key.0)?, beams, self.cost, substituted)?.script;
-        self.scheduled.lock().expect("no thread panicked").insert(key, script.clone());
-        Ok(script)
+        let (found, varops) = schedule_charged(&Program::parse(&key.0)?, beams, self.cost, substituted)?;
+        let code = (found.script, varops);
+        self.scheduled.lock().expect("no thread panicked").insert(key, code.clone());
+        Ok(code)
     }
 
     /// The size a round or side counts in the script: its own, or that of a reference if the script has the
     /// code already.
-    fn counted(&self, (script, once): &(Vec<u8>, usize)) -> usize {
-        let known = self.settled.lock().expect("no thread panicked").0.contains(script);
+    fn counted(&self, made: &Made) -> usize {
+        let known = self.settled.lock().expect("no thread panicked").0.contains(&made.script);
         if known {
-            (*once).min(SHARED)
+            made.once.min(SHARED)
         } else {
-            *once
+            made.once
         }
     }
 
     /// The script that takes the stacks from `input` to `output` by running `items`. The code between loops and
     /// branches is scheduled piece by piece, a loop as one round, a branch as its two sides. Around each of them
     /// the stacks are laid out the way that makes the code shortest, a round of a loop counted once as a macro
-    /// holds it: the script comes with its size counted that way. `settled` says that the code is part of the
-    /// script and not one of the ways compared. `blocks` is given the size of every piece.
+    /// holds it, or for [`Cost::Varops`] the way whose copies and moves cost the fewest varops, every round
+    /// counted: the script comes with both. `settled` says that the code is part of the script and not one of the
+    /// ways compared. `blocks` is given the size of every piece.
     fn compile(
         &self,
         items: &[Item],
@@ -1383,7 +1395,7 @@ impl Expander<'_> {
         beams: &[usize],
         settled: bool,
         mut blocks: Option<&mut Vec<Block>>,
-    ) -> Result<(Vec<u8>, usize), String> {
+    ) -> Result<Made, String> {
         // only the outermost code tries its layouts in threads
         let threads = blocks.is_some();
         // what is read after each item
@@ -1394,7 +1406,7 @@ impl Expander<'_> {
             live.extend(read(std::slice::from_ref(item)));
         }
         later.reverse();
-        let (mut script, mut once) = (Vec::new(), 0);
+        let (mut script, mut once, mut varops) = (Vec::new(), 0, 0);
         let (mut at, mut pending): (Layout, Vec<&Op>) = (input, Vec::new());
         let mut last = None;
         for (i, item) in items.iter().enumerate() {
@@ -1420,13 +1432,17 @@ impl Expander<'_> {
                 .collect();
             let mut best = first[0].clone();
             if first.len() > 1 || every.is_some() {
-                // the size of a way's code, and whether the script has that code already
+                // the size of a way's code, whether the script has that code already, and its varops
                 let size = |ways: &[Way]| {
-                    let one = |w: &Way| body(w, &LAYOUT_BEAM, false).map(|s| (self.counted(&s), s.1));
+                    let one = |w: &Way| body(w, &LAYOUT_BEAM, false).map(|m| (self.counted(&m), m.once, m.varops));
                     let sizes = each(ways, threads, one).into_iter().collect::<Result<Vec<_>, _>>().map_err(fail)?;
-                    Ok::<_, String>(
-                        sizes.into_iter().map(|(counted, own)| (counted, counted < own)).collect::<Vec<_>>(),
-                    )
+                    let sizes = sizes.into_iter().map(|(counted, own, varops)| (counted, counted < own, varops));
+                    Ok::<_, String>(sizes.collect::<Vec<_>>())
+                };
+                // what the ways are compared by
+                let key = |s: &(usize, bool, u64)| match self.cost {
+                    Cost::Bytes => s.0 as u64,
+                    Cost::Varops => s.2,
                 };
                 let mut ways = first.clone();
                 let mut sizes = size(&ways)?;
@@ -1443,8 +1459,8 @@ impl Expander<'_> {
                 }
                 let mut widened = vec![false; ways.len()];
                 while ways.len() < tries {
-                    let least = sizes.iter().map(|s| s.0).min().unwrap_or(0);
-                    let Some(from) = (0..ways.len()).find(|&k| !widened[k] && sizes[k].0 == least) else { break };
+                    let least = sizes.iter().map(key).min().unwrap_or(0);
+                    let Some(from) = (0..ways.len()).find(|&k| !widened[k] && key(&sizes[k]) == least) else { break };
                     widened[from] = true;
                     let mut more: Vec<Way> = Vec::new();
                     for way in near(&ways[from]) {
@@ -1457,24 +1473,34 @@ impl Expander<'_> {
                     widened.resize(ways.len() + more.len(), false);
                     ways.extend(more);
                 }
-                // with the code around it, scheduled with `beams`
-                let whole = |k: usize, beams: &[usize]| -> Result<usize, String> {
+                // with the code around it, scheduled with `beams`: its bytes, or the varops of every round
+                let whole = |k: usize, beams: &[usize]| -> Result<u64, String> {
                     let (stacks, then) = layout(&ways[k]);
-                    let before = self.code(&at, &stacks, &pending, beams)?.len();
+                    let before = self.code(&at, &stacks, &pending, beams)?;
                     let after = match &rest {
-                        Some(rest) => self.code(&then, output, rest, beams)?.len(),
-                        None => 0,
+                        Some(rest) => self.code(&then, output, rest, beams)?,
+                        None => (Vec::new(), 0),
                     };
+                    if self.cost == Cost::Varops {
+                        let round = match beams == LAYOUT_BEAM {
+                            true => sizes[k].2,
+                            false => body(&ways[k], beams, false)?.varops,
+                        };
+                        return Ok(before.1 + round * *rounds as u64 + after.1);
+                    }
                     let round = match sizes[k].1 || beams == LAYOUT_BEAM {
                         true => sizes[k].0,
-                        false => body(&ways[k], beams, false)?.1,
+                        false => body(&ways[k], beams, false)?.once,
                     };
-                    Ok(before + round + after)
+                    Ok((before.0.len() + round + after.0.len()) as u64)
                 };
                 let choose = |among: Vec<usize>| -> Result<Option<usize>, String> {
                     let least = among.iter().map(|&k| sizes[k].0).min().unwrap_or(0);
-                    let mut short: Vec<usize> = among.into_iter().filter(|&k| sizes[k].0 <= least + 2).collect();
-                    short.sort_by_key(|&k| sizes[k].0);
+                    let mut short: Vec<usize> = match self.cost {
+                        Cost::Bytes => among.into_iter().filter(|&k| sizes[k].0 <= least + 2).collect(),
+                        Cost::Varops => among,
+                    };
+                    short.sort_by_key(|&k| key(&sizes[k]));
                     short.truncate(SHORTLIST);
                     let totals = each(&short, threads, |&k| whole(k, &LAYOUT_BEAM));
                     let totals = totals.into_iter().collect::<Result<Vec<_>, _>>().map_err(fail)?;
@@ -1500,17 +1526,19 @@ impl Expander<'_> {
             }
             let (stacks, then) = layout(&best);
             let before = self.code(&at, &stacks, &pending, beams);
-            let before = before.map_err(|e| format!("the code before the {what} at line {line}: {e}"))?;
+            let (before, before_varops) =
+                before.map_err(|e| format!("the code before the {what} at line {line}: {e}"))?;
             let made = body(&best, beams, settled).map_err(fail)?;
             // code that the script has already counts as a reference to it
             let compared = match settled || beams != LAYOUT_BEAM {
                 true => body(&best, &LAYOUT_BEAM, false).map_err(fail)?,
                 false => made.clone(),
             };
-            let (round, counted) = (made.0, made.1.min(self.counted(&compared)));
+            let (round, counted) = (made.script, made.once.min(self.counted(&compared)));
+            varops += before_varops + made.varops * *rounds as u64;
             if settled {
                 let mut known = self.settled.lock().expect("no thread panicked");
-                known.0.insert(compared.0);
+                known.0.insert(compared.script);
                 if every.is_some() && !known.1.contains(&best) {
                     known.1.push(best.clone());
                 }
@@ -1531,7 +1559,7 @@ impl Expander<'_> {
             }
             (at, pending, last) = (then, Vec::new(), Some((*what, *line)));
         }
-        let end = self.code(&at, output, &pending, beams).map_err(|e| match last {
+        let (end, end_varops) = self.code(&at, output, &pending, beams).map_err(|e| match last {
             Some((what, line)) => format!("the code after the {what} at line {line}: {e}"),
             None => e,
         })?;
@@ -1540,7 +1568,7 @@ impl Expander<'_> {
         }
         once += end.len();
         script.extend(end);
-        Ok((script, once))
+        Ok(Made { script, once, varops: varops + end_varops })
     }
 
     /// Where the values lie that a loop or a branch leaves alone. It comes at the stacks `at` after `pending`,
@@ -1601,7 +1629,7 @@ impl Expander<'_> {
             every: None,
             near: Box::new(|_| Vec::new()),
             layout: Box::new(move |_| stacks.clone()),
-            body: Box::new(move |_, _, _| Ok((code.clone(), code.len()))),
+            body: Box::new(move |_, _, _| Ok(Made { script: code.clone(), once: code.len(), varops: 0 })),
         })
     }
 
@@ -1783,14 +1811,18 @@ impl Expander<'_> {
                 let after = (after.iter().map(value).collect(), Vec::new());
                 self.compile(items, (before.clone(), Vec::new()), &after, beams, settled, None)
             };
-            let ((then, then_once), (other, other_once)) = (side(&b.then, 1)?, side(&b.other, 2)?);
+            let (then, other) = (side(&b.then, 1)?, side(&b.other, 2)?);
+            // one side runs: the costlier counts
+            let varops = then.varops.max(other.varops);
+            let (Made { script: then, once: then_once, .. }, Made { script: other, once: other_once, .. }) =
+                (then, other);
             let once = then_once + other_once + if then.is_empty() || other.is_empty() { 2 } else { 3 };
             let script = match (then.is_empty(), other.is_empty()) {
                 (true, false) => [vec![OP_NOTIF], other, vec![OP_ENDIF]].concat(),
                 (_, true) => [vec![OP_IF], then, vec![OP_ENDIF]].concat(),
                 _ => [vec![OP_IF], then, vec![OP_ELSE], other, vec![OP_ENDIF]].concat(),
             };
-            Ok((script, once))
+            Ok(Made { script, once, varops })
         };
         Join {
             what: "branch",
@@ -1807,7 +1839,7 @@ impl Expander<'_> {
 }
 
 /// The code of one of the ways to lay out a loop or a branch, scheduled with the beams given.
-type Body<'a> = Box<dyn Fn(&Way, &[usize], bool) -> Result<(Vec<u8>, usize), String> + Sync + 'a>;
+type Body<'a> = Box<dyn Fn(&Way, &[usize], bool) -> Result<Made, String> + Sync + 'a>;
 /// The ways next to one.
 type Near<'a> = Box<dyn Fn(&Way) -> Vec<Way> + Sync + 'a>;
 /// The stacks before and after a loop or a branch that is laid out one way.
@@ -2152,7 +2184,7 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     let beams = if options.beams.is_empty() { &crate::DEFAULT_BEAMS[..] } else { &options.beams };
     let mut blocks = Vec::new();
     let stack = input.0.clone();
-    let (plain, _) = x.compile(&items, input, &output, beams, true, Some(&mut blocks))?;
+    let plain = x.compile(&items, input, &output, beams, true, Some(&mut blocks))?.script;
     blocks.retain(|b| b.bytes > 0 || b.line > 0);
     let wrong = |what: &str, e: String| format!("internal error, the {what} does not compute the source: {e}");
     expanded.verify(&plain).map_err(|e| wrong("script", e))?;

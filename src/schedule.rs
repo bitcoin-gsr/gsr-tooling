@@ -831,17 +831,18 @@ pub fn schedule(program: &Program, beams: &[usize]) -> Result<Scheduled, String>
 /// [`schedule`] for the least `cost`: with [`Cost::Varops`], the script whose copies, moves and pushes cost the
 /// fewest varops, which may be longer.
 pub fn schedule_for(program: &Program, beams: &[usize], cost: Cost) -> Result<Scheduled, String> {
-    schedule_charged(program, beams, cost, 0)
+    schedule_charged(program, beams, cost, 0).map(|(found, _)| found)
 }
 
 /// [`schedule_for`] with `substituted` varops more for every instruction: what a macro adds to each of its
-/// instructions every time it runs, for code that will be the body of one.
+/// instructions every time it runs, for code that will be the body of one. With the varops of the copies, moves
+/// and pushes found, that charge included.
 pub(crate) fn schedule_charged(
     program: &Program,
     beams: &[usize],
     cost: Cost,
     substituted: u64,
-) -> Result<Scheduled, String> {
+) -> Result<(Scheduled, u64), String> {
     if let Some(why) = &program.too_large {
         return Err(why.clone());
     }
@@ -892,7 +893,7 @@ pub(crate) fn schedule_charged(
     let moves = best.map_or(plain, |b| b.1);
     let (script, varops) = (program.code(&moves), program.varops(&moves, 0));
     program.verify(&script).map_err(|e| format!("internal error, the schedule is wrong: {e}"))?;
-    Ok(Scheduled { script, plain_bytes, tried, varops })
+    Ok((Scheduled { script, plain_bytes, tried, varops }, program.varops(&moves, substituted)))
 }
 
 #[derive(Clone, Copy, Debug)]
