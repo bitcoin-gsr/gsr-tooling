@@ -3,7 +3,7 @@
 mod generated;
 
 use generated::{fanout, merkle, mix, verifier};
-use gsr::{schedule, schedule_greedy, Cost, Program};
+use gsr::{schedule, schedule_for, schedule_greedy, Cost, Program};
 
 /// Each shape at about 1,000 operations: the greedy schedule passes the check and is no longer than the plain one,
 /// and for varops costs no more than it does for bytes.
@@ -37,7 +37,8 @@ fn beats_the_plain_schedule() {
     }
 }
 
-/// The search takes at most 128 operations; the greedy scheduler takes more.
+/// The search takes at most 128 operations whole; the greedy scheduler takes more, and so does `schedule`, which
+/// searches the greedy script window by window.
 #[test]
 fn schedules_above_the_limits_of_the_search() {
     let mut text = String::from("in prefix n0\nout prefix n65\n");
@@ -46,10 +47,13 @@ fn schedules_above_the_limits_of_the_search() {
     }
     let program = Program::parse(&text).unwrap();
     assert_eq!(program.operations(), 130);
-    assert!(schedule(&program, &[50]).unwrap_err().contains("130 operations and 132 values"));
+    assert!(!program.searchable());
     let found = schedule_greedy(&program, Cost::Bytes).unwrap();
     program.verify(&found.script).unwrap();
     assert!(found.script.len() < found.plain_bytes, "{} {}", found.script.len(), found.plain_bytes);
+    let searched = schedule(&program, &[50]).unwrap();
+    program.verify(&searched.script).unwrap();
+    assert!(searched.script.len() <= found.script.len() && searched.tried.is_empty());
 }
 
 /// A program of more than 20,000 operations is scheduled and checked in well under a second in release builds.
@@ -90,4 +94,29 @@ pos2      = pos              : 1 RSHIFT
     let found = schedule_greedy(&program, Cost::Bytes).unwrap();
     assert_eq!(found.text(), "ROT ROT 2 PICK 2 MOD ROLL CAT SHA256 SWAP 1 RSHIFT");
     assert_eq!((found.script.len(), found.plain_bytes, schedule(&program, &[300]).unwrap().script.len()), (12, 18, 10));
+}
+
+/// Above the limits of the search, `schedule_for` searches the greedy script window by window: on programs of
+/// about 2,000 operations the result passes the check and is cheaper than the greedy one by either cost, the
+/// rounds of the mix by a tenth of their bytes.
+#[test]
+fn windows_improve_long_programs() {
+    for text in [mix(667), verifier(2000)] {
+        let program = Program::parse(&text).unwrap();
+        assert!(program.operations() > 1900, "{}", program.operations());
+        for cost in [Cost::Bytes, Cost::Varops] {
+            let greedy = schedule_greedy(&program, cost).unwrap();
+            let windows = schedule_for(&program, &[], cost).unwrap();
+            program.verify(&windows.script).unwrap();
+            assert!(windows.tried.is_empty() && windows.plain_bytes == greedy.plain_bytes);
+            let measure = |found: &gsr::Scheduled| match cost {
+                Cost::Bytes => (found.script.len() as u64, found.varops),
+                Cost::Varops => (found.varops, found.script.len() as u64),
+            };
+            assert!(measure(&windows) < measure(&greedy), "{cost:?}");
+        }
+    }
+    let rounds = Program::parse(&mix(667)).unwrap();
+    let (greedy, windows) = (schedule_greedy(&rounds, Cost::Bytes).unwrap(), schedule(&rounds, &[]).unwrap());
+    assert!(windows.script.len() * 10 < greedy.script.len() * 9, "{} {}", windows.script.len(), greedy.script.len());
 }

@@ -53,7 +53,20 @@ pub(crate) struct Wide {
 /// function.
 pub fn schedule_greedy(program: &Program, cost: Cost) -> Result<Scheduled, String> {
     let wide = program.wide()?;
-    let plain = wide.plain();
+    let best = greedy(wide, cost, 0);
+    let script = wide.code(&best);
+    program.verify(&script).map_err(|e| format!("internal error, the greedy schedule is wrong: {e}"))?;
+    Ok(Scheduled {
+        varops: wide.varops(&best, 0),
+        script,
+        plain_bytes: wide.code(&wide.plain()).len(),
+        tried: Vec::new(),
+    })
+}
+
+/// The moves of the cheapest greedy schedule of `wide` by `cost`, or of the plain one, with `substituted` varops
+/// more for each instruction.
+pub(crate) fn greedy(wide: &Wide, cost: Cost, substituted: u64) -> Vec<Move> {
     let trees = Trees::new(wide);
     // every order for either cost: what is cheapest by the one is sometimes cheapest by the other
     let found: Vec<Vec<Move>> = std::thread::scope(|s| {
@@ -64,18 +77,8 @@ pub fn schedule_greedy(program: &Program, cost: Cost) -> Result<Scheduled, Strin
             .collect();
         runs.into_iter().map(|run| run.join().expect("greedy thread panicked")).collect()
     });
-    let measure = |moves: &[Move]| {
-        let (bytes, varops) = (wide.code(moves).len() as u64, wide.varops(moves));
-        match cost {
-            Cost::Bytes => (bytes, varops),
-            Cost::Varops => (varops, bytes),
-        }
-    };
-    let plain_bytes = wide.code(&plain).len();
-    let best = found.into_iter().chain([plain]).min_by_key(|moves| measure(moves)).expect("a schedule");
-    let script = wide.code(&best);
-    program.verify(&script).map_err(|e| format!("internal error, the greedy schedule is wrong: {e}"))?;
-    Ok(Scheduled { varops: wide.varops(&best), script, plain_bytes, tried: Vec::new() })
+    let measure = |moves: &[Move]| wide.measure(moves, cost, substituted);
+    found.into_iter().chain([wide.plain()]).min_by_key(|moves| measure(moves)).expect("a schedule")
 }
 
 impl Wide {
@@ -87,26 +90,37 @@ impl Wide {
         emit(moves, |i| &self.lines[i as usize].code)
     }
 
-    /// The varops of the copies, moves and pushes of `moves`, as `Program::varops` counts them.
-    pub(crate) fn varops(&self, moves: &[Move]) -> u64 {
+    /// The varops of the copies, moves and pushes of `moves`, with `substituted` more for each of their
+    /// instructions, as `Compact::varops` counts them.
+    pub(crate) fn varops(&self, moves: &[Move], substituted: u64) -> u64 {
         let (mut stack, mut alt) = self.input.clone();
         let mut total = 0;
         for &mv in moves {
             match mv {
                 Move::Line(i) => {
                     let line = &self.lines[i as usize];
-                    total += if line.repeatable { line.varops } else { 0 };
+                    total += if line.repeatable { line.varops + substituted * line.instructions } else { 0 };
                     stack.truncate(stack.len() - line.operands.len());
                     stack.extend(&line.results);
                 }
                 _ => {
                     let n = stack.len();
                     total += shuffle_varops(mv, |depth| write(self.spans[stack[n - 1 - depth] as usize]));
+                    total += substituted * if matches!(mv, Move::Op(_)) { 1 } else { 2 };
                     shuffle_items(&mut stack, &mut alt, mv);
                 }
             }
         }
         total
+    }
+
+    /// What `moves` cost, `cost` first and the other second.
+    pub(crate) fn measure(&self, moves: &[Move], cost: Cost, substituted: u64) -> (u64, u64) {
+        let (bytes, varops) = (self.code(moves).len() as u64, self.varops(moves, substituted));
+        match cost {
+            Cost::Bytes => (bytes, varops),
+            Cost::Varops => (varops, bytes),
+        }
     }
 
     /// Per value: the copies the outputs want, on both stacks.
@@ -119,7 +133,7 @@ impl Wide {
     }
 
     /// Per value: the first repeatable operation that gives it, or `NONE`.
-    fn pushes(&self) -> Vec<u32> {
+    pub(crate) fn pushes(&self) -> Vec<u32> {
         let mut pushes = vec![NONE; self.values()];
         for (i, line) in self.lines.iter().enumerate().rev().filter(|(_, l)| l.repeatable) {
             pushes[line.results[0] as usize] = i as u32;
@@ -1006,12 +1020,12 @@ fn tighten(moves: Vec<Move>) -> Vec<Move> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A random program: inputs on both stacks, a few operations on values chosen at random, and outputs that
     /// leave some values out and name others twice.
-    fn random_program(seed: u64) -> String {
+    pub(crate) fn random_program(seed: u64) -> String {
         let mut random = crate::evalscript::Random::new(seed);
         let name = |i: usize| format!("v{i}");
         let (on_stack, on_alt) = (random.below(5), random.below(4));
@@ -1055,7 +1069,7 @@ mod tests {
     }
 
     /// `n` rounds that each read the values of the rounds 1, 3 and 7 before and a key.
-    fn mix(n: usize) -> String {
+    pub(crate) fn mix(n: usize) -> String {
         let inputs: Vec<String> = (0..7).map(|i| format!("x{i}:32")).collect();
         let mut text = format!("in {} k:8\nout x{}\n", inputs.join(" "), n + 6);
         for i in 7..7 + n {
@@ -1066,7 +1080,7 @@ mod tests {
     }
 
     /// A Merkle path of `n` levels: the position is read at each level.
-    fn merkle(n: usize) -> String {
+    pub(crate) fn merkle(n: usize) -> String {
         let siblings: Vec<String> = (0..n).rev().map(|i| format!("s{i}:32")).collect();
         let mut text = format!("in {} node0:32 pos0:8\nout node{n}\n", siblings.join(" "));
         for i in 0..n {
@@ -1077,7 +1091,7 @@ mod tests {
     }
 
     fn measure(wide: &Wide, moves: &[Move], cost: Cost) -> (u64, u64) {
-        let (bytes, varops) = (wide.code(moves).len() as u64, wide.varops(moves));
+        let (bytes, varops) = (wide.code(moves).len() as u64, wide.varops(moves, 0));
         match cost {
             Cost::Bytes => (bytes, varops),
             Cost::Varops => (varops, bytes),
@@ -1091,9 +1105,10 @@ mod tests {
         for seed in 0..2000 {
             let text = random_program(seed);
             let Ok(program) = Program::parse(&text) else { continue };
-            let (wide, plain) = (program.wide().unwrap(), program.plain());
+            let (wide, compact) = (program.wide().unwrap(), program.compact.as_deref().unwrap());
+            let plain = compact.plain();
             assert_eq!(wide.plain(), plain, "{text}");
-            assert_eq!(wide.varops(&plain), program.varops(&plain, 0), "{text}");
+            assert_eq!(wide.varops(&plain, 0), compact.varops(&plain, 0), "{text}");
             compared += 1;
         }
         assert!(compared > 1500, "{compared}");
@@ -1168,7 +1183,7 @@ mod tests {
             let item = |v: &u32| (0..wide.spans[*v as usize]).map(|_| random.below(256) as u8).collect::<Vec<u8>>();
             let stack: Vec<Vec<u8>> = wide.input.0.iter().map(item).collect();
             let plain = wide.plain();
-            let (plain_script, plain_varops) = (wide.code(&plain), wide.varops(&plain));
+            let (plain_script, plain_varops) = (wide.code(&plain), wide.varops(&plain, 0));
             let left = core.run(&plain_script, &stack).expect("the plain schedule runs");
             for cost in [Cost::Bytes, Cost::Varops] {
                 let found = schedule_greedy(&program, cost).unwrap();

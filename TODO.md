@@ -113,15 +113,17 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     one by one: a check that each ends as the next begins (`gsr schedule --chain a.txt b.txt`; the one bug of a
     rewrite passed `--verify` and failed when run, a piece that kept 14 items too many), and long code improved
     window by window from a script given (`--start code.hex --improve`), which a user built around the tool.
-    Done there: `gsr schedule` takes straight code of any length (`schedule_greedy`), above 128 operations or 250
-    values or with `--greedy`: trees of single-use values run depth first, in the cheapest of three orders, each
-    operand copied while it is read again and moved at its last read. 100,000 operations take under a second;
-    the scripts are 8% to 36% shorter than the operations as written on generated programs (not shorter on
-    rounds that each read three earlier ones), and about 20% longer than the search's on small programs. Open
-    there: improving the greedy script window by window with the search; the weight of the spend as its
-    objective (item 14); values parked on the altstack; a copy and a later drop instead of a deep `OP_ROLL`
-    where that costs fewer varops; branches and `raw` lines in long code; `gsr build`, whose pieces still go to
-    the search only (128 operations, 250 values). Every user cut their script at each branch and joined the pieces with raw
+    Done there: `gsr schedule` takes straight code of any length, above 128 operations or 250 values: a greedy
+    scheduler (`schedule_greedy`, alone with `--greedy`) runs trees of single-use values depth first, in the
+    cheapest of three orders, each operand copied while it is read again and moved at its last read; then the
+    search improves its script window by window, 12 operations at a time with the stacks at both ends fixed, in
+    two passes, the second with the cuts shifted by half a window. `gsr build` schedules a piece of that size the
+    same way. On generated programs of 100,000 operations the windows take up to 17% of the bytes off the greedy
+    scripts, in 12 to 34 seconds (81 for the fewest varops); on small programs they come within 7% of the search
+    (120 bytes against 112, the greedy 135). Open there: the weight of the spend as the objective (item 14);
+    values parked on the altstack; a copy and a later drop instead of a deep `OP_ROLL` where that costs fewer
+    varops; branches and `raw` lines in long code; windows that let the stacks at their ends change;
+    `--start code.hex --improve` for a script given. Every user cut their script at each branch and joined the pieces with raw
     opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
     the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
     branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`
@@ -223,9 +225,8 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     `1717658988`, an `OP_TX` selector as `3316039876608`.
 
 Also open: `gsr anchor` as a step of `gsr build` (the check does not follow `OP_DEPTH`), and
-`gsr optimize script.hex` for the passes that take a script. Small: the limits of a piece (128 operations, 250
-values) are checked only after the search, which took 2:40 minutes to refuse 300 inputs, and the errors for
-code at the top level have no line; `OP_SIZE` keeps its operand, and the error for not naming it again does not
+`gsr optimize script.hex` for the passes that take a script. Small: the errors for code at the top level have
+no line; `OP_SIZE` keeps its operand, and the error for not naming it again does not
 say so; the summary has `"tried": null` when the plain schedule wins; `gsr schedule` has no `--program`, which
 one user looked for; a listing with the code of each operation beside it, for review; a writer for listings
 as a library, so that a project does not format them by hand.
@@ -381,4 +382,6 @@ as a library, so that a project does not format them by hand.
 - `gsr asm`: the script of instructions written as text. Decimal numbers of any size.
 - `gsr schedule` for programs of any length: a greedy scheduler above the limits of the search, `--greedy` for any
   program (`docs/stack-scheduling.md`).
+- The greedy script of a long program improved window by window with the search, by `gsr schedule` and by
+  `gsr build` for a piece above 128 operations or 250 values (`docs/stack-scheduling.md`).
 - `gsr check` fails a script without instructions.

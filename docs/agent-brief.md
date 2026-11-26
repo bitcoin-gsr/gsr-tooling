@@ -86,7 +86,8 @@ name the source line and exit non-zero.
   leaves; the tool keeps it as written, in place, with the operands on top in the order named. The check trusts
   the declaration, so keep such lines few and small. `PICK` and `ROLL` with a computed index need a bound right before (`1 AND`, `<c> MIN`, `<c> MOD`, a
   comparison). `TX` needs its 6-byte selector pushed right before it.
-- At most 128 operations between two loops or branches.
+- Up to 128 operations between two loops or branches are searched whole; longer code is scheduled greedily and
+  then searched window by window.
 - Lengths are not what you may expect from Bitcoin script. Arithmetic leaves the shortest encoding (0 is empty,
   a product has no zero bytes at its end); `AND`, `OR`, `XOR`, `INVERT` and `RSHIFT` keep the length of their
   operand; `LSHIFT` always adds bytes; `EQUAL` compares bytes, the numeric comparisons compare numbers of any

@@ -7,7 +7,8 @@ What it writes is checked by running it on the named inputs (`Program::verify`),
 The scheduler keeps the grouping of concatenations as written; only the check knows that it does not matter.
 
 It schedules straight-line code, without loops or branches; the check also takes branches. A program of more
-than 128 operations or 250 values goes to a [greedy scheduler](#programs-of-any-length) instead of the search.
+than 128 operations or 250 values goes to a [greedy scheduler](#programs-of-any-length), whose script the search
+then improves window by window.
 [`gsr build`](build.md) adds constants, functions, branches and loops on top and builds a whole leaf from one
 source. The objective is the fewest bytes, or with `--cost varops` the fewest [varops](#varops) for the copies and
 moves. Every program is also read for the [sizes](#sizes) of its values, which finds opcodes that cannot pass.
@@ -111,8 +112,8 @@ not checked.
 
 `gsr schedule` returns only scripts that pass. `gsr schedule --verify script.hex program` checks any script, for
 example one written by hand, against a program. A script with macros is unrolled first, and a program that is
-only verified may be of any size (the search takes at most 128 operations and 250 values, the greedy scheduler
-any number). So a whole script
+only verified may be of any size, as may one that is scheduled (the search takes at most 128 operations and
+250 values whole, and a larger program a window at a time). So a whole script
 can be checked against a generated program that writes its loops out, whatever macros the script uses for
 them.
 
@@ -248,10 +249,11 @@ stack layout before and after each repetition, so that the repetitions are ident
 
 ## Programs of any length
 
-A program of more than 128 operations or 250 values is scheduled by a greedy scheduler (`schedule_greedy`),
-which takes any length in about linear time: 100,000 operations in under a second, the check of the result
-included. `gsr schedule --greedy` uses it for a smaller program too, to compare it with the search. The summary
-has the same fields; `tried` is empty.
+A program of more than 128 operations or 250 values is scheduled in two steps: a greedy scheduler
+(`schedule_greedy`) takes any length in about linear time, 100,000 operations in under a second, and the search
+then improves its script [window by window](#windows). `gsr schedule --greedy` runs the first step alone, for a
+program of any size, to compare it with the search. The summary has the same fields; `tried` is empty, and
+`--beam` is not used: the windows have a beam of their own.
 
 - **Trees.** An operation whose one result is read once, by one operation, and is no output runs right before
   that operation, so that its result lands where the operand goes (the treegraphs of Park et al., 2011). Every
@@ -296,10 +298,45 @@ except on the rounds (0.3%). The rounds are where it is weakest: the search find
 the greedy 58 and the plain schedule 59, as the search keeps the key and the last value where `2OVER` and
 `3DUP` reach them.
 
-Not done: an improvement window by window with the search, from the greedy result; the weight of the spend as the
+### Windows
+
+The greedy script is cut into windows of 12 operations that run once. Each window is a program of its own, with
+the stacks it starts and ends with fixed as far down as its moves reach (its frame); the items below are left out.
+Its inputs are the frame on entry, its outputs the frame on exit, its operations the ones it runs and a push of
+each value it may push again; a value of the frame that it does not read is both an input and an output. The
+search schedules it with a beam of 30, bounded by what the greedy moves cost, and a cheaper result takes their
+place: by the cost asked for, and of two that cost as much, by the other. Each result is checked by running its
+moves on the frame: every operation runs once, and the frame ends as the greedy moves leave it. A window that the
+search does not take (more than 128 operations, 250 values or 48 items in its frame) is halved, down to 4
+operations. As every window ends where it did, all are searched at once, on as many threads as there are
+processors. A second pass with the cuts six operations later improves on the first's boundaries. The whole script
+is checked with `Program::verify`; if it failed, which would be an error, the greedy script would be returned.
+`gsr build` schedules a piece of that size the same way.
+
+On the thirteen small programs above, scheduled this way as if they were long, the scripts take 120 bytes,
+against the greedy's 135 and the search's 112. On generated programs, by bytes, and the seconds of the windows
+(on 14 threads):
+
+| Program | Operations | Greedy | Windows | Seconds | Varops, greedy | Varops, windows |
+|---|---|---|---|---|---|---|
+| A Merkle path | 100,000 | 300,001 | 250,000 | 12 | 108,475,300 | 57,350,023 |
+| Rounds | 99,999 | 366,654 | 316,661 | 34 | 301,779,912 | 255,018,506 |
+| One value read by 40,000 operations | 120,000 | 282,398 | 282,398 | 12 | 46,409,322 | 46,409,322 |
+| The three in one program | 100,001 | 308,994 | 286,784 | 30 | 165,525,037 | 139,672,244 |
+
+The windows take 7% to 17% of the bytes off the greedy scripts and 15% to 47% of the varops, except on the
+fan-out, where they find nothing better. At 1,000 and 10,000 operations the
+ratios are the same; 1,000 operations take under half a second, 10,000 under four. For `--cost varops` the search
+in each window runs by bytes too, and takes twice as long: 81 seconds for the 100,000 operations of the rounds.
+Of windows of 8 to 40 operations and beams of 10 to 100, 12 operations and 30 found the most for their time: in a
+window of 16 or more, the search at that beam often finds nothing better than the greedy moves (on the rounds of
+1,000 operations: 3,161 bytes at 12, 3,642 at 16, 3,645 at 24). The second pass gains most on the Merkle path,
+whose levels of 4 operations the first pass's cuts split badly: 2,584 bytes after one pass at 1,000 operations,
+2,500 after two.
+
+Not done: windows whose stacks at the ends may change; the weight of the spend as the
 objective; values parked on the altstack; a copy and a later drop instead of a deep move where that costs fewer
-varops; branches and `raw` lines in a large program (`gsr build` schedules the code around them in pieces the
-search takes).
+varops; branches and `raw` lines in a large program (`gsr build` schedules the code around them in pieces).
 
 ## Varops
 

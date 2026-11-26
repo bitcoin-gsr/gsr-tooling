@@ -1,6 +1,6 @@
 //! `gsr::build` on small leaves.
 
-use gsr::{build, disasm, expand_source, info, Block, Options, Program, Spend};
+use gsr::{build, disasm, expand_source, info, Block, Cost, Options, Program, Spend};
 
 /// A Merkle path of eight levels to a root that the leaf commits to.
 const MERKLE: &str = "
@@ -698,4 +698,19 @@ fn follows_sizes() {
         "line 13: 11x is not a size: bytes are `32`, `16..32` or `..32`, a number below a bound is `<256` or `<2^64`"
     );
     assert_eq!(wrong("leaf:116", "leaf:"), "line 13: leaf:: a size follows its name, as in `leaf:116`");
+}
+
+/// A piece of more than 128 operations is scheduled as `gsr schedule` schedules a program of that size: the greedy
+/// script, searched window by window, for either cost.
+#[test]
+fn builds_a_piece_above_the_limits_of_the_search() {
+    let mut source = String::from("in g acc\nout acc g\n");
+    for i in 0..70 {
+        source += &format!("c = g {} : CAT SHA256\nacc = acc c : XOR\n", 1 + i * 37);
+    }
+    for cost in [Cost::Bytes, Cost::Varops] {
+        let built = build(&source, &Options { cost, ..options(&[], true) }).unwrap();
+        assert!(built.operations >= 140, "{}", built.operations);
+        assert!(built.script.len() < built.plain.len(), "{cost:?}: {} {}", built.script.len(), built.plain.len());
+    }
 }

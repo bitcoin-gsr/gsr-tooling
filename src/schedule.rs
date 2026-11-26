@@ -12,7 +12,8 @@
 //! order they are due in: on top what the next operation takes, at the bottom the outputs. The search is not
 //! exhaustive: a wider beam can find a shorter script, and a program of more than about fifteen operations comes
 //! out a few bytes shorter when it is scheduled in pieces with the stacks between them fixed. A program above the
-//! limits of the search is scheduled by [`schedule_greedy`](crate::schedule_greedy) (`src/greedy.rs`).
+//! limits of the search is scheduled by [`schedule_greedy`](crate::schedule_greedy) (`src/greedy.rs`), and the
+//! result searched window by window (`src/window.rs`).
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -106,27 +107,47 @@ pub struct Program {
     operations: usize,
     /// Why the program can be verified but not scheduled: it has branches or raw instructions.
     unschedulable: Option<String>,
-    /// Why the search does not take the program, if it is too large for it.
-    too_large: Option<String>,
     /// The values and operations with indices of any size, for any program that can be scheduled.
     pub(crate) wide: Option<Box<Wide>>,
-    /// The term of each value; stacks and operations hold indices into it. Empty where the program is too large
-    /// for the search.
-    values: Vec<TermId>,
-    input: (Vec<u8>, Vec<u8>),
-    output: (Vec<u8>, Vec<u8>),
-    lines: Vec<Line>,
+    /// The same with the indices of the search, for a program within its limits.
+    pub(crate) compact: Option<Box<Compact>>,
     applications: BTreeSet<Application>,
-    /// Per value: whether a repeatable operation gives it.
-    repeatable: Vec<bool>,
     /// The raw instructions of the program.
     blocks: Vec<Block>,
     /// Every name with the size of its value, in words.
     sizes: Vec<(String, String)>,
     /// The sizes declared for inputs that no rule of the program establishes, as written.
     given: Vec<String>,
+}
+
+/// A program as the search takes it: values as `u8` indices, at most 128 operations and 250 values, and nothing
+/// of the text. A whole program has one, and so has a window of a longer one.
+#[derive(Clone)]
+pub(crate) struct Compact {
+    pub(crate) input: (Vec<u8>, Vec<u8>),
+    pub(crate) output: (Vec<u8>, Vec<u8>),
+    pub(crate) lines: Vec<Line>,
+    /// Per value: whether a repeatable operation gives it.
+    pub(crate) repeatable: Vec<bool>,
     /// Per value: the bytes of the 64-bit words that hold it, at most, for its varops.
-    spans: Vec<u64>,
+    pub(crate) spans: Vec<u64>,
+}
+
+impl Compact {
+    /// The program with the indices of the search, if it is within its limits.
+    pub(crate) fn of(wide: &Wide) -> Option<Compact> {
+        if wide.lines.len() > MAX_LINES || wide.repeatable.len() > MAX_VALUES {
+            return None;
+        }
+        let narrow = |items: &[u32]| items.iter().map(|&v| v as u8).collect::<Vec<u8>>();
+        Some(Compact {
+            input: (narrow(&wide.input.0), narrow(&wide.input.1)),
+            output: (narrow(&wide.output.0), narrow(&wide.output.1)),
+            lines: wide.lines.iter().map(Line::narrow).collect(),
+            repeatable: wide.repeatable.clone(),
+            spans: wide.spans.clone(),
+        })
+    }
 }
 
 /// An operation, with values as indices: `u8` for the search, `u32` for the [`Wide`] form.
@@ -136,7 +157,7 @@ pub(crate) struct Line<I = u8> {
     /// What the search counts for it in varops: 300 for each instruction, and for one that runs wherever its
     /// value is wanted the writing of that value.
     pub(crate) varops: u64,
-    instructions: u64,
+    pub(crate) instructions: u64,
     pub(crate) operands: Vec<I>,
     pub(crate) results: Vec<I>,
     /// The orders (bottom to top) of the operands that give the same results, the written one first.
@@ -159,6 +180,21 @@ impl Line<u32> {
             results: narrow(&self.results),
             arrangements: self.arrangements.iter().map(|a| narrow(a)).collect(),
             consumes: self.consumes.iter().map(|&(v, k)| (v as u8, k as u8)).collect(),
+            repeatable: self.repeatable,
+        }
+    }
+
+    /// The line with each value `v` as `to(v)`.
+    pub(crate) fn renumber(&self, to: impl Fn(u32) -> u32) -> Line<u32> {
+        let renumber = |items: &[u32]| items.iter().map(|&v| to(v)).collect::<Vec<u32>>();
+        Line {
+            code: self.code.clone(),
+            varops: self.varops,
+            instructions: self.instructions,
+            operands: renumber(&self.operands),
+            results: renumber(&self.results),
+            arrangements: self.arrangements.iter().map(|a| renumber(a)).collect(),
+            consumes: self.consumes.iter().map(|&(v, k)| (to(v), k)).collect(),
             repeatable: self.repeatable,
         }
     }
@@ -210,11 +246,11 @@ impl Program {
         self.wide.as_deref().ok_or_else(|| self.unschedulable.clone().unwrap_or_default())
     }
 
-    /// Whether the search of [`schedule`] takes the program: at most 128 operations and 250 values, without
-    /// branches and raw instructions. [`schedule_greedy`](crate::schedule_greedy) takes any program without
-    /// branches and raw instructions.
+    /// Whether the search of [`schedule`] takes the program whole: at most 128 operations and 250 values, without
+    /// branches and raw instructions. [`schedule`] and [`schedule_greedy`](crate::schedule_greedy) take any program
+    /// without branches and raw instructions.
     pub fn searchable(&self) -> bool {
-        self.unschedulable.is_none() && self.too_large.is_none()
+        self.compact.is_some()
     }
 
     /// Every name with the size of its value in words (`32 bytes`, `a number below 256`), in the order the
@@ -714,18 +750,12 @@ impl Parser {
             after: output.clone(),
             operations: self.lines.len(),
             unschedulable: None,
-            too_large: None,
             wide: None,
-            values: Vec::new(),
-            input: Default::default(),
-            output: Default::default(),
-            lines: Vec::new(),
+            compact: None,
             applications: settle(self.applications),
-            repeatable: Vec::new(),
             blocks: self.blocks.clone(),
             sizes: Vec::new(),
             given: Vec::new(),
-            spans: Vec::new(),
         };
         // the sizes: no opcode that cannot pass, and every value of the size declared for it
         for (name, size) in std::mem::take(&mut self.declared_out) {
@@ -780,37 +810,21 @@ impl Parser {
             program.unschedulable = Some(why.into());
             return Ok(program);
         }
-        let (values, wide) = wide(&self.lines, &input, &output, &of);
-        // the search holds values and operations in bytes and bits
-        if self.lines.len() > MAX_LINES || values.len() > MAX_VALUES {
-            program.too_large = Some(format!(
-                "{} operations and {} values: the search takes at most {MAX_LINES} operations and {MAX_VALUES} \
-                 values; `schedule_greedy` takes any number",
-                self.lines.len(),
-                values.len()
-            ));
-            program.wide = Some(Box::new(wide));
-            return Ok(program);
-        }
-        let narrow = |items: &[u32]| items.iter().map(|&v| v as u8).collect::<Vec<u8>>();
-        program.input = (narrow(&wide.input.0), narrow(&wide.input.1));
-        program.output = (narrow(&wide.output.0), narrow(&wide.output.1));
-        program.lines = wide.lines.iter().map(Line::narrow).collect();
-        (program.repeatable, program.spans) = (wide.repeatable.clone(), wide.spans.clone());
-        program.values = values;
+        let wide = wide(&self.lines, &input, &output, &of);
+        program.compact = Compact::of(&wide).map(Box::new);
         program.wide = Some(Box::new(wide));
         Ok(program)
     }
 }
 
-/// The terms of the values, in the order they are first named (inputs, operations, outputs), and the program with
-/// them as indices. `of` has the size of every term.
+/// The program with values as indices, in the order they are first named (inputs, operations, outputs). `of` has
+/// the size of every term.
 fn wide(
     parsed: &[Parsed],
     input: &(Vec<TermId>, Vec<TermId>),
     output: &(Vec<TermId>, Vec<TermId>),
     of: &[Size],
-) -> (Vec<TermId>, Wide) {
+) -> Wide {
     let mut values: Vec<TermId> = Vec::new();
     let mut known: HashMap<TermId, u32> = HashMap::new();
     let mut index = |terms: &[TermId]| {
@@ -857,7 +871,7 @@ fn wide(
     for line in lines.iter_mut().filter(|l| l.repeatable) {
         line.varops = BASE + write(spans[line.results[0] as usize]);
     }
-    (values, Wide { input, output, lines, repeatable, spans })
+    Wide { input, output, lines, repeatable, spans }
 }
 
 pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
@@ -876,9 +890,11 @@ pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
 }
 
 /// Finds stack code for `program`, trying each beam width in `beams` with each of two rankings (in parallel) and
-/// keeping the smallest result, the first on a tie. Fails if the program is too large for the search (128
-/// operations, 250 values: [`schedule_greedy`](crate::schedule_greedy) takes those), or if the result does not
-/// pass [`Program::verify`], which would be an error of this function.
+/// keeping the smallest result, the first on a tie. A program above the limits of the search (128 operations, 250
+/// values) is scheduled by [`schedule_greedy`](crate::schedule_greedy) and then searched window by window, a few
+/// operations at a time with a beam of its own: `beams` is not used and `tried` is empty. Fails for a program with
+/// branches or raw instructions, or if the result does not pass [`Program::verify`], which would be an error of
+/// this function.
 pub fn schedule(program: &Program, beams: &[usize]) -> Result<Scheduled, String> {
     schedule_for(program, beams, Cost::Bytes)
 }
@@ -898,27 +914,30 @@ pub(crate) fn schedule_charged(
     cost: Cost,
     substituted: u64,
 ) -> Result<(Scheduled, u64), String> {
-    if let Some(why) = program.unschedulable.as_ref().or(program.too_large.as_ref()) {
+    if let Some(why) = &program.unschedulable {
         return Err(why.clone());
     }
-    let plain = program.plain();
-    let plain_bytes = program.code(&plain).len();
-    program.verify(&program.code(&plain)).map_err(|e| format!("internal error, the plain schedule is wrong: {e}"))?;
-    let (start, target) = (program.start(), program.target());
+    let Some(compact) = program.compact.as_deref() else {
+        return crate::window::schedule_long(program, cost, substituted);
+    };
+    let plain = compact.plain();
+    let plain_bytes = compact.code(&plain).len();
+    program.verify(&compact.code(&plain)).map_err(|e| format!("internal error, the plain schedule is wrong: {e}"))?;
+    let (start, target) = (compact.start(), compact.target());
     // (objective, the other) of a schedule
     let measure = |moves: &[Move]| {
-        let (bytes, varops) = (program.code(moves).len() as u64, program.varops(moves, substituted));
+        let (bytes, varops) = (compact.code(moves).len() as u64, compact.varops(moves, substituted));
         match cost {
             Cost::Bytes => (bytes, varops),
             Cost::Varops => (varops, bytes),
         }
     };
     // what the search counts besides the moves: each operation, once
-    let once = program.lines.iter().filter(|l| !l.repeatable);
+    let once = compact.lines.iter().filter(|l| !l.repeatable);
     let operations: u64 = once.map(|l| l.varops + substituted * l.instructions).sum();
     let limit = |searched: Cost| match searched {
         Cost::Bytes => plain_bytes as u64,
-        Cost::Varops => program.varops(&plain, substituted) + operations,
+        Cost::Varops => compact.varops(&plain, substituted) + operations,
     };
     // for the fewest varops, the searches by bytes too: at a narrow beam they often find fewer varops, as the
     // search by varops keeps a beam for every 300 varops and not for every byte
@@ -931,7 +950,7 @@ pub(crate) fn schedule_charged(
             .iter()
             .map(|&(beam, weights, searched)| {
                 s.spawn(move || {
-                    let moves = program.search(start, target, beam, weights, searched, substituted, limit(searched));
+                    let moves = compact.search(start, target, beam, weights, searched, substituted, limit(searched));
                     let moves = moves.unwrap_or_else(|| plain.clone());
                     (measure(&moves), moves)
                 })
@@ -940,15 +959,15 @@ pub(crate) fn schedule_charged(
         handles.into_iter().map(|h| h.join().expect("search thread panicked")).collect()
     });
     let size = |beam: usize| {
-        let found = configs.iter().zip(&found).filter(|(c, _)| c.0 == beam).map(|(_, f)| program.code(&f.1).len());
+        let found = configs.iter().zip(&found).filter(|(c, _)| c.0 == beam).map(|(_, f)| compact.code(&f.1).len());
         found.min().filter(|&n| n < plain_bytes)
     };
     let tried = beams.iter().map(|&b| (b, size(b))).collect();
     let best = found.into_iter().reduce(|best, f| if f.0 < best.0 { f } else { best });
     let moves = best.map_or(plain, |b| b.1);
-    let (script, varops) = (program.code(&moves), program.varops(&moves, 0));
+    let (script, varops) = (compact.code(&moves), compact.varops(&moves, 0));
     program.verify(&script).map_err(|e| format!("internal error, the schedule is wrong: {e}"))?;
-    Ok((Scheduled { script, plain_bytes, tried, varops }, program.varops(&moves, substituted)))
+    Ok((Scheduled { script, plain_bytes, tried, varops }, compact.varops(&moves, substituted)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1108,7 +1127,7 @@ pub(crate) fn move_bytes(mv: Move) -> usize {
     }
 }
 
-impl Program {
+impl Compact {
     fn start(&self) -> State {
         State { stack: self.input.0.clone(), alt: self.input.1.clone(), done: 0 }
     }
@@ -1118,7 +1137,7 @@ impl Program {
         let once = self.lines.iter().enumerate().filter(|(_, l)| !l.repeatable);
         let done = once.fold(0, |mask, (i, _)| mask | 1 << i);
         let state = State { stack: self.output.0.clone(), alt: self.output.1.clone(), done };
-        let values = 0..self.values.len() as u8;
+        let values = 0..self.repeatable.len() as u8;
         Target {
             place: values.clone().map(|v| state.stack.iter().rposition(|&o| o == v).map(|p| p as u8)).collect(),
             alt: values.clone().map(|v| state.alt.contains(&v)).collect(),
@@ -1134,7 +1153,7 @@ impl Program {
     }
 
     fn counts(&self, st: &State, target: &Target) -> Counts {
-        let n = self.values.len();
+        let n = self.repeatable.len();
         let (mut copies, mut want, mut held) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
         for &v in st.stack.iter().chain(&st.alt) {
             copies[v as usize] += 1;
@@ -1166,7 +1185,7 @@ impl Program {
             h += UNIT * (line.code.len() as u32) * c.want[v].saturating_sub(c.copies[v]) as u32;
         }
         // half a byte per copy to make or to drop
-        for v in 0..self.values.len() {
+        for v in 0..self.repeatable.len() {
             let (copies, want) = (c.copies[v] as u32, c.want[v] as u32);
             if want > copies.max(1) && !self.repeatable[v] {
                 h += UNIT / 2 * (want - copies.max(1));
@@ -1182,7 +1201,7 @@ impl Program {
         }
         // when each item is due: at the first operation still to run that takes it, else at its place among the
         // outputs, the top one first
-        let mut due = vec![u32::MAX; self.values.len()];
+        let mut due = vec![u32::MAX; self.repeatable.len()];
         for (i, line) in self.pending(st, target) {
             for &v in &line.operands {
                 due[v as usize] = due[v as usize].min(i as u32);
@@ -1319,6 +1338,35 @@ impl Program {
             }
         }
         total
+    }
+
+    /// Moves for the program that cost less than `moves` by `cost`, the objective first and then the other, if
+    /// the search finds them at `beam`.
+    pub(crate) fn improve(&self, moves: &[Move], beam: usize, cost: Cost, substituted: u64) -> Option<Vec<Move>> {
+        let measure = |moves: &[Move]| {
+            let (bytes, varops) = (self.code(moves).len() as u64, self.varops(moves, substituted));
+            match cost {
+                Cost::Bytes => (bytes, varops),
+                Cost::Varops => (varops, bytes),
+            }
+        };
+        let had = measure(moves);
+        // what the search counts besides the moves: each operation, once; and one more, for a script as costly
+        // that is cheaper by the other measure
+        let once = self.lines.iter().filter(|l| !l.repeatable);
+        let operations: u64 = once.map(|l| l.varops + substituted * l.instructions).sum();
+        let limit = |searched: Cost| match searched {
+            Cost::Bytes => self.code(moves).len() as u64 + 1,
+            Cost::Varops => self.varops(moves, substituted) + operations + 1,
+        };
+        let (start, target) = (self.start(), self.target());
+        // for the fewest varops, the searches by bytes too, and by varops with the second ranking only: the first
+        // found nothing more on generated programs, in half of the time
+        let by_varops = (cost == Cost::Varops).then_some((RANKINGS[1], Cost::Varops));
+        let configs = by_varops.into_iter().chain(RANKINGS.iter().map(|&w| (w, Cost::Bytes)));
+        let found = configs.filter_map(|(w, c)| self.search(&start, &target, beam, w, c, substituted, limit(c)));
+        let cheaper = found.map(|m| (measure(&m), m)).filter(|f| f.0 < had);
+        cheaper.min_by_key(|f| f.0).map(|f| f.1)
     }
 
     /// The moves of the cheapest script found from `start` to the target that costs less than `limit`, keeping
@@ -1481,7 +1529,7 @@ impl Program {
         }
     }
 
-    fn code(&self, moves: &[Move]) -> Vec<u8> {
+    pub(crate) fn code(&self, moves: &[Move]) -> Vec<u8> {
         emit(moves, |i| &self.lines[i as usize].code)
     }
 }
@@ -1526,8 +1574,9 @@ mod tests {
     ];
 
     fn witness(program: &Program) -> Vec<Vec<u8>> {
-        let bytes = |v: &u8| program.spans[*v as usize] as usize;
-        program.input.0.iter().map(|v| vec![0x5a; bytes(v)]).collect()
+        let compact = program.compact.as_deref().unwrap();
+        let bytes = |v: &u8| compact.spans[*v as usize] as usize;
+        compact.input.0.iter().map(|v| vec![0x5a; bytes(v)]).collect()
     }
 
     /// Of the two costs, each schedule is the better at its own.
@@ -1537,9 +1586,10 @@ mod tests {
             let program = Program::parse(text).unwrap();
             let bytes = schedule_for(&program, &DEFAULT_BEAMS, Cost::Bytes).unwrap();
             let varops = schedule_for(&program, &DEFAULT_BEAMS, Cost::Varops).unwrap();
-            let plain = program.plain();
+            let compact = program.compact.as_deref().unwrap();
+            let plain = compact.plain();
             assert!(bytes.script.len() <= varops.script.len() && varops.varops <= bytes.varops, "{text}");
-            assert!(varops.varops <= program.varops(&plain, 0), "{text}");
+            assert!(varops.varops <= compact.varops(&plain, 0), "{text}");
             assert_eq!(schedule(&program, &DEFAULT_BEAMS).unwrap(), bytes);
         }
     }
@@ -1553,9 +1603,10 @@ mod tests {
         for text in SIZED {
             let program = Program::parse(text).unwrap();
             let stack = witness(&program);
-            let plain = program.plain();
+            let compact = program.compact.as_deref().unwrap();
+            let plain = compact.plain();
             let schedules = [
-                (program.code(&plain), program.varops(&plain, 0)),
+                (compact.code(&plain), compact.varops(&plain, 0)),
                 schedule_for(&program, &DEFAULT_BEAMS, Cost::Bytes).map(|s| (s.script, s.varops)).unwrap(),
                 schedule_for(&program, &DEFAULT_BEAMS, Cost::Varops).map(|s| (s.script, s.varops)).unwrap(),
             ];

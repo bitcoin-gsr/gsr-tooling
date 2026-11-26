@@ -149,7 +149,7 @@ fn refuses_what_it_cannot_schedule() {
 
 #[test]
 fn verifies_whole_scripts() {
-    // a chain of 200 steps is too long to schedule, but not to verify
+    // a chain of 200 steps, above the limits of the search
     let mut text = String::from("in prefix n0\nout prefix n200\n");
     let mut code = Vec::new();
     for i in 0..200 {
@@ -158,7 +158,9 @@ fn verifies_whole_scripts() {
     }
     let program = Program::parse(&text).unwrap();
     assert_eq!(program.operations(), 400);
-    assert!(schedule(&program, &[50]).unwrap_err().contains("400 operations and 402 values"));
+    let found = schedule(&program, &[50]).unwrap();
+    program.verify(&found.script).unwrap();
+    assert!(found.script.len() <= found.plain_bytes && found.tried.is_empty());
     program.verify(&code).unwrap();
     // with the step as a macro, which is unrolled
     let (compressed, _) = gsr::compress(&code, 0).unwrap();

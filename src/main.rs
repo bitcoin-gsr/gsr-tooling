@@ -147,7 +147,7 @@ enum Command {
     /// copies and moves between them, and checks the result by running it on the named inputs. Writes the script,
     /// and a JSON summary to stderr. With --verify, checks a script against the program instead. With --trace,
     /// writes the script as a listing with the named stack after every instruction. A program of more than 128
-    /// operations or 250 values is scheduled by the greedy scheduler instead of the search.
+    /// operations or 250 values is scheduled by the greedy scheduler, and the result searched window by window.
     Schedule {
         /// The program (default: stdin)
         input: Option<PathBuf>,
@@ -157,7 +157,8 @@ enum Command {
         /// Write the instructions as text instead of hex
         #[arg(long)]
         asm: bool,
-        /// States kept per script size; give several to try each (default: 300, 1000 and 3000)
+        /// States kept per script size; give several to try each (default: 300, 1000 and 3000). Not used above
+        /// the limits of the search, where each window is searched with a beam of 30
         #[arg(long, value_name = "N", value_delimiter = ',')]
         beam: Vec<usize>,
         /// What to make small: the bytes (varops break ties), or the varops of the copies, moves and pushes
@@ -173,7 +174,8 @@ enum Command {
         /// Write every named value with its size (`32 bytes`, `a number below 256`), instead of searching
         #[arg(long, conflicts_with_all = ["asm", "trace", "verify"])]
         sizes: bool,
-        /// Schedule with the greedy scheduler, as a program above the limits of the search is, instead of searching
+        /// Schedule with the greedy scheduler only, without the search: a program above the limits of the search
+        /// otherwise has the greedy result searched window by window
         #[arg(long, conflicts_with = "beam")]
         greedy: bool,
     },
@@ -589,7 +591,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             let t0 = Instant::now();
-            let found = match greedy || !program.searchable() {
+            let found = match greedy {
                 true => schedule_greedy(&program, cost.into())?,
                 false => schedule_for(&program, if beam.is_empty() { &DEFAULT_BEAMS } else { &beam }, cost.into())?,
             };

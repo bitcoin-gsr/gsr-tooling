@@ -59,6 +59,7 @@ mod evalscript;
 mod suffix;
 mod symbolic;
 mod weight;
+mod window;
 
 use std::fmt;
 

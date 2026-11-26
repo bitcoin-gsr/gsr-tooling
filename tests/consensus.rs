@@ -16,7 +16,9 @@ use std::collections::HashMap;
 
 use evalscript::{each, Core, Random};
 use gsr::opcodes::Opcode;
-use gsr::{assemble, build, compress_for, info, schedule, schedule_greedy, Cost, Options, Program, Spend};
+use gsr::{
+    assemble, build, compress_for, info, schedule, schedule_for, schedule_greedy, Cost, Options, Program, Spend,
+};
 
 const OP_IF: u8 = 0x63;
 const OP_ELSE: u8 = 0x67;
@@ -652,6 +654,29 @@ fn greedy_scripts_compute_long_programs() {
             let varops = [&plain, &found[1]].map(|script| core.varops(script, &items).expect("it runs"));
             assert!(varops[1] <= varops[0], "{varops:?}");
         }
+    }
+}
+
+/// Searched window by window, the scripts for a generated program of about 1,000 operations compute it on Bitcoin
+/// Core: they leave what the operations run as written leave, and they and the greedy scripts are charged varops
+/// that differ by as many as are priced.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn windowed_scripts_compute_long_programs() {
+    let core = Core::new();
+    let text = generated::verifier(1000);
+    let program = Program::parse(&text).unwrap();
+    let plain = last_use(&text);
+    let mut random = Random::new(7);
+    let items = inputs(&text, &mut random);
+    let wanted = core.run(&plain, &items).expect("the plain script runs");
+    for cost in [Cost::Bytes, Cost::Varops] {
+        let (greedy, windows) = (schedule_greedy(&program, cost).unwrap(), schedule_for(&program, &[], cost).unwrap());
+        assert_ne!(greedy.script, windows.script, "{cost:?}");
+        assert_eq!(core.run(&windows.script, &items).as_ref(), Ok(&wanted), "{cost:?}");
+        let charged = |script: &[u8]| core.varops(script, &items).expect("it runs") as i64;
+        let priced = windows.varops as i64 - greedy.varops as i64;
+        assert_eq!(charged(&windows.script) - charged(&greedy.script), priced, "{cost:?}");
     }
 }
 

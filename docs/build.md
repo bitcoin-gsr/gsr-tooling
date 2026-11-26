@@ -220,9 +220,10 @@ Not checked:
   not of two. A loop over an array does not name its number.
 - An expression is of constants: there is none of the values of the stack (`left - (ain - aout)` is still
   `left ain aout : SUB SUB`). `--param` takes a value, not an expression, and a size (`name:size`) a constant.
-- The code between two loops or branches is one program for the scheduler: at most 128 operations and 250
-  values. The scheduler does not look across them: the layouts around a loop or a branch are chosen with the
-  code next to it, not with all of the leaf.
+- The code between two loops or branches is one program for the scheduler. Above 128 operations or 250 values
+  the search does not take it whole: it is scheduled as `gsr schedule` schedules a program of that size, greedily
+  and then window by window. The scheduler does not look across loops and branches: the layouts around a loop
+  or a branch are chosen with the code next to it, not with all of the leaf.
 - The values a branch works on are moved to the top of the stack before it, also where reaching down from one
   side would be shorter.
 - `raw` instructions are found in the script by their bytes. If the code scheduled around them happens to hold
