@@ -177,6 +177,15 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     two (`OP_PICK`, about 2,850 and 300 for unrolling), and `--varops` lands 65 WU above a greedy inliner that
     scores the exact weight (17,784 against 17,719): asked for is a cost for the search (`--cost
     bytes|varops|weight` with the number of runs), priced by BIP 440 with the sizes of the items.
+    Done: `--cost varops` on `gsr schedule` and `gsr build` (`schedule_for`): the search prices every copy, move
+    and push as Bitcoin Core charges it, with the most bytes of each value (32 where nothing bounds it), and a
+    test compares the prices with the interpreter's charges; under `--cost bytes` ties go to fewer varops. In
+    `gsr build` every instruction counts 300 more, as macros substitute it. Copies and moves cost 5% and 7%
+    fewer varops on two Merkle levels (a byte and two more) and 2% on the theta step of Keccak-f (as many bytes);
+    the whole Keccak-f weighs 1,243 WU after `--varops` against 1,248 by bytes (by hand: 1,220), and builds in
+    twice the time. Open there: the layouts of loops compared by varops times rounds; the weight as the
+    objective, a byte against 10,000 varops where both bind; the number of runs of a piece for `gsr schedule`;
+    the search by varops is weaker at narrow beams (a layer every 300 varops), so both searches run.
 15. **A search that does not depend on how the source is written.** The same lines in another order give 71 or 73
     bytes: start from several orders. Try mirrored comparisons (`a b : LESSTHANOREQUAL` is `b a :
     GREATERTHANOREQUAL`). Point out waste the source makes visible: a constant pushed twice, the same `OP_TX` call

@@ -117,16 +117,19 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
 5. **Checks** it with `gsr check`. An error fails the build, and so does a script that does not take the witness
    items `in` names.
 
-The summary on stderr has the sizes, the witness items in order (`witness`) with the size of each
-(`witness_sizes`), the bytes of each stretch of code and the report of the check. `given` lists the sizes of `in`
-that no rule of the source establishes: the leaf relies on them, and nothing in it checks them. `unrolling_charge`
-is what the macros cost in varops (300 per unrolled instruction and reference, plus the write cost of the unrolled
-script): a spend that is limited by its varops and not by its bytes gets heavier through macros, as
-[macro-optimization.md](macro-optimization.md) works out. For such a spend, `--varops N` chooses the macros for
-its weight: `N` is what the script runs with for the witness of the spend, without macros (run the `--plain`
-script with Bitcoin Core's `bitcoin-util evalscript`), and `--weight W` the weight of the transaction without the
-script. The summary then has the `weight` the spend pays for. `--plain` writes the script before compression, and
-`--trace` lists it with the named stack after every instruction.
+The summary on stderr has the sizes, the witness items in order (`witness`) with the size of each (`witness_sizes`),
+the bytes of each stretch of code and the report of the check. `given` lists the sizes of `in` that no rule of the
+source establishes: the leaf relies on them, and nothing in it checks them. `unrolling_charge` is what the macros
+cost in varops (300 per unrolled instruction and reference, plus the write cost of the unrolled script): a spend
+that is limited by its varops and not by its bytes gets heavier through macros, as
+[macro-optimization.md](macro-optimization.md) works out. For such a spend, `--varops N` chooses the macros for its
+weight: `N` is what the script runs with for the witness of the spend, without macros (run the `--plain` script with
+Bitcoin Core's `bitcoin-util evalscript`), and `--weight W` the weight of the transaction without the script. The
+summary then has the `weight` the spend pays for. `--cost varops` schedules the code of each piece for the fewest
+varops of its copies and moves instead of the fewest bytes ([stack-scheduling.md](stack-scheduling.md#varops)), with
+300 more for each instruction, as the compression makes most of the code the body of a macro, which pays that for
+every instruction it substitutes; the layouts of loops are still compared by their bytes. `--plain` writes the
+script before compression, and `--trace` lists it with the named stack after every instruction.
 
 ### Loops
 

@@ -8,8 +8,8 @@ The scheduler keeps the grouping of concatenations as written; only the check kn
 
 It schedules straight-line code, without loops or branches; the check also takes branches.
 [`gsr build`](build.md) adds constants, functions, branches and loops on top and builds a whole leaf from one
-source. Bytes are the only objective; varops are not counted. Every program is also read for the
-[sizes](#sizes) of its values, which finds opcodes that cannot pass.
+source. The objective is the fewest bytes, or with `--cost varops` the fewest [varops](#varops) for the copies and
+moves. Every program is also read for the [sizes](#sizes) of its values, which finds opcodes that cannot pass.
 
 ## Programs
 
@@ -135,7 +135,8 @@ RSHIFT        parent pos2 | root
 
 The check does not cover:
 
-- the varops a spend pays, which depend on the schedule (`OP_ROLL` pays for the items it moves);
+- the varops a spend pays, which depend on the schedule (`OP_ROLL` pays for the items it moves): the search
+  [prices](#varops) them, the check does not;
 - the limits on the number of stack items and on their total size, which the copies count towards;
 - which instruction a failing input fails at;
 - what the opcodes do. A pass says that the script applies the program's opcodes to the same operands, whatever
@@ -220,7 +221,7 @@ one of `OP_DUP`, `OP_OVER`, `OP_2DUP`, `OP_3DUP`, `OP_2OVER`, `OP_TUCK`, `OP_SWA
 never copied beyond the uses it still has, never dropped while one is left, and its last copy is not consumed
 while another operation wants it.
 
-The states are visited by bytes spent, and of each size only the `beam` best are kept. A state ranks by
+The states are visited by bytes spent (or [varops](#varops)), and of each size only the `beam` best are kept. A state ranks by
 
 - the bytes of the operations still to run;
 - half a byte for each copy still to make or to drop, and for each item on the wrong stack;
@@ -229,7 +230,7 @@ The states are visited by bytes spent, and of each size only the `beam` best are
 - in one of the two rankings, a quarter byte for each pair of outputs in the wrong order.
 
 Each beam width (300, 1000 and 3000 by default) is searched with both rankings, in parallel, and the smallest
-script is kept. The schedule that runs the operations as written and fetches each operand with `OP_PICK` or
+script is kept, of two as small the one with fewer varops. The schedule that runs the operations as written and fetches each operand with `OP_PICK` or
 `OP_ROLL` is the fallback, so there is always a result; where it is the smallest, `tried` has `null` for every
 beam width and `bytes` equals `plain_bytes`. The result can depend on the order of the lines by a byte or two.
 
@@ -242,3 +243,22 @@ against 163 bytes piece by piece and 167 bytes by hand, and take half a minute.
 
 Bytes are the size before `gsr compress`. A piece that repeats should be scheduled once and reused, with the same
 stack layout before and after each repetition, so that the repetitions are identical and become one macro.
+
+## Varops
+
+A spend pays for the larger of its size and of its varops over 10,000 (BIP 440), and a script that its varops
+limit is lighter with fewer copies and moves, even where that takes more bytes. The search prices every move as
+Bitcoin Core charges it (`src/script/varops.h` of the gsr branch): 300 for each opcode; a copy (`OP_DUP`,
+`OP_OVER`, `OP_PICK`, the copy of `OP_TUCK`, each item of `OP_2DUP`, `OP_3DUP`, `OP_2OVER`) and a push write a
+value, 800 + 7 for each byte of the 64-bit words that hold it; a move of the top `k` items (`OP_SWAP`, `OP_ROT`,
+`OP_ROLL`, the altstack, `OP_NIP`) costs 200 + 23·k; `<d> OP_PICK` and `<d> OP_ROLL` also push and read the depth,
+1,522 more. So copying a 32-byte value with `OP_PICK` costs 2,846 varops and `OP_SWAP` 546. A value is priced at
+the most bytes its [size](#sizes) allows, and at 32 where nothing bounds its length: declare the sizes of the
+inputs (`in leaf:116`) for prices that hold. The operations themselves cost the same in every schedule and are
+not counted. `varops` in the summary is what the copies, moves and pushes cost; a test compares it with what Bitcoin
+Core's interpreter charges for the same scripts.
+
+`--cost varops` visits the states by varops spent instead of bytes, in steps of 300, and of two scripts that cost
+as much keeps the shorter; with the default `--cost bytes`, of two scripts as short it keeps the one with fewer
+varops. A script with fewer varops is often longer: `--cost varops` is for spends that their varops limit, and
+`gsr build --varops N` then also chooses the macros for the weight.

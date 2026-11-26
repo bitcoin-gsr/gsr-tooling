@@ -356,6 +356,11 @@ impl Size {
         (min <= MAX_ITEM as u64).then(|| self.meet(&Size::bytes(bytes(min), bytes(max))))?
     }
 
+    /// The most bytes a value of this size has, if anything bounds its length.
+    pub(crate) fn most_bytes(&self) -> Option<u32> {
+        (self.max < MAX_ITEM).then_some(self.max)
+    }
+
     /// Whether every value of this size has the size `declared`.
     pub(crate) fn within(&self, declared: &Size) -> bool {
         self.min >= declared.min

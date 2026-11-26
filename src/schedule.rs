@@ -36,6 +36,45 @@ const REPEAT_BYTES: usize = 2;
 /// a byte each: the rankings every beam width is searched with.
 const RANKINGS: [(u32, u32); 2] = [(5, 10), (0, 10)];
 
+/// What [`schedule_for`] makes small.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Cost {
+    /// The bytes of the script; of two that are as long, the one with fewer varops.
+    #[default]
+    Bytes,
+    /// The varops of the copies, moves and pushes (BIP 440, with the sizes of the values); of two that cost as
+    /// much, the shorter script. For a spend whose weight its varops set.
+    Varops,
+}
+
+// The BIP 440 prices of what the search chooses (`src/script/varops.h` of the gsr branch).
+/// Every opcode.
+const BASE: u64 = 300;
+/// The length a value is priced at when nothing bounds it.
+const UNSIZED_BYTES: u64 = 32;
+/// The span of a depth for `OP_PICK` and `OP_ROLL`: one word.
+const DEPTH_SPAN: u64 = 8;
+
+/// The bytes of the 64-bit words that hold a value of at most `bytes` bytes.
+fn span(bytes: Option<u32>) -> u64 {
+    bytes.map_or(UNSIZED_BYTES, u64::from).div_ceil(8) * 8
+}
+
+/// A value written to the stack: a push or a copy.
+fn write(span: u64) -> u64 {
+    800 + 7 * span
+}
+
+/// A number read from the stack.
+fn read(span: u64) -> u64 {
+    350 + 2 * span
+}
+
+/// The top `entries` items of a stack taken off and put back.
+fn shift(entries: u64) -> u64 {
+    200 + 23 * entries
+}
+
 /// Straight-line code over named values: the items on the stack and altstack before and after, and operations,
 /// each with the instructions it runs, the values it takes from the top of the stack and the values it leaves.
 ///
@@ -79,11 +118,17 @@ pub struct Program {
     sizes: Vec<(String, String)>,
     /// The sizes declared for inputs that no rule of the program establishes, as written.
     given: Vec<String>,
+    /// Per value: the bytes of the 64-bit words that hold it, at most, for its varops.
+    spans: Vec<u64>,
 }
 
 #[derive(Clone)]
 struct Line {
     code: Vec<u8>,
+    /// What the search counts for it in varops: 300 for each instruction, and for one that runs wherever its
+    /// value is wanted the writing of that value.
+    varops: u64,
+    instructions: u64,
     operands: Vec<u8>,
     results: Vec<u8>,
     /// The orders (bottom to top) of the operands that give the same results, the written one first.
@@ -103,6 +148,9 @@ pub struct Scheduled {
     pub plain_bytes: usize,
     /// Each beam width with the size it found, if any below `plain_bytes`.
     pub tried: Vec<(usize, Option<usize>)>,
+    /// The varops of the copies, moves and pushes the script runs, by BIP 440 with the most bytes of each value
+    /// (32 where nothing bounds its length). The other operations cost the same in every schedule.
+    pub varops: u64,
 }
 
 impl Scheduled {
@@ -641,6 +689,7 @@ impl Parser {
             blocks: self.blocks.clone(),
             sizes: Vec::new(),
             given: Vec::new(),
+            spans: Vec::new(),
         };
         // the sizes: no opcode that cannot pass, and every value of the size declared for it
         for (name, size) in std::mem::take(&mut self.declared_out) {
@@ -731,9 +780,14 @@ impl Parser {
                     consumes.push((v, (taken - left) as u8));
                 }
             }
+            let repeatable = operands.is_empty() && results.len() == 1 && code.len() <= REPEAT_BYTES;
+            // a repeatable one is priced below, as a push of its value
+            let instructions = decode(code).map_or(code.len(), |d| d.main.len()).max(1) as u64;
             lines.push(Line {
                 arrangements: orders.iter().map(|o| o.iter().map(|&i| operands[i]).collect()).collect(),
-                repeatable: operands.is_empty() && results.len() == 1 && code.len() <= REPEAT_BYTES,
+                repeatable,
+                varops: BASE * instructions,
+                instructions,
                 code: code.clone(),
                 consumes,
                 operands,
@@ -743,6 +797,10 @@ impl Parser {
         let output = (index(&output.0), index(&output.1));
         let repeatable = |v: u8| lines.iter().any(|l| l.repeatable && l.results[0] == v);
         program.repeatable = (0..values.len() as u8).map(repeatable).collect();
+        program.spans = values.iter().map(|&t| span(of[t as usize].most_bytes())).collect();
+        for line in lines.iter_mut().filter(|l| l.repeatable) {
+            line.varops = BASE + write(program.spans[line.results[0] as usize]);
+        }
         (program.values, program.input, program.output, program.lines) = (values, input, output, lines);
         Ok(program)
     }
@@ -767,6 +825,23 @@ pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
 /// keeping the smallest result, the first on a tie. Fails if the program is too large (128 operations, 250
 /// values), or if the result does not pass [`Program::verify`], which would be an error of this function.
 pub fn schedule(program: &Program, beams: &[usize]) -> Result<Scheduled, String> {
+    schedule_for(program, beams, Cost::Bytes)
+}
+
+/// [`schedule`] for the least `cost`: with [`Cost::Varops`], the script whose copies, moves and pushes cost the
+/// fewest varops, which may be longer.
+pub fn schedule_for(program: &Program, beams: &[usize], cost: Cost) -> Result<Scheduled, String> {
+    schedule_charged(program, beams, cost, 0)
+}
+
+/// [`schedule_for`] with `substituted` varops more for every instruction: what a macro adds to each of its
+/// instructions every time it runs, for code that will be the body of one.
+pub(crate) fn schedule_charged(
+    program: &Program,
+    beams: &[usize],
+    cost: Cost,
+    substituted: u64,
+) -> Result<Scheduled, String> {
     if let Some(why) = &program.too_large {
         return Err(why.clone());
     }
@@ -774,29 +849,50 @@ pub fn schedule(program: &Program, beams: &[usize]) -> Result<Scheduled, String>
     let plain_bytes = program.code(&plain).len();
     program.verify(&program.code(&plain)).map_err(|e| format!("internal error, the plain schedule is wrong: {e}"))?;
     let (start, target) = (program.start(), program.target());
-    let configs: Vec<(usize, (u32, u32))> = beams.iter().flat_map(|&b| RANKINGS.map(|w| (b, w))).collect();
-    let found: Vec<Vec<u8>> = std::thread::scope(|s| {
-        let (plain, start, target) = (&plain, &start, &target);
+    // (objective, the other) of a schedule
+    let measure = |moves: &[Move]| {
+        let (bytes, varops) = (program.code(moves).len() as u64, program.varops(moves, substituted));
+        match cost {
+            Cost::Bytes => (bytes, varops),
+            Cost::Varops => (varops, bytes),
+        }
+    };
+    // what the search counts besides the moves: each operation, once
+    let once = program.lines.iter().filter(|l| !l.repeatable);
+    let operations: u64 = once.map(|l| l.varops + substituted * l.instructions).sum();
+    let limit = |searched: Cost| match searched {
+        Cost::Bytes => plain_bytes as u64,
+        Cost::Varops => program.varops(&plain, substituted) + operations,
+    };
+    // for the fewest varops, the searches by bytes too: at a narrow beam they often find fewer varops, as the
+    // search by varops keeps a beam for every 300 varops and not for every byte
+    let costs: &[Cost] = if cost == Cost::Varops { &[Cost::Varops, Cost::Bytes] } else { &[Cost::Bytes] };
+    let configs: Vec<(usize, (u32, u32), Cost)> =
+        beams.iter().flat_map(|&b| RANKINGS.iter().flat_map(move |&w| costs.iter().map(move |&c| (b, w, c)))).collect();
+    let found: Vec<((u64, u64), Vec<Move>)> = std::thread::scope(|s| {
+        let (plain, start, target, measure, limit) = (&plain, &start, &target, &measure, &limit);
         let handles: Vec<_> = configs
             .iter()
-            .map(|&(beam, weights)| {
+            .map(|&(beam, weights, searched)| {
                 s.spawn(move || {
-                    let moves = program.search(start, target, beam, weights, plain_bytes);
-                    program.code(&moves.unwrap_or_else(|| plain.clone()))
+                    let moves = program.search(start, target, beam, weights, searched, substituted, limit(searched));
+                    let moves = moves.unwrap_or_else(|| plain.clone());
+                    (measure(&moves), moves)
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("search thread panicked")).collect()
     });
     let size = |beam: usize| {
-        let sizes = configs.iter().zip(&found).filter(|(c, _)| c.0 == beam).map(|(_, f)| f.len());
-        sizes.min().filter(|&n| n < plain_bytes)
+        let found = configs.iter().zip(&found).filter(|(c, _)| c.0 == beam).map(|(_, f)| program.code(&f.1).len());
+        found.min().filter(|&n| n < plain_bytes)
     };
     let tried = beams.iter().map(|&b| (b, size(b))).collect();
-    let script = found.into_iter().reduce(|best, f| if f.len() < best.len() { f } else { best });
-    let script = script.unwrap_or_else(|| program.code(&plain));
+    let best = found.into_iter().reduce(|best, f| if f.0 < best.0 { f } else { best });
+    let moves = best.map_or(plain, |b| b.1);
+    let (script, varops) = (program.code(&moves), program.varops(&moves, 0));
     program.verify(&script).map_err(|e| format!("internal error, the schedule is wrong: {e}"))?;
-    Ok(Scheduled { script, plain_bytes, tried })
+    Ok(Scheduled { script, plain_bytes, tried, varops })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1078,32 +1174,102 @@ impl Program {
         }
     }
 
-    /// The moves of the smallest script found from `start` to the target that is smaller than `limit` bytes,
-    /// keeping `beam` states per size.
+    /// The varops of a move from `st`, by BIP 440: what the operations themselves cost is the same in every
+    /// schedule, and counts 300 for each instruction.
+    fn price(&self, st: &State, mv: Move) -> u64 {
+        let (stk, n) = (&st.stack, st.stack.len());
+        let copied = |depth: usize| write(self.spans[stk[n - 1 - depth] as usize]);
+        let depth = BASE + write(DEPTH_SPAN) + read(DEPTH_SPAN);
+        BASE + match mv {
+            Move::Line(i) => return self.lines[i as usize].varops,
+            Move::Pick(d) => depth + copied(d as usize),
+            Move::Roll(d) => depth + shift(d as u64 + 1),
+            Move::Op(OP_DUP) => copied(0),
+            Move::Op(OP_OVER) => copied(1),
+            Move::Op(OP_2DUP) => copied(1) + copied(0),
+            Move::Op(OP_3DUP) => copied(2) + copied(1) + copied(0),
+            Move::Op(OP_2OVER) => copied(3) + copied(2),
+            Move::Op(OP_TUCK) => copied(0) + shift(2),
+            Move::Op(OP_SWAP | OP_NIP) => shift(2),
+            Move::Op(OP_ROT) => shift(3),
+            Move::Op(OP_2SWAP) => shift(4),
+            Move::Op(OP_2ROT) => shift(6),
+            Move::Op(OP_TOALTSTACK | OP_FROMALTSTACK) => shift(1),
+            Move::Op(_) => 0,
+        }
+    }
+
+    /// The instructions of a move.
+    fn instructions(&self, mv: Move) -> u64 {
+        match mv {
+            Move::Line(i) => self.lines[i as usize].instructions,
+            Move::Pick(_) | Move::Roll(_) => 2,
+            Move::Op(_) => 1,
+        }
+    }
+
+    /// The varops of the copies, moves and pushes of `moves` from the start, with `substituted` more for each of
+    /// their instructions.
+    fn varops(&self, moves: &[Move], substituted: u64) -> u64 {
+        let mut st = self.start();
+        let mut total = 0;
+        for &mv in moves {
+            let charged = self.price(&st, mv) + substituted * self.instructions(mv);
+            match mv {
+                Move::Line(i) => {
+                    total += if self.lines[i as usize].repeatable { charged } else { 0 };
+                    self.run(&mut st, i as usize);
+                }
+                _ => {
+                    total += charged;
+                    st.shuffle(mv);
+                }
+            }
+        }
+        total
+    }
+
+    /// The moves of the cheapest script found from `start` to the target that costs less than `limit`, keeping
+    /// `beam` states per size: per byte, or per 300 varops.
+    #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
         start: &State,
         target: &Target,
         beam: usize,
         weights: (u32, u32),
-        limit: usize,
+        cost: Cost,
+        substituted: u64,
+        limit: u64,
     ) -> Option<Vec<Move>> {
         let fingerprint = |st: &State| {
             let mut h = DefaultHasher::new();
             st.hash(&mut h);
             h.finish()
         };
-        // the smallest size each state was reached with, by fingerprint
-        let mut best: HashMap<u64, usize> = HashMap::from([(fingerprint(start), 0)]);
-        // per size, the states first reached with it, each with the state it came from and the move
-        let first = (start.clone(), (u32::MAX, Move::Op(0)));
-        let mut layers: Vec<HashMap<State, (u32, Move)>> = vec![HashMap::from([first])];
+        // what a state cost, the objective first; and the layer it is searched in, which every move leaves
+        let spent = |(p, s): (u64, u64), bytes: usize, varops: u64| match cost {
+            Cost::Bytes => (p + bytes as u64, s + varops),
+            Cost::Varops => (p + varops, s + bytes as u64),
+        };
+        let layer_of = |(p, _): (u64, u64)| match cost {
+            Cost::Bytes => p as usize,
+            Cost::Varops => (p / BASE) as usize,
+        };
+        // the least each state was reached with, by fingerprint
+        let mut best: HashMap<u64, (u64, u64)> = HashMap::from([(fingerprint(start), (0, 0))]);
+        // per layer, the states reached in it, each with the state it came from, the move and what it cost
+        let first = (start.clone(), (u32::MAX, Move::Op(0), (0, 0)));
+        type Reached = (u32, Move, (u64, u64));
+        // a state with its rank, what it cost, its counts and where it came from
+        type Ranked = (u32, (u64, u64), State, Counts, (u32, Move));
+        let mut layers: Vec<HashMap<State, Reached>> = vec![HashMap::from([first])];
         let mut expanded: Vec<(u32, Move)> = Vec::new();
         let mut next = Vec::new();
         let mut g = 0;
-        while g < layers.len() && g < limit {
+        while g < layers.len() && g <= layer_of((limit, 0)) {
             let layer = std::mem::take(&mut layers[g]);
-            if let Some(&(mut from, mv)) = layer.get(&target.state) {
+            if let Some(&(mut from, mv, _)) = layer.get(&target.state) {
                 let mut moves = vec![mv];
                 while from != u32::MAX {
                     moves.push(expanded[from as usize].1);
@@ -1113,29 +1279,30 @@ impl Program {
                 moves.reverse();
                 return Some(moves);
             }
-            let mut items: Vec<(u32, State, Counts, (u32, Move))> = layer
+            let mut items: Vec<Ranked> = layer
                 .into_iter()
-                .filter(|(st, _)| best[&fingerprint(st)] == g)
-                .map(|(st, from)| {
+                .filter(|(st, reached)| best[&fingerprint(st)] == reached.2)
+                .map(|(st, (from, mv, cost))| {
                     let c = self.counts(&st, target);
-                    (self.rank(&st, &c, target, weights), st, c, from)
+                    (self.rank(&st, &c, target, weights), cost, st, c, (from, mv))
                 })
                 .collect();
-            items.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            items.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
             items.truncate(beam);
-            for (_, st, c, from) in items {
+            for (_, cost, st, c, from) in items {
                 let id = expanded.len() as u32;
                 expanded.push(from);
                 self.moves(&st, &c, target, &mut next);
                 for (bytes, mv, nx) in next.drain(..) {
-                    let size = g + bytes;
-                    let seen = best.entry(fingerprint(&nx)).or_insert(usize::MAX);
-                    if size < *seen && size < limit {
-                        *seen = size;
-                        if layers.len() <= size {
-                            layers.resize_with(size + 1, HashMap::new);
+                    let reached = spent(cost, bytes, self.price(&st, mv) + substituted * self.instructions(mv));
+                    let seen = best.entry(fingerprint(&nx)).or_insert((u64::MAX, u64::MAX));
+                    if reached < *seen && reached.0 < limit {
+                        *seen = reached;
+                        let at = layer_of(reached);
+                        if layers.len() <= at {
+                            layers.resize_with(at + 1, HashMap::new);
                         }
-                        layers[size].insert(nx, (id, mv));
+                        layers[at].insert(nx, (id, mv, reached));
                     }
                 }
             }
@@ -1262,5 +1429,68 @@ fn roll(depth: usize) -> Option<Move> {
         1 => Some(Move::Op(OP_SWAP)),
         2 => Some(Move::Op(OP_ROT)),
         d => Some(Move::Roll(d as u8)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Programs whose values all have one length, so that the varops priced are the ones charged.
+    const SIZED: [&str; 3] = [
+        "in a:8 b:32 c:1 d:20 e:40\nout e a b d c a e b\n",
+        "in a:8 b:32 c:32 k:16\nout y k a\nt = b c a : CAT CAT\nh = t k : CAT SHA256\ny = h b : CAT\n",
+        "in a:8 b:32 c:32 d:40\nout r d | a\ns = a b : CAT\nu = s c : CAT SHA256\nv = u a d : CAT CAT\n\
+         r = v b u : CAT CAT\n",
+    ];
+
+    fn witness(program: &Program) -> Vec<Vec<u8>> {
+        let bytes = |v: &u8| program.spans[*v as usize] as usize;
+        program.input.0.iter().map(|v| vec![0x5a; bytes(v)]).collect()
+    }
+
+    /// Of the two costs, each schedule is the better at its own.
+    #[test]
+    fn schedules_for_bytes_or_varops() {
+        for text in SIZED {
+            let program = Program::parse(text).unwrap();
+            let bytes = schedule_for(&program, &DEFAULT_BEAMS, Cost::Bytes).unwrap();
+            let varops = schedule_for(&program, &DEFAULT_BEAMS, Cost::Varops).unwrap();
+            let plain = program.plain();
+            assert!(bytes.script.len() <= varops.script.len() && varops.varops <= bytes.varops, "{text}");
+            assert!(varops.varops <= program.varops(&plain, 0), "{text}");
+            assert_eq!(schedule(&program, &DEFAULT_BEAMS).unwrap(), bytes);
+        }
+    }
+
+    /// The varops the search prices the copies, moves and pushes at are the ones Bitcoin Core charges: two
+    /// schedules of a program differ by as many varops there as here.
+    #[test]
+    #[ignore = "needs GSR_BITCOIN_UTIL"]
+    fn consensus_charges_the_varops_priced() {
+        let core = crate::evalscript::Core::new();
+        for text in SIZED {
+            let program = Program::parse(text).unwrap();
+            let stack = witness(&program);
+            let plain = program.plain();
+            let schedules = [
+                (program.code(&plain), program.varops(&plain, 0)),
+                schedule_for(&program, &DEFAULT_BEAMS, Cost::Bytes).map(|s| (s.script, s.varops)).unwrap(),
+                schedule_for(&program, &DEFAULT_BEAMS, Cost::Varops).map(|s| (s.script, s.varops)).unwrap(),
+            ];
+            let charged: Vec<u64> = schedules.iter().map(|(s, _)| core.varops(s, &stack).expect("it runs")).collect();
+            for (k, (script, priced)) in schedules.iter().enumerate() {
+                assert_eq!(
+                    charged[k] as i64 - charged[0] as i64,
+                    *priced as i64 - schedules[0].1 as i64,
+                    "{text}: {}",
+                    text_of(script)
+                );
+            }
+        }
+    }
+
+    fn text_of(script: &[u8]) -> String {
+        text(script)
     }
 }

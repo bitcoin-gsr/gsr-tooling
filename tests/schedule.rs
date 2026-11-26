@@ -38,7 +38,7 @@ fn schedules_a_chain_step() {
     let program = Program::parse(STEP).unwrap();
     assert_eq!(program.operations(), 4);
     let found = schedule(&program, &[50]).unwrap();
-    assert_eq!(found.text(), "2 PICK OVER CAT ROT CAT SHA256 16 LEFT SWAP 1ADD");
+    assert_eq!(found.text(), "SWAP TOALTSTACK 2DUP CAT FROMALTSTACK CAT SHA256 16 LEFT SWAP 1ADD");
     assert_eq!((found.script.len(), found.plain_bytes, found.tried.clone()), (11, 14, vec![(50, Some(11))]));
     program.verify(&found.script).unwrap();
     // the same with the inputs in another order
@@ -106,7 +106,7 @@ rest = size n : SUB
 ";
     let program = Program::parse(text).unwrap();
     let found = schedule(&program, &[50]).unwrap();
-    assert_eq!(found.text(), "SWAP SIZE ROT SUB");
+    assert_eq!(found.text(), "TOALTSTACK SIZE FROMALTSTACK SUB");
     assert!(program.verify(&script("OVER SIZE NIP SUB")).unwrap_err().contains("leaves the stack [data SUB(n, size)]"));
     // OP_TX takes what its selector says: here the amount of output <i>
     let text = "in i\nout amount\namount = i : 0x000000030001 TX";

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::check::{check, Report, Severity};
 use crate::opcodes::Opcode;
-use crate::schedule::{permutations, schedule, Program};
+use crate::schedule::{permutations, schedule_charged, Cost, Program};
 use crate::symbolic::assemble;
 
 const KEYWORDS: [&str; 11] = ["in", "out", "fn", "param", "const", "repeat", "for", "drop", "if", "else", "raw"];
@@ -36,6 +36,8 @@ const OP_NOTIF: u8 = 0x64;
 const OP_ELSE: u8 = 0x67;
 const OP_ENDIF: u8 = 0x68;
 const MAX_ROUNDS: usize = 4096;
+/// The varops a macro adds for each instruction it substitutes (BIP 440).
+const SUBSTITUTED: u64 = 300;
 
 /// What [`build`] takes besides the source.
 #[derive(Clone, Debug, Default)]
@@ -50,6 +52,9 @@ pub struct Options {
     /// The spend the script is for: macros are then chosen for its weight and not for the fewest bytes
     /// ([`compress_for`](crate::compress_for)).
     pub spend: Option<crate::Spend>,
+    /// What the code of each piece is scheduled for ([`schedule_for`](crate::schedule_for)): the fewest bytes, or
+    /// the fewest varops of its copies and moves. The layouts of loops are still chosen for the fewest bytes.
+    pub cost: Cost,
 }
 
 /// A stretch of the script: straight code, the rounds of a loop, a branch, or raw instructions.
@@ -866,6 +871,8 @@ struct Expander<'a> {
     settled: Arc<Mutex<Settled>>,
     /// The sizes the source declares, each for the value its name stands for there.
     declared: Vec<Stated>,
+    /// What the pieces are scheduled for.
+    cost: Cost,
 }
 
 impl Expander<'_> {
@@ -1344,7 +1351,10 @@ impl Expander<'_> {
         if let Some(script) = self.scheduled.lock().expect("no thread panicked").get(&key) {
             return Ok(script.clone());
         }
-        let script = schedule(&Program::parse(&key.0)?, beams)?.script;
+        // for varops, code that the compression makes the body of a macro pays 300 more for each instruction: the
+        // rounds of loops, and most of the rest
+        let substituted = if self.cost == Cost::Varops { SUBSTITUTED } else { 0 };
+        let script = schedule_charged(&Program::parse(&key.0)?, beams, self.cost, substituted)?.script;
         self.scheduled.lock().expect("no thread panicked").insert(key, script.clone());
         Ok(script)
     }
@@ -1944,6 +1954,7 @@ fn expand<'a>(
         scheduled: Arc::default(),
         settled: Arc::default(),
         declared: Vec::new(),
+        cost: options.cost,
     };
     // the constants and parameters
     for (n, _) in &options.params {

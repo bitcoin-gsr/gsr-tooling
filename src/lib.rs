@@ -69,7 +69,7 @@ pub use disasm::{disasm, instruction_text};
 pub use grammar::Start;
 use grammar::{encode, evaluate, from_script, in_declaration_order, Grammar};
 pub use near::{near_duplicates, NearDuplicate, Varying};
-pub use schedule::{schedule, Program, Scheduled, DEFAULT_BEAMS};
+pub use schedule::{schedule, schedule_for, Cost, Program, Scheduled, DEFAULT_BEAMS};
 use script::{decode, Token};
 pub use symbolic::assemble;
 pub use weight::Spend;

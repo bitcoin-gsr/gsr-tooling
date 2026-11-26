@@ -143,6 +143,7 @@ out at loops and branches, what is checked and what is not, and the limits.
 | `--sizes` | Write every value of the expanded program with its size, also without a search |
 | `--piece` | The source is a part of a leaf: `in a b \| c` may name an altstack, `out` any stack, and `check` errors do not fail the build |
 | `--beam N[,N…]` | How wide the search is (default `300,1000,3000`): wider is slower and sometimes smaller |
+| `--cost varops` | Schedule each piece for the fewest varops of its copies and moves, as [`gsr schedule`](#gsr-schedule-stack-code-for-named-values) does, for a spend its varops limit; with `--varops N` for its macros too |
 
 `--trace` shows where every value is:
 
@@ -186,10 +187,12 @@ pos2      = pos              : 1 RSHIFT
 | `gsr schedule piece.txt --verify hand.hex` | Checks that a script, for example one written by hand, computes the program |
 | `gsr schedule piece.txt --verify hand.hex --trace` | Lists that script, right or wrong: a value the program does not name shows as its term, `RSHIFT(pos, 2)` |
 | `gsr schedule piece.txt --beam 5000` | Searches wider than the default `300,1000,3000` |
+| `gsr schedule piece.txt --cost varops` | The fewest varops for the copies and moves, not the fewest bytes, for a spend its varops limit |
 
-The summary: `{"bytes": 10, "operations": 4, "plain_bytes": 18, "tried": {"300": 10, "1000": 10, "3000": 10}}`.
-`plain_bytes` is the size without a search, every operand fetched with `OP_PICK` or `OP_ROLL`; `tried` has the
-size each beam width found.
+The summary: `{"bytes": 10, "operations": 4, "plain_bytes": 18, "varops": 2202, "tried": {"300": 10, "1000": 10,
+"3000": 10}}`. `plain_bytes` is the size without a search, every operand fetched with `OP_PICK` or `OP_ROLL`;
+`varops` is what the copies, moves and pushes cost by BIP 440 ([varops](docs/stack-scheduling.md#varops)); `tried`
+has the size each beam width found.
 
 `--trace`:
 
@@ -448,6 +451,7 @@ let built = gsr::build(&source, &options)?;
 let program = gsr::Program::parse("in a b\nout c b\nc = a b : CAT SHA256")?;
 let found = gsr::schedule(&program, &gsr::DEFAULT_BEAMS)?;
 assert_eq!(found.text(), "TUCK CAT SHA256 SWAP");
+let light = gsr::schedule_for(&program, &gsr::DEFAULT_BEAMS, gsr::Cost::Varops)?; // light.varops: of the moves
 program.verify(&found.script)?;                               // or any script, such as one written by hand
 let listing = program.trace(&found.script)?;                  // the named stack after every instruction
 let sizes = program.sizes();                                  // (name, size) of every value; given() as well

@@ -151,7 +151,8 @@ fn schedule_writes_and_verifies() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "TUCK CAT SHA256 SWAP\n");
     let summary = String::from_utf8(out.stderr).unwrap();
     assert!(
-        summary.contains("\"bytes\": 4, \"operations\": 1, \"plain_bytes\": 5, \"tried\": {\"50\": 4}"),
+        summary
+            .contains("\"bytes\": 4, \"operations\": 1, \"plain_bytes\": 5, \"varops\": 2116, \"tried\": {\"50\": 4}"),
         "{summary}"
     );
     let out = gsr(&["schedule", "--beam", "50,100"], program);
@@ -169,6 +170,18 @@ fn schedule_writes_and_verifies() {
     let out = gsr(&["schedule", "--trace", "--beam", "50"], program);
     let listing = "        a b\nTUCK    b a b\nCAT     b CAT(a, b)\nSHA256  b c\nSWAP    c b\n";
     assert_eq!(String::from_utf8(out.stdout).unwrap(), listing);
+    // for the fewest varops: a byte more, 545 varops fewer
+    let permuted = b"in a:8 b:32 c:1 d:20 e:40\nout e a b d c a e b\n";
+    for (cost, script, summary) in [
+        ("bytes", "DUP 2ROT 2ROT SWAP 2OVER 6 ROLL SWAP\n", "\"bytes\": 8, "),
+        ("varops", "DUP ROT 2ROT ROT 2ROT TOALTSTACK 2OVER FROMALTSTACK SWAP\n", "\"bytes\": 9, "),
+    ] {
+        let out = gsr(&["schedule", "--asm", "--cost", cost], permuted);
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), script);
+        let varops = if cost == "bytes" { "\"varops\": 8111" } else { "\"varops\": 7566" };
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(summary) && stderr.contains(varops), "{stderr}");
+    }
     let out = gsr(&["schedule"], b"in a\nout b\nb = a : DEPTH ADD\n");
     assert!(!out.status.success());
     assert!(String::from_utf8(out.stderr)

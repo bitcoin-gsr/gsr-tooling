@@ -8,9 +8,25 @@ use std::time::Instant;
 use clap::{Parser, Subcommand, ValueEnum};
 use gsr::{
     anchor, anchor_auto, attribute, build, check, compress_for, disasm, expand_source, info, lower_bounds,
-    near_duplicates, schedule, unroll, Attribution, LabelledRange, NearDuplicate, Options, Program, Report, Severity,
-    Spend, Start, DEFAULT_BEAMS,
+    near_duplicates, schedule_for, unroll, Attribution, Cost, LabelledRange, NearDuplicate, Options, Program, Report,
+    Severity, Spend, Start, DEFAULT_BEAMS,
 };
+
+/// `--cost`.
+#[derive(Clone, Copy, ValueEnum)]
+enum CostArg {
+    Bytes,
+    Varops,
+}
+
+impl From<CostArg> for Cost {
+    fn from(c: CostArg) -> Cost {
+        match c {
+            CostArg::Bytes => Cost::Bytes,
+            CostArg::Varops => Cost::Varops,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "gsr", version, about = "Tools for Tapleaf 0xC2 (GSR) scripts; scripts are hex")]
@@ -143,6 +159,10 @@ enum Command {
         /// States kept per script size; give several to try each (default: 300, 1000 and 3000)
         #[arg(long, value_name = "N", value_delimiter = ',')]
         beam: Vec<usize>,
+        /// What to make small: the bytes (varops break ties), or the varops of the copies, moves and pushes
+        /// (bytes break ties), priced by BIP 440 with the sizes of the values, for a spend its varops limit
+        #[arg(long, value_enum, default_value_t = CostArg::Bytes)]
+        cost: CostArg,
         /// Check that this script (hex) computes the program, instead of searching
         #[arg(long, value_name = "SCRIPT")]
         verify: Option<PathBuf>,
@@ -192,6 +212,10 @@ enum Command {
         /// States kept per script size; give several to try each (default: 300, 1000 and 3000)
         #[arg(long, value_name = "N", value_delimiter = ',')]
         beam: Vec<usize>,
+        /// What to make small: the bytes (varops break ties), or the varops of the copies, moves and pushes
+        /// (bytes break ties), priced by BIP 440 with the sizes of the values, for a spend its varops limit
+        #[arg(long, value_enum, default_value_t = CostArg::Bytes)]
+        cost: CostArg,
     },
     /// Write the script of instructions given as text: the inverse of `schedule --asm`
     ///
@@ -545,7 +569,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 print!("{}", near_text(&found));
             }
         }
-        Command::Schedule { input, output, asm, beam, verify, trace, sizes } => {
+        Command::Schedule { input, output, asm, beam, cost, verify, trace, sizes } => {
             let program = Program::parse(&read_text(&input)?)?;
             if sizes {
                 write_text(&output, &sizes_text(&program))?;
@@ -561,7 +585,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             let t0 = Instant::now();
-            let found = schedule(&program, if beam.is_empty() { &DEFAULT_BEAMS } else { &beam })?;
+            let found = schedule_for(&program, if beam.is_empty() { &DEFAULT_BEAMS } else { &beam }, cost.into())?;
             if trace {
                 write_text(&output, &program.trace(&found.script)?)?;
             } else if asm {
@@ -577,12 +601,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     ("bytes", found.script.len().to_string()),
                     ("operations", program.operations().to_string()),
                     ("plain_bytes", found.plain_bytes.to_string()),
+                    ("varops", found.varops.to_string()),
                     ("tried", json(&tried)),
                     ("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())),
                 ])
             );
         }
-        Command::Build { input, output, param, piece, plain, program, trace, sizes, varops, weight, beam } => {
+        Command::Build { input, output, param, piece, plain, program, trace, sizes, varops, weight, beam, cost } => {
             let pair = |p: &String| {
                 let (name, value) = p.split_once('=').ok_or(format!("--param {p}: expected NAME=VALUE"))?;
                 Ok((name.trim().to_string(), value.trim().to_string()))
@@ -590,7 +615,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let params = param.iter().map(pair).collect::<Result<Vec<_>, String>>()?;
             let t0 = Instant::now();
             let spend = varops.map(|varops| Spend { varops, weight });
-            let options = Options { params, beams: beam, piece, spend };
+            let options = Options { params, beams: beam, piece, spend, cost: cost.into() };
             if program || sizes {
                 // what the script would be verified against: no script is searched for
                 let expanded = expand_source(&read_text(&input)?, &options)?;

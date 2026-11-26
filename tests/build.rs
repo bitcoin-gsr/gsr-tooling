@@ -38,7 +38,7 @@ drop j
 
 fn options(params: &[(&str, &str)], piece: bool) -> Options {
     let params = params.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
-    Options { params, beams: vec![100], piece, spend: None }
+    Options { params, beams: vec![100], piece, spend: None, cost: Default::default() }
 }
 
 fn error(source: &str) -> String {
@@ -234,7 +234,7 @@ fn builds_branches() {
     let root = format!("0x{}", "ab".repeat(32));
     let built = build(SWAPPED, &options(&[("ROOT", &root)], false)).unwrap();
     assert_eq!((built.script.len(), built.plain.len()), (67, 142));
-    let round = "TUCK SWAP 2SWAP 2 MOD NOTIF SWAP ENDIF CAT SHA256 SWAP 1 RSHIFT ";
+    let round = "DUP ROT 2SWAP 2 MOD NOTIF SWAP ENDIF CAT SHA256 SWAP 1 RSHIFT ";
     assert_eq!(text(&built.plain), format!("SWAP SHA256 SWAP {}DROP <32B> EQUAL", round.repeat(8)));
     let merged = "if bit'2\nelse\nend\nl'2 = node'2 else path'2\nr'2 = path'2 else node'2\n";
     assert!(built.program.contains(merged), "{}", built.program);
@@ -269,7 +269,7 @@ else:
 ok = y c : EQUAL
 ";
     let built = build(source, &options(&[], false)).unwrap();
-    let script = "OVER 2ROT ROT IF NIP ELSE DROP ENDIF 3 ROLL ROT IF TUCK CAT SHA256 ROT IF HASH160 ELSE OVER 3 \
+    let script = "OVER 2ROT ROT IF NIP ELSE DROP ENDIF ROT SWAP 2SWAP IF TUCK CAT SHA256 ROT IF HASH160 ELSE OVER 3 \
                   EQUALVERIFY ENDIF ELSE DUP 2SWAP NIP CAT SHA256 ENDIF EQUAL";
     assert_eq!(text(&built.plain), script);
     let merged = "if which\nelse\nend\nr = b else a\n";
@@ -539,7 +539,7 @@ fn random_source(seed: u64) -> String {
 fn builds_random_sources() {
     // GSR_FUZZ sets how many sources to try
     let count = std::env::var("GSR_FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
-    let options = Options { params: Vec::new(), beams: vec![20], piece: true, spend: None };
+    let options = Options { params: Vec::new(), beams: vec![20], piece: true, spend: None, cost: Default::default() };
     let mut built = 0;
     for seed in 0..count {
         let source = random_source(seed);
