@@ -22,9 +22,13 @@ Merkle paths, signature schemes) do not belong here. The language lives in this 
 | 14 | Static resource bounds | | 1 |
 | 15 | Readable data in listings | tree exit | |
 
-1. **Branches, declared calls, and joins that are checked.** `if c: … else: …` in `gsr build` and in the check
-   (`OP_IF`), whose arms end in one stack layout and are scheduled together; a conditional swap as one operation,
-   in whichever encoding is shortest. Every user cut their script at each branch and joined the pieces with raw
+1. **Branches, declared calls, and joins that are checked.** Done: `if c: … else: …` in `gsr build` and in the
+   check (`OP_IF`), with sides that end in one stack layout; loops inside loops and branches; a conditional swap
+   is `if bit:` around `l, r = r, l`; `raw results = operands : instructions` for code with a declared effect,
+   which stays in place and is covered by the check. Open: a declared effect on the altstack, or of a varying
+   number of items; the swap in whichever encoding is shortest (`OP_ROLL` on the bit
+   against `IF SWAP ENDIF`, which the source still chooses); values of a branch left in place where reaching down
+   is shorter than moving them up. Every user cut their script at each branch and joined the pieces with raw
    opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
    the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
    branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`

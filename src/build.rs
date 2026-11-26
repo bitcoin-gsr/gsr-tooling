@@ -1,24 +1,31 @@
 //! A whole leaf from one source text ([`build`]): the programs of [`schedule`](crate::schedule()) with constants,
-//! functions and loops. `docs/build.md` has the language in full.
+//! functions, branches and loops. `docs/build.md` has the language in full.
 //!
-//! The source is expanded to one straight-line [`Program`]: functions are inlined and loops unrolled. That program
-//! is what the result is checked against, so nothing below it has to be trusted: the code between loops and one
-//! round of each loop are scheduled on their own, with the stack between them fixed, the round's code is repeated,
-//! and the joined script must pass [`Program::verify`] for the expanded program, before and after
-//! [`compress`](crate::compress) turns the rounds into macros.
+//! The source is expanded to one [`Program`]: functions are inlined and loops unrolled. That program is what the
+//! result is checked against, so nothing below it has to be trusted: the code between loops and branches, one
+//! round of each loop and the sides of each branch are scheduled on their own, with the stacks between them fixed,
+//! the round's code is repeated, and the joined script must pass [`Program::verify`] for the expanded program,
+//! before and after [`compress`](crate::compress) turns the rounds into macros.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use crate::check::{check, Report, Severity};
 use crate::opcodes::Opcode;
 use crate::schedule::{permutations, schedule, Program};
 use crate::symbolic::assemble;
 
-const KEYWORDS: [&str; 8] = ["in", "out", "fn", "param", "const", "repeat", "for", "drop"];
+const KEYWORDS: [&str; 11] = ["in", "out", "fn", "param", "const", "repeat", "for", "drop", "if", "else", "raw"];
 /// The beam width that the stack layouts of a loop are compared with.
 const LAYOUT_BEAM: [usize; 1] = [100];
 /// Up to this many values kept across a loop's rounds are tried in every order.
 const MAX_PERMUTED: usize = 4;
+/// How many of the layouts with the smallest loop round or branch are tried with the code around them.
+const SHORTLIST: usize = 4;
+const OP_IF: u8 = 0x63;
+const OP_NOTIF: u8 = 0x64;
+const OP_ELSE: u8 = 0x67;
+const OP_ENDIF: u8 = 0x68;
 const MAX_ROUNDS: usize = 4096;
 
 /// What [`build`] takes besides the source.
@@ -33,10 +40,10 @@ pub struct Options {
     pub piece: bool,
 }
 
-/// A stretch of the script: straight code, or the rounds of a loop.
+/// A stretch of the script: straight code, the rounds of a loop, a branch, or raw instructions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    /// The line of the loop; 0 for the code between loops.
+    /// The line of the loop, the branch or the raw instructions; 0 for the code between them.
     pub line: usize,
     pub rounds: usize,
     /// The bytes of one round.
@@ -73,11 +80,6 @@ fn name(s: &str) -> Result<String, String> {
     } else {
         Err(format!("{s} is not a name"))
     }
-}
-
-/// Whether `s` names a value of the expanded program: a source name, with `'n` after the first value it names.
-fn is_value(s: &str) -> bool {
-    is_name(s.split('\'').next().unwrap_or_default())
 }
 
 /// A number in decimal, data as `0x…` or text without spaces as `"…"`.
@@ -120,6 +122,8 @@ enum Stmt {
         results: Vec<String>,
         operands: Vec<Arg>,
         code: Vec<String>,
+        /// Instructions that are not looked into.
+        raw: bool,
     },
     Call {
         results: Vec<String>,
@@ -137,6 +141,12 @@ enum Stmt {
         names: Vec<String>,
         array: String,
         body: Vec<(usize, Stmt)>,
+    },
+    /// `if cond:` with an optional `else:`.
+    If {
+        cond: Arg,
+        then: Vec<(usize, Stmt)>,
+        other: Vec<(usize, Stmt)>,
     },
 }
 
@@ -218,8 +228,16 @@ impl<'a> Reader<'a> {
         let Raw { indent, text, line } = self.lines[self.at];
         self.at += 1;
         let mut stmt = statement(text).map_err(|e| format!("line {line}: {e}"))?;
-        if let Stmt::Loop { body, .. } = &mut stmt {
-            *body = self.block(indent)?;
+        match &mut stmt {
+            Stmt::Loop { body, .. } => *body = self.block(indent)?,
+            Stmt::If { then, other, .. } => {
+                *then = self.block(indent)?;
+                if self.lines.get(self.at).is_some_and(|l| l.indent == indent && l.text == "else:") {
+                    self.at += 1;
+                    *other = self.block(indent)?;
+                }
+            }
+            _ => {}
         }
         Ok((line, stmt))
     }
@@ -243,6 +261,22 @@ fn statement(text: &str) -> Result<Stmt, String> {
     if let Some(rest) = keyword(text, "drop") {
         return Ok(Stmt::Drop(names(rest)?));
     }
+    if let Some(rest) = keyword(text, "raw") {
+        return match statement(rest)? {
+            Stmt::Op { results, operands, code, .. } => Ok(Stmt::Op { results, operands, code, raw: true }),
+            _ => Err("expected `raw results = operands : instructions`".into()),
+        };
+    }
+    if let Some(rest) = keyword(text, "if") {
+        let mut cond = values(rest.strip_suffix(':').ok_or("expected `if value:`")?)?;
+        return match (cond.pop(), cond.is_empty()) {
+            (Some(cond), true) => Ok(Stmt::If { cond, then: Vec::new(), other: Vec::new() }),
+            _ => Err("expected `if value:`".into()),
+        };
+    }
+    if keyword(text, "else").is_some() || text == "else:" {
+        return Err("`else:` follows the block of an `if`, at its indentation".into());
+    }
     if ["in", "out", "fn", "param", "const"].contains(&word) && keyword(text, word).is_some() {
         return Err(format!("`{word}` goes at the top level"));
     }
@@ -261,7 +295,7 @@ fn statement(text: &str) -> Result<Stmt, String> {
     if code.is_empty() {
         return Err("no instructions".into());
     }
-    Ok(Stmt::Op { results, operands, code })
+    Ok(Stmt::Op { results, operands, code, raw: false })
 }
 
 /// Names, numbers and calls `name(values)`, whose values may be calls themselves.
@@ -402,32 +436,181 @@ struct Op {
     line: usize,
     /// The line of the outermost call it was inlined by.
     via: Option<usize>,
+    /// Its instructions are not looked into: they run where they are written, on a stack laid out for them.
+    raw: bool,
 }
 
 impl Op {
     /// The operation as a line of a program; without instructions, it gives a value another name.
     fn text(&self) -> String {
-        let colon = if self.code.is_empty() { "" } else { " : " };
-        format!("{} = {}{colon}{}\n", self.results.join(" "), self.operands.join(" "), self.code)
+        let (raw, colon) = (if self.raw { "raw " } else { "" }, if self.code.is_empty() { "" } else { " : " });
+        format!("{raw}{} = {}{colon}{}\n", self.results.join(" "), self.operands.join(" "), self.code)
     }
 }
 
 struct Loop {
     line: usize,
-    /// The operations of each round.
-    rounds: Vec<Vec<Op>>,
+    /// What each round runs.
+    rounds: Vec<Vec<Item>>,
     /// The array items each round takes, bottom to top.
     takes: Vec<Vec<String>>,
     /// For each name of before the loop that the loop changes: its value before each round and after the last.
     chains: Vec<Vec<String>>,
 }
 
+struct Branch {
+    line: usize,
+    via: Option<usize>,
+    cond: String,
+    then: Vec<Item>,
+    other: Vec<Item>,
+    /// The values the sides leave under one name: the value after the branch, and what it is on each side.
+    merges: Vec<[String; 3]>,
+}
+
 enum Item {
     Op(Op),
     Loop(Loop),
+    If(Branch),
+}
+
+/// What items do with values, in the order of the program.
+enum Event<'a> {
+    Read(&'a String),
+    Made(&'a String),
+    /// A loop gave a name a value of its own: the new value and the old.
+    Own(&'a String, &'a String),
+    /// A value a loop keeps from round to round.
+    Kept(&'a String),
+}
+
+fn events<'a>(items: &'a [Item], out: &mut Vec<Event<'a>>) {
+    for item in items {
+        match item {
+            Item::Op(op) => {
+                out.extend(op.operands.iter().map(Event::Read));
+                if op.code.is_empty() {
+                    out.push(Event::Own(&op.results[0], &op.operands[0]));
+                }
+                out.extend(op.results.iter().map(Event::Made));
+            }
+            Item::Loop(l) => {
+                for (round, takes) in l.rounds.iter().zip(&l.takes) {
+                    out.extend(takes.iter().map(Event::Read));
+                    events(round, out);
+                }
+                out.extend(l.chains.iter().flatten().map(Event::Kept));
+            }
+            Item::If(b) => {
+                out.push(Event::Read(&b.cond));
+                events(&b.then, out);
+                events(&b.other, out);
+                for [result, then, other] in &b.merges {
+                    out.extend([Event::Read(then), Event::Read(other), Event::Made(result)]);
+                }
+            }
+        }
+    }
+}
+
+/// The values `items` read, their own among them.
+fn read(items: &[Item]) -> Vec<&String> {
+    let mut all = Vec::new();
+    events(items, &mut all);
+    let read = all.into_iter().filter_map(|e| match e {
+        Event::Read(v) => Some(v),
+        _ => None,
+    });
+    read.collect()
+}
+
+/// The values `items` make.
+fn made(items: &[Item]) -> HashSet<&String> {
+    let mut all = Vec::new();
+    events(items, &mut all);
+    let made = all.into_iter().filter_map(|e| match e {
+        Event::Made(v) => Some(v),
+        _ => None,
+    });
+    made.collect()
+}
+
+/// `items` as the words of a program, each with whether it is a value: for comparing the rounds of a loop.
+fn outline<'a>(items: &'a [Item], out: &mut Vec<(bool, &'a str)>) {
+    for item in items {
+        match item {
+            Item::Op(op) => {
+                out.extend(op.raw.then_some((false, "raw")));
+                out.push((false, &op.code));
+                out.extend(op.operands.iter().chain(&op.results).map(|v| (true, v.as_str())));
+            }
+            Item::Loop(l) => {
+                for (round, takes) in l.rounds.iter().zip(&l.takes) {
+                    out.push((false, "round"));
+                    out.extend(takes.iter().map(|v| (true, v.as_str())));
+                    outline(round, out);
+                }
+            }
+            Item::If(b) => {
+                out.extend([(false, "if"), (true, b.cond.as_str())]);
+                outline(&b.then, out);
+                out.push((false, "else"));
+                outline(&b.other, out);
+                out.push((false, "end"));
+                out.extend(b.merges.iter().flatten().map(|v| (true, v.as_str())));
+            }
+        }
+    }
+}
+
+/// `items` as lines of a program, loops written out; `lines` is given the source line of each. A value among
+/// `dropped` is dropped where it is made.
+fn write(items: &[Item], dropped: &[String], text: &mut String, lines: &mut Vec<(usize, Option<usize>)>) {
+    type Lines = Vec<(usize, Option<usize>)>;
+    fn put(text: &mut String, lines: &mut Lines, at: (usize, Option<usize>), words: &str) {
+        *text += words;
+        lines.push(at);
+    }
+    fn level<'a>(
+        items: &'a [Item],
+        dropped: &[String],
+        text: &mut String,
+        lines: &mut Lines,
+        made: &mut Vec<&'a String>,
+    ) {
+        for item in items {
+            match item {
+                Item::Op(op) => {
+                    put(text, lines, (op.line, op.via), &op.text());
+                    made.extend(&op.results);
+                }
+                Item::Loop(l) => l.rounds.iter().for_each(|round| level(round, dropped, text, lines, made)),
+                Item::If(b) => {
+                    let at = (b.line, b.via);
+                    put(text, lines, at, &format!("if {}\n", b.cond));
+                    write(&b.then, dropped, text, lines);
+                    put(text, lines, at, "else\n");
+                    write(&b.other, dropped, text, lines);
+                    put(text, lines, at, "end\n");
+                    for [result, then, other] in &b.merges {
+                        put(text, lines, at, &format!("{result} = {then} else {other}\n"));
+                        made.push(result);
+                    }
+                }
+            }
+        }
+    }
+    let mut made = Vec::new();
+    level(items, dropped, text, lines, &mut made);
+    let gone: Vec<&str> = dropped.iter().filter(|d| made.contains(d)).map(String::as_str).collect();
+    if !gone.is_empty() {
+        put(text, lines, (0, None), &format!("drop {}\n", gone.join(" ")));
+    }
 }
 
 type Env = HashMap<String, String>;
+/// Scripts by the program they were scheduled from and the beam widths.
+type Scheduled = HashMap<(String, Vec<usize>), Vec<u8>>;
 /// The names of a stack and an altstack, bottom to top.
 type Layout = (Vec<String>, Vec<String>);
 
@@ -436,7 +619,7 @@ struct Scope {
     /// How many of the functions can be called.
     visible: usize,
     via: Option<usize>,
-    looping: bool,
+    /// Outside of functions and branches, where a loop may take an array of `in`.
     top: bool,
 }
 
@@ -466,6 +649,8 @@ struct Expander<'a> {
     own: Option<HashSet<(usize, String)>>,
     /// The values made so, each with its loop and name.
     owned: Vec<(String, usize, String)>,
+    /// The scripts of the programs scheduled so far, by program and beam widths.
+    scheduled: Arc<Mutex<Scheduled>>,
 }
 
 impl Expander<'_> {
@@ -549,7 +734,7 @@ impl Expander<'_> {
             self.bindable(p)?;
             inner.insert(p.clone(), self.resolve(a, line, env, scope, out)?);
         }
-        let scope = Scope { visible: index, via: scope.via.or(Some(line)), top: false, ..scope };
+        let scope = Scope { visible: index, via: scope.via.or(Some(line)), top: false };
         self.statements(&f.body, &mut inner, scope, out)?;
         let result = |r: &String| inner.get(r).cloned().ok_or(format!("{}: its result {r} is not defined", f.name));
         f.results.iter().map(result).collect()
@@ -577,7 +762,7 @@ impl Expander<'_> {
         out: &mut Vec<Item>,
     ) -> Result<(), String> {
         match stmt {
-            Stmt::Op { results, operands, code } => {
+            Stmt::Op { results, operands, code, raw } => {
                 let operands =
                     operands.iter().map(|a| self.resolve(a, line, env, scope, out)).collect::<Result<Vec<_>, _>>()?;
                 let token = |t: &String| self.values.get(t).filter(|_| is_name(t)).unwrap_or(t).clone();
@@ -588,7 +773,7 @@ impl Expander<'_> {
                     made.push(self.fresh(r));
                     env.insert(r.clone(), made[made.len() - 1].clone());
                 }
-                out.push(Item::Op(Op { results: made, operands, code, line, via: scope.via }));
+                out.push(Item::Op(Op { results: made, operands, code, line, via: scope.via, raw: *raw }));
             }
             Stmt::Call { results, call } => {
                 let values = self.call(call, line, env, scope, out)?;
@@ -623,10 +808,39 @@ impl Expander<'_> {
                     self.dropped.push(env.remove(n).ok_or(format!("{n} is not defined"))?);
                 }
             }
-            Stmt::Loop { count, names, array, body } => {
-                if scope.looping {
-                    return Err("a loop inside a loop is not supported yet".into());
+            Stmt::If { cond, then, other } => {
+                let cond = self.resolve(cond, line, env, scope, out)?;
+                if self.values.contains_key(&cond) {
+                    return Err("the condition is a constant: the branch is decided".into());
                 }
+                let mut outer: Vec<String> = env.keys().cloned().collect();
+                outer.sort();
+                let mut side = |stmts: &[(usize, Stmt)]| {
+                    let (mut names, mut items) = (env.clone(), Vec::new());
+                    self.statements(stmts, &mut names, Scope { top: false, ..scope }, &mut items)?;
+                    match outer.iter().find(|n| !names.contains_key(*n)) {
+                        Some(gone) => Err(format!("{gone} is dropped in the branch, but defined before it")),
+                        None => Ok((items, names)),
+                    }
+                };
+                let ((then, yes), (other, no)) = (side(then)?, side(other)?);
+                // what only one side names is gone after the branch; a name with two values is one value then
+                let mut both: Vec<&String> = yes.keys().filter(|n| no.contains_key(*n)).collect();
+                both.sort();
+                let mut merges = Vec::new();
+                for n in both {
+                    let value = match yes[n] == no[n] {
+                        true => yes[n].clone(),
+                        false => {
+                            merges.push([self.fresh(n), yes[n].clone(), no[n].clone()]);
+                            merges[merges.len() - 1][0].clone()
+                        }
+                    };
+                    env.insert(n.clone(), value);
+                }
+                out.push(Item::If(Branch { line, via: scope.via, cond, then, other, merges }));
+            }
+            Stmt::Loop { count, names, array, body } => {
                 let (count, items) = match count {
                     Some(count) => (self.number(count)?, Vec::new()),
                     None => {
@@ -655,7 +869,7 @@ impl Expander<'_> {
                 }
                 let mut outer: Vec<String> = env.keys().cloned().collect();
                 outer.sort();
-                let inside = Scope { looping: true, ..scope };
+                let inside = scope;
                 // a name the loop changes gets a value of its own first, where another name stands for the same
                 // value: for the loop they are two
                 self.loops += 1;
@@ -670,7 +884,7 @@ impl Expander<'_> {
                     let (own, value) = (self.fresh(n), env[n].clone());
                     self.owned.push((own.clone(), id.0, id.1));
                     let (results, operands) = (vec![own.clone()], vec![value]);
-                    out.push(Item::Op(Op { results, operands, code: String::new(), line, via: scope.via }));
+                    out.push(Item::Op(Op { results, operands, code: String::new(), line, via: scope.via, raw: false }));
                     env.insert(n.clone(), own);
                 }
                 let mut chains: Vec<Vec<String>> = outer.iter().map(|n| vec![env[n].clone()]).collect();
@@ -684,7 +898,7 @@ impl Expander<'_> {
                 }
                 chains.retain(|c| c.windows(2).any(|w| w[0] != w[1]));
                 if rounds[0].is_empty() {
-                    return Err("the loop computes nothing".into());
+                    return Err("the loop does nothing".into());
                 }
                 if chains.iter().flatten().any(|v| self.values.contains_key(v)) {
                     return Err("a name that changes in the loop stands for a constant".into());
@@ -705,19 +919,15 @@ impl Expander<'_> {
         outer: &[String],
         env: &mut Env,
         scope: Scope,
-    ) -> Result<Vec<Op>, String> {
+    ) -> Result<Vec<Item>, String> {
         env.extend(names.iter().cloned().zip(taken.iter().cloned()));
         let mut made = Vec::new();
         self.statements(body, env, scope, &mut made)?;
         env.retain(|n, _| outer.binary_search(n).is_ok());
-        if let Some(gone) = outer.iter().find(|n| !env.contains_key(*n)) {
-            return Err(format!("{gone} is dropped in the loop, but defined before it"));
+        match outer.iter().find(|n| !env.contains_key(*n)) {
+            Some(gone) => Err(format!("{gone} is dropped in the loop, but defined before it")),
+            None => Ok(made),
         }
-        let op = |item| match item {
-            Item::Op(op) => op,
-            Item::Loop(_) => unreachable!("a loop inside a loop is refused"),
-        };
-        Ok(made.into_iter().map(op).collect())
     }
 
     /// The lines that define the constants among `names`.
@@ -727,9 +937,8 @@ impl Expander<'_> {
         used.map(|n| format!("{n} = : {}\n", self.values[n])).collect()
     }
 
-    /// The `drop` line for the results of `ops` that are dropped.
-    fn drops<'a>(&self, ops: impl Iterator<Item = &'a Op>) -> String {
-        let made: HashSet<&String> = ops.flat_map(|o| &o.results).collect();
+    /// The `drop` line for the values among `made` that are dropped.
+    fn drops(&self, made: HashSet<&String>) -> String {
         let dropped: Vec<&str> = self.dropped.iter().filter(|d| made.contains(d)).map(String::as_str).collect();
         if dropped.is_empty() {
             String::new()
@@ -756,190 +965,363 @@ impl Expander<'_> {
         text += &format!("out {} | {}\n", stack_after.join(" "), alt_after.join(" "));
         text += &self.constants(ops.iter().flat_map(|o| &o.operands).chain(&stack_after).chain(&alt_after));
         text.extend(ops.iter().map(|o| o.text()));
-        Some(text + &self.drops(ops.iter().copied()))
+        Some(text + &self.drops(ops.iter().flat_map(|o| &o.results).collect()))
     }
 
     fn code(&self, before: &Layout, after: &Layout, ops: &[&Op], beams: &[usize]) -> Result<Vec<u8>, String> {
-        match self.piece(before, after, ops) {
-            Some(text) => Ok(schedule(&Program::parse(&text)?, beams)?.script),
-            None => Ok(Vec::new()),
+        let Some(text) = self.piece(before, after, ops) else { return Ok(Vec::new()) };
+        let key = (text, beams.to_vec());
+        if let Some(script) = self.scheduled.lock().expect("no thread panicked").get(&key) {
+            return Ok(script.clone());
         }
+        let script = schedule(&Program::parse(&key.0)?, beams)?.script;
+        self.scheduled.lock().expect("no thread panicked").insert(key, script.clone());
+        Ok(script)
     }
 
-    /// The script of each stretch of `items`, from the stacks `input` to the stacks `output`.
-    fn blocks(
+    /// The script that takes the stacks from `input` to `output` by running `items`. The code between loops and
+    /// branches is scheduled piece by piece, a loop as one round, a branch as its two sides. Around each of them
+    /// the stacks are laid out the way that makes the code shortest. `blocks` is given the size of every piece.
+    fn compile(
         &self,
         items: &[Item],
         input: Layout,
         output: &Layout,
         beams: &[usize],
-    ) -> Result<Vec<(Block, Vec<u8>)>, String> {
+        mut blocks: Option<&mut Vec<Block>>,
+    ) -> Result<Vec<u8>, String> {
+        // only the outermost code tries its layouts in threads
+        let threads = blocks.is_some();
         // what is read after each item
         let mut later: Vec<HashSet<&String>> = Vec::new();
         let mut live: HashSet<&String> = output.0.iter().chain(&output.1).collect();
         for item in items.iter().rev() {
             later.push(live.clone());
-            match item {
-                Item::Op(op) => live.extend(&op.operands),
-                Item::Loop(l) => {
-                    live.extend(l.rounds.iter().flatten().flat_map(|o| &o.operands).chain(l.takes.iter().flatten()))
-                }
-            }
+            live.extend(read(std::slice::from_ref(item)));
         }
         later.reverse();
-        let mut blocks = Vec::new();
+        let mut script = Vec::new();
         let (mut at, mut pending): (Layout, Vec<&Op>) = (input, Vec::new());
+        let mut last = None;
         for (i, item) in items.iter().enumerate() {
-            let l = match item {
-                Item::Op(op) => {
+            let join = match item {
+                Item::Op(op) if !op.raw => {
                     pending.push(op);
                     continue;
                 }
-                Item::Loop(l) => l,
+                Item::Op(op) => self.raw(op, &at, &pending, &later[i])?,
+                Item::Loop(l) => self.repeated(l, &at, &pending, &later[i])?,
+                Item::If(b) => self.branched(b, &at, &pending, &later[i]),
             };
-            let fail = |e: String| format!("the loop at line {}: {e}", l.line);
-            let (first, taken, count) = (&l.rounds[0], &l.takes[0], l.rounds.len());
-            // the values of before the loop that a round reads
-            let made: HashSet<&String> = first.iter().flat_map(|o| &o.results).collect();
-            let mut read: Vec<&String> = Vec::new();
-            for o in first.iter().flat_map(|o| &o.operands) {
-                if !made.contains(o) && !self.values.contains_key(o) && !taken.contains(o) && !read.contains(&o) {
-                    read.push(o);
-                }
-            }
-            // the values kept from round to round, each with what it is before every round and after the last:
-            // the names the loop changes, if it reads them or they are read after it, and what it only reads
-            let kept = |c: &&Vec<String>| read.contains(&&c[0]) || later[i].contains(&c[count]);
-            let mut slots: Vec<Vec<String>> = l.chains.iter().filter(kept).cloned().collect();
-            let only_read = read.iter().filter(|r| l.chains.iter().all(|c| &c[0] != **r));
-            slots.extend(only_read.map(|r| vec![(*r).clone(); count + 1]));
-            // the code of the first round is repeated: every round must be the first with other values
-            let shape = |round: usize| {
-                let mut shape: Vec<&String> = l.takes[round].iter().chain(slots.iter().map(|s| &s[round])).collect();
-                shape.extend(slots.iter().map(|s| &s[round + 1]));
-                shape.extend(
-                    l.rounds[round].iter().flat_map(|o| [&o.code].into_iter().chain(&o.operands).chain(&o.results)),
-                );
-                shape
-            };
-            let instance = |round: usize| {
-                let (first, other) = (shape(0), shape(round));
-                let mut values: HashMap<&String, &String> = HashMap::new();
-                let mut same = true;
-                for (a, b) in first.iter().copied().zip(other.iter().copied()) {
-                    same &= match self.values.contains_key(a) || !is_value(a) {
-                        true => a == b,
-                        false => *values.entry(a).or_insert(b) == b,
-                    };
-                }
-                same && first.len() == other.len()
-            };
-            if let Some(round) = (1..count).find(|&r| !instance(r)) {
-                return Err(fail(format!("round {} is not like the first: two names stand for one value", round + 1)));
-            }
-            // what lives past the loop without going through its rounds
-            let entries: Vec<&String> = slots.iter().map(|s| &s[count]).collect();
-            let all_taken: Vec<String> = l.takes.iter().rev().flatten().cloned().collect();
-            let known = at.0.iter().chain(&at.1).chain(pending.iter().flat_map(|o| &o.results));
-            let mut through: Vec<&String> = Vec::new();
-            for v in known {
-                let free = !entries.contains(&v) && !all_taken.contains(v) && !self.values.contains_key(v);
-                if later[i].contains(v) && free && !through.contains(&v) {
-                    through.push(v);
-                }
-            }
-            // it stays at the bottom of the stack, or on the altstack; what is not below the loop's array lies
-            // between the array and the kept values, and every round reaches past it. What nothing reads any
-            // more stays too while it lies below all that is read: it is cheaper to drop at the end
-            let position = |v: &String| at.0.iter().position(|x| x == v);
-            let lowest = all_taken.iter().map(position).collect::<Option<Vec<_>>>().and_then(|p| p.into_iter().min());
-            let below = |v: &&String| all_taken.is_empty() || position(v).zip(lowest).is_some_and(|(p, low)| p < low);
-            let unread = |v: &String| {
-                let read =
-                    pending.iter().flat_map(|o| &o.operands).chain(slots.iter().map(|s| &s[0])).chain(&all_taken);
-                !later[i].contains(v) && !read.into_iter().any(|r| r == v)
-            };
-            let rests = |v: &&String| through.contains(v) || unread(v);
-            let mut bottom: Vec<String> = at.0.iter().take_while(|v| below(v) && rests(v)).cloned().collect();
-            let mut aside: Vec<String> = at.1.iter().take_while(rests).cloned().collect();
-            let on_stack = || through.iter().copied().filter(|v| !at.1.contains(v) && !bottom.contains(v));
-            let between: Vec<String> = on_stack().filter(|v| !below(v)).cloned().collect();
-            let more: Vec<String> = on_stack().filter(below).cloned().collect();
-            bottom.extend(more);
-            let more: Vec<String> =
-                at.1.iter().filter(|v| through.contains(v) && !aside.contains(v)).cloned().collect();
-            aside.extend(more);
-            let kept = |order: &[usize], round: usize| {
-                between.iter().cloned().chain(order.iter().map(|&k| slots[k][round].clone())).collect::<Vec<_>>()
-            };
-            let layout = |order: &[usize], round: usize| {
-                let taken = all_taken.iter().filter(|_| round == 0).cloned();
-                (bottom.iter().cloned().chain(taken).chain(kept(order, round)).collect::<Vec<_>>(), aside.clone())
-            };
-            let body = |order: &Vec<usize>, beams: &[usize]| {
-                let before = (taken.iter().cloned().chain(kept(order, 0)).collect(), Vec::new());
-                self.code(&before, &(kept(order, 1), Vec::new()), &first.iter().collect::<Vec<_>>(), beams)
-            };
-            // the order of the kept values: the one with the smallest round, counting the code that leads to it
-            // and, after the last loop, the code that follows
-            let orders = orders(slots.len());
+            let Join { what, line, rounds, layouts, body } = &join;
+            let fail = |e: String| format!("the {what} at line {line}: {e}");
+            // the layout with the smallest code, counting the code that leads to it and, where only operations
+            // follow, the code after it
             let rest: Option<Vec<&Op>> = items[i + 1..]
                 .iter()
                 .map(|x| match x {
-                    Item::Op(op) => Some(op),
-                    Item::Loop(_) => None,
+                    Item::Op(op) if !op.raw => Some(op),
+                    _ => None,
                 })
                 .collect();
             let mut best = 0;
-            if orders.len() > 1 {
-                let sizes = parallel(&orders, |o| body(o, &LAYOUT_BEAM).map(|s| s.len()));
+            if layouts.len() > 1 {
+                let ways: Vec<usize> = (0..layouts.len()).collect();
+                let sizes = each(&ways, threads, |&k| body(k, &LAYOUT_BEAM).map(|s| s.len()));
                 let sizes = sizes.into_iter().collect::<Result<Vec<_>, _>>().map_err(fail)?;
                 let least = sizes.iter().min().copied().unwrap_or(0);
-                let mut short: Vec<usize> = (0..orders.len()).filter(|&k| sizes[k] <= least + 2).collect();
+                let mut short: Vec<usize> = ways.into_iter().filter(|&k| sizes[k] <= least + 2).collect();
                 short.sort_by_key(|&k| sizes[k]);
-                short.truncate(4);
+                short.truncate(SHORTLIST);
                 let total = |&k: &usize| -> Result<usize, String> {
-                    let before = self.code(&at, &layout(&orders[k], 0), &pending, &LAYOUT_BEAM)?.len();
+                    let before = self.code(&at, &layouts[k].0, &pending, &LAYOUT_BEAM)?.len();
                     let after = match &rest {
-                        Some(rest) => self.code(&layout(&orders[k], count), output, rest, &LAYOUT_BEAM)?.len(),
+                        Some(rest) => self.code(&layouts[k].1, output, rest, &LAYOUT_BEAM)?.len(),
                         None => 0,
                     };
                     Ok(before + sizes[k] + after)
                 };
-                let totals = parallel(&short, total).into_iter().collect::<Result<Vec<_>, _>>().map_err(fail)?;
+                let totals = each(&short, threads, total).into_iter().collect::<Result<Vec<_>, _>>().map_err(fail)?;
                 best = short[(0..short.len()).min_by_key(|&k| totals[k]).unwrap_or(0)];
             }
-            let before = self.code(&at, &layout(&orders[best], 0), &pending, beams);
-            let before = before.map_err(|e| format!("the code before the loop at line {}: {e}", l.line))?;
-            let round = body(&orders[best], beams).map_err(fail)?;
-            blocks.push((Block { line: 0, rounds: 1, bytes: before.len() }, before));
-            blocks.push((Block { line: l.line, rounds: count, bytes: round.len() }, round));
-            (at, pending) = (layout(&orders[best], count), Vec::new());
+            let before = self.code(&at, &layouts[best].0, &pending, beams);
+            let before = before.map_err(|e| format!("the code before the {what} at line {line}: {e}"))?;
+            let round = body(best, beams).map_err(fail)?;
+            if let Some(blocks) = blocks.as_deref_mut() {
+                blocks.push(Block { line: 0, rounds: 1, bytes: before.len() });
+                blocks.push(Block { line: *line, rounds: *rounds, bytes: round.len() });
+            }
+            script.extend(before);
+            script.extend(round.repeat(*rounds));
+            (at, pending, last) = (layouts[best].1.clone(), Vec::new(), Some((*what, *line)));
         }
-        let last = self.code(&at, output, &pending, beams).map_err(|e| format!("the code after the last loop: {e}"))?;
-        blocks.push((Block { line: 0, rounds: 1, bytes: last.len() }, last));
-        blocks.retain(|(b, _)| b.bytes > 0 || b.line > 0);
-        Ok(blocks)
+        let end = self.code(&at, output, &pending, beams).map_err(|e| match last {
+            Some((what, line)) => format!("the code after the {what} at line {line}: {e}"),
+            None => e,
+        })?;
+        if let Some(blocks) = blocks {
+            blocks.push(Block { line: 0, rounds: 1, bytes: end.len() });
+        }
+        script.extend(end);
+        Ok(script)
     }
+
+    /// Where the values lie that a loop or a branch leaves alone. It comes at the stacks `at` after `pending`,
+    /// reads `used` and the array items `taken` first, and leaves `left`; `later` is read after it.
+    fn rest(
+        &self,
+        at: &Layout,
+        pending: &[&Op],
+        later: &HashSet<&String>,
+        used: &[&String],
+        left: &[&String],
+        taken: &[String],
+    ) -> Rest {
+        // what lives past it without going through it
+        let known = at.0.iter().chain(&at.1).chain(pending.iter().flat_map(|o| &o.results));
+        let mut through: Vec<&String> = Vec::new();
+        for v in known {
+            let free = !left.contains(&v) && !taken.contains(v) && !self.values.contains_key(v);
+            if later.contains(v) && free && !through.contains(&v) {
+                through.push(v);
+            }
+        }
+        // it stays at the bottom of the stack, or on the altstack; what is not below the array lies between the
+        // array and the values worked on, and the code reaches past it. What nothing reads any more stays too
+        // while it lies below all that is read: it is cheaper to drop at the end
+        let position = |v: &String| at.0.iter().position(|x| x == v);
+        let lowest = taken.iter().map(position).collect::<Option<Vec<_>>>().and_then(|p| p.into_iter().min());
+        let below = |v: &&String| taken.is_empty() || position(v).zip(lowest).is_some_and(|(p, low)| p < low);
+        let unread = |v: &String| {
+            let mut read = pending.iter().flat_map(|o| &o.operands).chain(used.iter().copied()).chain(taken);
+            !later.contains(v) && !read.any(|r| r == v)
+        };
+        let rests = |v: &&String| through.contains(v) || unread(v);
+        let mut bottom: Vec<String> = at.0.iter().take_while(|v| below(v) && rests(v)).cloned().collect();
+        let mut aside: Vec<String> = at.1.iter().take_while(rests).cloned().collect();
+        let on_stack = || through.iter().copied().filter(|v| !at.1.contains(v) && !bottom.contains(v));
+        let between: Vec<String> = on_stack().filter(|v| !below(v)).cloned().collect();
+        let more: Vec<String> = on_stack().filter(below).cloned().collect();
+        bottom.extend(more);
+        let more: Vec<String> = at.1.iter().filter(|v| through.contains(v) && !aside.contains(v)).cloned().collect();
+        aside.extend(more);
+        Rest { bottom, between, aside }
+    }
+
+    /// The stacks around raw instructions: their operands on top, in the order written, then their results.
+    fn raw<'a>(&self, op: &'a Op, at: &Layout, pending: &[&Op], later: &HashSet<&String>) -> Result<Join<'a>, String> {
+        let code = assemble(&op.code).map_err(|e| located(op.line, op.via, e))?;
+        let used: Vec<&String> = op.operands.iter().collect();
+        let Rest { bottom, aside, .. } = self.rest(at, pending, later, &used, &[], &[]);
+        let below = |above: &[String]| (bottom.iter().chain(above).cloned().collect::<Vec<_>>(), aside.clone());
+        let layouts = vec![(below(&op.operands), below(&op.results))];
+        Ok(Join {
+            what: "raw instructions",
+            line: op.line,
+            rounds: 1,
+            layouts,
+            body: Box::new(move |_, _| Ok(code.clone())),
+        })
+    }
+
+    /// The ways to lay out the stacks around a loop. One round is scheduled and repeated: the array lies below
+    /// the values the rounds keep, and each round takes its items from the top of it.
+    fn repeated<'a>(
+        &'a self,
+        l: &'a Loop,
+        at: &Layout,
+        pending: &[&Op],
+        later: &HashSet<&String>,
+    ) -> Result<Join<'a>, String> {
+        let (first, taken, count) = (&l.rounds[0], &l.takes[0], l.rounds.len());
+        // the values of before the loop that a round reads
+        let inside = made(first);
+        let mut reads: Vec<&String> = Vec::new();
+        for v in read(first) {
+            if !inside.contains(v) && !self.values.contains_key(v) && !taken.contains(v) && !reads.contains(&v) {
+                reads.push(v);
+            }
+        }
+        // the values kept from round to round, each with what it is before every round and after the last:
+        // the names the loop changes, if it reads them or they are read after it, and what it only reads
+        let kept = |c: &&Vec<String>| reads.contains(&&c[0]) || later.contains(&c[count]);
+        let mut slots: Vec<Vec<String>> = l.chains.iter().filter(kept).cloned().collect();
+        let only_read = reads.iter().filter(|r| l.chains.iter().all(|c| &c[0] != **r));
+        slots.extend(only_read.map(|r| vec![(*r).clone(); count + 1]));
+        // the code of the first round is repeated: every round must be the first with other values
+        let words = |round: usize| {
+            let values = l.takes[round].iter().chain(slots.iter().flat_map(|s| &s[round..round + 2]));
+            let mut words: Vec<(bool, &str)> = values.map(|v| (true, v.as_str())).collect();
+            outline(&l.rounds[round], &mut words);
+            words
+        };
+        let pattern = words(0);
+        let instance = |round: usize| {
+            let (other, mut values) = (words(round), HashMap::new());
+            let same = pattern.iter().zip(&other).all(|(&(named, a), &(also, b))| {
+                named == also
+                    && match named && !self.values.contains_key(a) {
+                        true => *values.entry(a).or_insert(b) == b,
+                        false => a == b,
+                    }
+            });
+            same && pattern.len() == other.len()
+        };
+        if let Some(round) = (1..count).find(|&r| !instance(r)) {
+            let why = "is not like the first: two names stand for one value";
+            return Err(format!("the loop at line {}: round {} {why}", l.line, round + 1));
+        }
+        let left: Vec<&String> = slots.iter().map(|s| &s[count]).collect();
+        let all_taken: Vec<String> = l.takes.iter().rev().flatten().cloned().collect();
+        let used: Vec<&String> = slots.iter().map(|s| &s[0]).collect();
+        let Rest { bottom, between, aside } = self.rest(at, pending, later, &used, &left, &all_taken);
+        // the order of the kept values
+        let kept = |order: &[usize], round: usize| {
+            between.iter().cloned().chain(order.iter().map(|&k| slots[k][round].clone())).collect::<Vec<_>>()
+        };
+        let layout = |order: &[usize], round: usize| {
+            let taken = all_taken.iter().filter(|_| round == 0).cloned();
+            (bottom.iter().cloned().chain(taken).chain(kept(order, round)).collect::<Vec<_>>(), aside.clone())
+        };
+        let orders = orders(slots.len());
+        let layouts = orders.iter().map(|o| (layout(o, 0), layout(o, count))).collect();
+        let round = |o: &Vec<usize>| (taken.iter().cloned().chain(kept(o, 0)).collect::<Vec<_>>(), kept(o, 1));
+        let stacks: Vec<(Vec<String>, Vec<String>)> = orders.iter().map(round).collect();
+        let body = move |k: usize, beams: &[usize]| {
+            let (before, after) = stacks[k].clone();
+            self.compile(first, (before, Vec::new()), &(after, Vec::new()), beams, None)
+        };
+        Ok(Join { what: "loop", line: l.line, rounds: count, layouts, body: Box::new(body) })
+    }
+
+    /// The ways to lay out the stacks around a branch. The values its sides work on lie on top, the condition
+    /// above them. Both sides leave the same stack: a value that is one thing on one side and another on the
+    /// other takes the place of either, or lies on top.
+    fn branched<'a>(&'a self, b: &'a Branch, at: &Layout, pending: &[&Op], later: &HashSet<&String>) -> Join<'a> {
+        let mut inside = made(&b.then);
+        inside.extend(made(&b.other));
+        let sources = b.merges.iter().flat_map(|m| &m[1..]);
+        let mut reads: Vec<&String> = Vec::new();
+        for v in read(&b.then).into_iter().chain(read(&b.other)).chain(sources) {
+            if !inside.contains(v) && !self.values.contains_key(v) && !reads.contains(&v) {
+                reads.push(v);
+            }
+        }
+        let used: Vec<&String> = reads.iter().copied().chain([&b.cond]).collect();
+        let Rest { bottom, aside, .. } = self.rest(at, pending, later, &used, &reads, &[]);
+        let mut stacks: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        for order in orders(reads.len()) {
+            let before: Vec<String> = order.iter().map(|&k| reads[k].clone()).collect();
+            for source in [2, 1] {
+                let mut after: Vec<String> = Vec::new();
+                for v in &before {
+                    let merged = b.merges.iter().find(|m| &m[source] == v && !after.contains(&m[0]));
+                    match (later.contains(v), merged) {
+                        (true, _) => after.push(v.clone()),
+                        (false, Some(m)) => after.push(m[0].clone()),
+                        (false, None) => {}
+                    }
+                }
+                let more: Vec<String> =
+                    b.merges.iter().map(|m| &m[0]).filter(|r| !after.contains(r)).cloned().collect();
+                after.extend(more);
+                if !stacks.iter().any(|s| s.0 == before && s.1 == after) {
+                    stacks.push((before.clone(), after));
+                }
+            }
+        }
+        let below = |above: &[String]| bottom.iter().chain(above).cloned().collect::<Vec<_>>();
+        let layout = |s: &(Vec<String>, Vec<String>)| {
+            let before = below(&s.0).into_iter().chain([b.cond.clone()]).collect();
+            ((before, aside.clone()), (below(&s.1), aside.clone()))
+        };
+        let layouts = stacks.iter().map(layout).collect();
+        let body = move |k: usize, beams: &[usize]| {
+            let (before, after) = &stacks[k];
+            let side = |items: &[Item], source: usize| {
+                let value = |v: &String| b.merges.iter().find(|m| &m[0] == v).map_or(v, |m| &m[source]).clone();
+                let after = (after.iter().map(value).collect(), Vec::new());
+                self.compile(items, (before.clone(), Vec::new()), &after, beams, None)
+            };
+            let (then, other) = (side(&b.then, 1)?, side(&b.other, 2)?);
+            Ok(match (then.is_empty(), other.is_empty()) {
+                (true, false) => [vec![OP_NOTIF], other, vec![OP_ENDIF]].concat(),
+                (_, true) => [vec![OP_IF], then, vec![OP_ENDIF]].concat(),
+                _ => [vec![OP_IF], then, vec![OP_ELSE], other, vec![OP_ENDIF]].concat(),
+            })
+        };
+        Join { what: "branch", line: b.line, rounds: 1, layouts, body: Box::new(body) }
+    }
+}
+
+/// The code of one of the ways to lay out a loop or a branch, scheduled with the beams given.
+type Body<'a> = Box<dyn Fn(usize, &[usize]) -> Result<Vec<u8>, String> + Sync + 'a>;
+
+/// A loop or a branch, and the ways to lay out the stacks around it.
+struct Join<'a> {
+    what: &'static str,
+    line: usize,
+    rounds: usize,
+    /// The stacks before and after, for each way.
+    layouts: Vec<(Layout, Layout)>,
+    /// The code of one round.
+    body: Body<'a>,
+}
+
+/// Where the values lie that a loop or a branch leaves alone: at the bottom of the stack, between a loop's array
+/// and the values it keeps, and on the altstack.
+struct Rest {
+    bottom: Vec<String>,
+    between: Vec<String>,
+    aside: Vec<String>,
 }
 
 /// The names of `owned` whose value is read under another name as well, after the loop gave them their own.
 fn shared(items: &[Item], output: &Layout, owned: &[(String, usize, String)]) -> HashSet<(usize, String)> {
-    fn reads(item: &Item) -> Vec<&Vec<String>> {
-        match item {
-            Item::Op(op) => vec![&op.operands],
-            Item::Loop(l) => l.rounds.iter().flatten().map(|o| &o.operands).chain(&l.chains).collect(),
-        }
-    }
+    let mut all = Vec::new();
+    events(items, &mut all);
     let mut shared = HashSet::new();
-    for (i, item) in items.iter().enumerate() {
-        let Item::Op(Op { results, operands, code, .. }) = item else { continue };
-        let later = || items[i + 1..].iter().flat_map(reads).chain([&output.0, &output.1]);
-        if code.is_empty() && later().any(|names| names.contains(&operands[0])) {
-            shared.extend(owned.iter().filter(|o| o.0 == results[0]).map(|o| (o.1, o.2.clone())));
+    for (i, event) in all.iter().enumerate() {
+        let Event::Own(own, old) = event else { continue };
+        let later = all[i + 1..].iter().any(|e| matches!(e, Event::Read(v) | Event::Kept(v) if v == old));
+        if later || output.0.contains(old) || output.1.contains(old) {
+            shared.extend(owned.iter().filter(|o| &o.0 == *own).map(|o| (o.1, o.2.clone())));
         }
     }
     shared
+}
+
+/// Removes what branches merge without anything reading it, and the branches that then do nothing.
+fn unmerge(items: &mut Vec<Item>, output: &Layout, dropped: &[String]) {
+    fn prune(items: &mut Vec<Item>, used: &HashSet<String>) -> bool {
+        let mut changed = false;
+        for item in items.iter_mut() {
+            match item {
+                Item::Op(_) => {}
+                Item::Loop(l) => l.rounds.iter_mut().for_each(|round| changed |= prune(round, used)),
+                Item::If(b) => {
+                    let merges = b.merges.len();
+                    b.merges.retain(|m| used.contains(&m[0]));
+                    changed |= prune(&mut b.then, used) | prune(&mut b.other, used) | (b.merges.len() < merges);
+                }
+            }
+        }
+        let before = items.len();
+        items.retain(|i| !matches!(i, Item::If(b) if b.then.is_empty() && b.other.is_empty() && b.merges.is_empty()));
+        changed | (items.len() < before)
+    }
+    loop {
+        let mut all = Vec::new();
+        events(items, &mut all);
+        let read = all.iter().filter_map(|e| match e {
+            Event::Read(v) | Event::Kept(v) => Some(*v),
+            _ => None,
+        });
+        let used: HashSet<String> = read.chain(&output.0).chain(&output.1).chain(dropped).cloned().collect();
+        if !prune(items, &used) {
+            return;
+        }
+    }
 }
 
 /// The orders `n` values are tried in: all of them, or for many values the turns of the first and of its reverse.
@@ -951,8 +1333,11 @@ fn orders(n: usize) -> Vec<Vec<usize>> {
     (0..n).flat_map(|k| [turn(k), turn(k).into_iter().rev().collect()]).collect()
 }
 
-/// `f` of every item, a few at a time.
-fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+/// `f` of every item, a few at a time in threads if `threads` says so.
+fn each<T: Sync, R: Send>(items: &[T], threads: bool, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if !threads {
+        return items.iter().map(f).collect();
+    }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut out = Vec::new();
     for chunk in items.chunks(threads) {
@@ -989,6 +1374,7 @@ fn expand<'a>(
         loops: 0,
         own,
         owned: Vec::new(),
+        scheduled: Arc::default(),
     };
     // the constants and parameters
     for (n, _) in &options.params {
@@ -1038,7 +1424,7 @@ fn expand<'a>(
     }
     // the operations, and the stacks after
     let mut items = Vec::new();
-    let scope = Scope { visible: source.functions.len(), via: None, looping: false, top: true };
+    let scope = Scope { visible: source.functions.len(), via: None, top: true };
     x.statements(&source.body, &mut env, scope, &mut items)?;
     let (stack, alt, out_line) = source.output.clone().ok_or("no `out` line")?;
     let side = |names: &[String]| {
@@ -1051,16 +1437,7 @@ fn expand<'a>(
     };
     let output: Layout = (side(&stack)?, side(&alt)?);
     // every item of `in` is read, or dropped by name: an item the leaf ignores is one a spender may change
-    let read: HashSet<&String> = items
-        .iter()
-        .flat_map(|item| match item {
-            Item::Op(op) => op.operands.iter().collect::<Vec<_>>(),
-            Item::Loop(l) => l.rounds.iter().flatten().flat_map(|o| &o.operands).collect(),
-        })
-        .chain(&output.0)
-        .chain(&output.1)
-        .chain(&x.dropped)
-        .collect();
+    let read: HashSet<&String> = read(&items).into_iter().chain(&output.0).chain(&output.1).chain(&x.dropped).collect();
     let never = |n: &str| format!("line {in_line}: {n} is never used; say `drop {n}` if that is meant");
     if let Some(n) = x.arrays.iter().filter(|(_, items)| items.is_some()).map(|(n, _)| n).min() {
         return Err(format!("line {in_line}: no loop takes the items of {n}"));
@@ -1073,8 +1450,8 @@ fn expand<'a>(
 }
 
 /// Builds the leaf that `source` describes: expands it to one program, schedules the code between its loops and
-/// one round of each loop, joins and compresses the result, and verifies the script against the expanded program
-/// before and after compression. Fails if [`check`] finds an error in the script, if it does not leave exactly
+/// branches, one round of each loop and the sides of each branch, joins and compresses the result, and verifies
+/// the script against the expanded program before and after compression. Fails if [`check`] finds an error in the script, if it does not leave exactly
 /// one item, or if it does not take the witness items that `in` names (none of which holds for a
 /// [`piece`](Options::piece)).
 ///
@@ -1100,8 +1477,9 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     // twice: the first time shows which names need a value of their own before a loop
     let first = expand(&source, options, None)?;
     let own = shared(&first.items, &first.output, &first.x.owned);
-    let Expanded { x, items, input, output, witness, lines: (in_line, out_line) } =
+    let Expanded { x, mut items, input, output, witness, lines: (in_line, out_line) } =
         expand(&source, options, Some(own))?;
+    unmerge(&mut items, &output, &x.dropped);
     if !options.piece && (output.0.len() != 1 || !output.1.is_empty() || !input.1.is_empty()) {
         return Err(format!(
             "line {out_line}: a leaf starts with an empty altstack and must leave exactly one item; a part of a leaf \
@@ -1109,23 +1487,13 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
         ));
     }
     // the expanded program, with the source line of each of its lines
-    let ops = || {
-        items.iter().flat_map(|item| match item {
-            Item::Op(op) => std::slice::from_ref(op).iter().collect::<Vec<_>>(),
-            Item::Loop(l) => l.rounds.iter().flatten().collect(),
-        })
-    };
     let mut program = format!("in {} | {}\n", input.0.join(" "), input.1.join(" "));
     program += &format!("out {} | {}\n", output.0.join(" "), output.1.join(" "));
     let mut lines = vec![(in_line, None), (out_line, None)];
-    let constants = x.constants(ops().flat_map(|o| &o.operands).chain(&output.0).chain(&output.1));
+    let constants = x.constants(read(&items).into_iter().chain(&output.0).chain(&output.1));
     lines.extend(constants.lines().map(|_| (0, None)));
     program += &constants;
-    for op in ops() {
-        program += &op.text();
-        lines.push((op.line, op.via));
-    }
-    program += &x.drops(ops());
+    write(&items, &x.dropped, &mut program, &mut lines);
     let expanded = Program::parse(&program).map_err(|e| {
         let at = e.strip_prefix("line ").and_then(|r| r.split_once(": "));
         match at.and_then(|(n, message)| Some((lines.get(n.parse::<usize>().ok()? - 1)?, message))) {
@@ -1135,8 +1503,9 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     })?;
     // the script, and what it is checked against
     let beams = if options.beams.is_empty() { &crate::DEFAULT_BEAMS[..] } else { &options.beams };
-    let blocks = x.blocks(&items, input, &output, beams)?;
-    let plain: Vec<u8> = blocks.iter().flat_map(|(b, code)| code.repeat(b.rounds)).collect();
+    let mut blocks = Vec::new();
+    let plain = x.compile(&items, input, &output, beams, Some(&mut blocks))?;
+    blocks.retain(|b| b.bytes > 0 || b.line > 0);
     let wrong = |what: &str, e: String| format!("internal error, the {what} does not compute the source: {e}");
     expanded.verify(&plain).map_err(|e| wrong("script", e))?;
     let (script, _) = crate::compress(&plain, 0).map_err(|e| e.to_string())?;
@@ -1150,6 +1519,5 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
             return Err(format!("the script does not take the {} witness items of `in`", witness.len()));
         }
     }
-    let blocks = blocks.into_iter().map(|(b, _)| b).collect();
     Ok(Built { script, plain, program, operations: expanded.operations(), witness, blocks, report })
 }

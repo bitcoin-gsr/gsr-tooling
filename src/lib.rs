@@ -6,7 +6,7 @@
 //! - [`anchor`]: bottom-anchored stack addressing, a rewrite that makes deep reads repeat so they compress;
 //! - [`schedule`]: stack code for straight-line code over named values ([`Program`]), checked by running it on
 //!   terms; [`assemble`]: the script of instructions written as text;
-//! - [`build()`]: a whole leaf from one source with constants, functions and loops, scheduled, compressed and
+//! - [`build()`]: a whole leaf from one source with constants, functions, branches and loops, scheduled, compressed and
 //!   verified against the source;
 //! - [`disasm`]: a readable listing; [`attribute`]: a compressed script's bytes by labelled part of its source;
 //!   [`near_duplicates`]: sequences that would compress if a pushed number agreed.

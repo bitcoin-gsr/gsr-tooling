@@ -39,7 +39,11 @@ ok = node ROOT : EQUAL
 - `repeat N:` runs N rounds. `for x in arr:` runs one round per item of an `in` array; `for a, b in arr:` takes
   two per round.
 - In a loop, a name bound before the loop carries its new value to the next round and past the loop. A name first
-  bound inside the loop is gone after each round.
+  bound inside the loop is gone after each round. Loops nest; only a loop at the top level takes an array.
+- `if value:` with an optional `else:` at the same indentation. The value must be 1 or empty (tapscript fails
+  the script on anything else). After the branch a name has the value of the side that ran, if both sides bind
+  it or it was bound before; a name that only one side binds is gone. A rule in a side holds only where the
+  side runs. A swap that depends on a bit is `if bit:` with `l, r = r, l` inside: it becomes `IF SWAP ENDIF`.
 
 ## Commands
 
@@ -62,11 +66,14 @@ name the source line and exit non-zero.
 - Every result and every `in` item must be used, or named in `drop`. After a loop you usually need `drop` for a
   counter or position that the last round still computes. Decide whether it should be checked instead of dropped.
 - A leaf starts with an empty altstack and `out` names exactly one item. Anything else needs `--piece`.
-- No branches, no loop inside a loop, no round count that depends on the witness.
+- No round count that depends on the witness. A name bound before a loop or branch cannot be dropped inside it.
 - Instructions must run straight through and reach only their operands: no `DEPTH`, `IFDUP`, `IF`, `1NEGATE`,
-  macros. `PICK` and `ROLL` with a computed index need a bound right before (`1 AND`, `<c> MIN`, `<c> MOD`, a
+  macros. A branch is an `if` block, not `IF` among the instructions.
+- The way out for code that needs those: `raw results = operands : instructions`. You declare what it takes and
+  leaves; the tool keeps it as written, in place, with the operands on top in the order named. The check trusts
+  the declaration, so keep such lines few and small. `PICK` and `ROLL` with a computed index need a bound right before (`1 AND`, `<c> MIN`, `<c> MOD`, a
   comparison). `TX` needs its 6-byte selector pushed right before it.
-- At most 128 operations between two loops.
+- At most 128 operations between two loops or branches.
 
 ## Getting small scripts
 

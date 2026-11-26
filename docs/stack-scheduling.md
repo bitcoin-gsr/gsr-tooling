@@ -7,8 +7,8 @@ What it writes is checked by running it on the named inputs (`Program::verify`),
 The scheduler keeps the grouping of concatenations as written; only the check knows that it does not matter.
 
 It schedules straight-line code, without loops or branches; the check also takes branches.
-[`gsr build`](build.md) adds constants, functions and loops on top and builds a whole leaf from one source.
-Bytes are the only objective; varops are not counted.
+[`gsr build`](build.md) adds constants, functions, branches and loops on top and builds a whole leaf from one
+source. Bytes are the only objective; varops are not counted.
 
 ## Programs
 
@@ -40,7 +40,7 @@ pos2   = pos              : 1 RSHIFT
 - `if value`, `else` and `end`, each on a line of its own, make a branch: the operations of the first side run
   where the value is true, those of the second where it is not. What a side names is gone at `end`. Right after
   it, `name = a else b` names the value that is `a` of the first side or `b` of the second. A program with
-  branches is for verifying a script; the scheduler takes none.
+  branches is for verifying a script; the scheduler takes none ([`gsr build`](build.md) schedules the sides).
 - `raw results = operands : instructions` holds instructions that are not run on terms, so they may be anything:
   `OP_IF`, `OP_IFDUP`, `OP_DEPTH`. The line declares that they take the operands and leave the results. A script
   must hold them as written, on those operands. A program with `raw` lines is for verifying, as one with branches.

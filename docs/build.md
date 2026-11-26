@@ -1,8 +1,8 @@
 # Building a leaf
 
 `gsr build` turns one source text into the script of a leaf. The source is written in the programs of
-[stack scheduling](stack-scheduling.md), with three additions: values given from outside, functions, and loops
-with a fixed number of rounds. One call schedules the code, joins and compresses it, verifies the result against
+[stack scheduling](stack-scheduling.md), with four additions: values given from outside, functions, branches, and
+loops with a fixed number of rounds. One call schedules the code, joins and compresses it, verifies the result against
 the source and runs `gsr check` on it.
 
 ```
@@ -49,7 +49,27 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
 - **Loops.** `repeat N:` runs its body N times. `for item in path:` runs it once per item of the array `path`,
   from the top of the stack down; `for a, b in pairs:` takes two items a round, `a` from above `b`. What a round
   names is gone after it; a name of before the loop that the body rebinds carries its value to the next round
-  and past the loop. A loop inside a loop is not supported yet (a loop in a function is).
+  and past the loop. Loops go inside loops, branches and functions; only a loop at the top level takes an array.
+- **Branches.** `if value:` runs its body where the value is 1 and the body of an `else:` at the same indentation
+  where it is empty (anything else fails the script: the rule of tapscript). A name that both sides bind, or
+  that was bound before, has the value of the side that ran; a name only one side binds is gone after the
+  branch. A rule in a side holds only where that side runs.
+
+  ```
+  l, r = sibling, node
+  if bit:
+      l, r = r, l          # compiles to IF SWAP ENDIF
+  node = l r : CAT SHA256
+  ```
+- **Raw instructions.** `raw results = operands : instructions` is for code the build cannot look into: its own
+  `OP_IF`, `OP_IFDUP`, `OP_DEPTH`. The line declares what the instructions take and leave. They stay as written
+  and where they are written: the code before brings the operands to the top in the order named, and no
+  operation moves across the line. In a function, they can be called by name.
+
+  ```
+  fn accept(sample) -> ok:
+      raw ok = sample : DUP 0 GREATERTHAN IF 12289 LESSTHAN ENDIF
+  ```
 - **`in` and `out`.** `in` names the witness, bottom of the stack first, and `name[N]` stands for N items that
   one `for` loop takes. `out` names what remains. A leaf starts with an empty altstack and leaves one item;
   `--piece` builds a part of a leaf, with any stacks before and after (`in a b | c`).
@@ -60,9 +80,10 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
 
 1. **Expands** the source to one program without functions and loops (`--program` writes it). Each value gets a
    name of its own: the first value named `node` is `node`, the second `node'2`.
-2. **Schedules** the code between the loops and one round of each loop, each as a program of its own with the
-   stacks at its ends fixed.
-3. **Joins** them, the round's code once per round, and **verifies** the script against the expanded program.
+2. **Schedules** the code between loops and branches, one round of each loop and the two sides of each branch,
+   each as a program of its own with the stacks at its ends fixed.
+3. **Joins** them, the round's code once per round and the sides between `OP_IF`, `OP_ELSE` and `OP_ENDIF`, and
+   **verifies** the script against the expanded program.
 4. **Compresses** the script: the rounds become calls of one macro. The compressed script is verified too.
 5. **Checks** it with `gsr check`. An error fails the build, and so does a script that does not take the witness
    items `in` names.
@@ -94,6 +115,24 @@ what lives past the loop | the array | what the loop does not read | the values 
 So the order of `in` matters: an array is cheapest below the values its loop works on, and above the arrays of
 later loops.
 
+### Branches
+
+Both sides of a branch leave the same stack. Before it, the values the sides work on lie on top, with the
+condition above them:
+
+```
+what lives past the branch | the values the sides read | the condition
+```
+
+- After the branch, a value that differs between the sides lies where the value lay that it is on one side (if
+  nothing reads that one any more), or on top. So `l, r = r, l` on one side is a `SWAP` there and nothing on the
+  other.
+- The build tries the orders of the values as for a loop, and both choices of side. A side without code is left
+  out: `IF … ENDIF`, or `NOTIF … ENDIF`.
+- A value that only one side reads is dropped on the other side, if nothing reads it later.
+- In the expanded program a branch is `if value` … `else` … `end`, followed by one line `name = a else b` for
+  each value that differs. A value that differs but that nothing reads is left out.
+
 ## What is checked
 
 The script is verified against the expanded program, as [`gsr schedule --verify`](stack-scheduling.md#the-check)
@@ -102,6 +141,7 @@ steps 2 to 4 has to be trusted for that, neither the layouts nor the search nor 
 
 Not checked:
 
+- what `raw` instructions do: that they take and leave the items their line declares, and nothing else;
 - that the expansion is right. It is small (inlining and unrolling), and `--program` shows its result;
 - that the source says what the protocol needs. A rule that is missing from the source is missing from the leaf;
 - what the opcodes do, script sizes and varops, as for every scheduled program.
@@ -109,8 +149,16 @@ Not checked:
 ## Limits
 
 - The order of the rules is the tool's: which of two failing rules fails first is not fixed.
-- No branches, no loop inside a loop, no loop whose number of rounds depends on the witness.
-- The code between two loops is one program for the scheduler: at most 128 operations and 250 values.
+- No loop whose number of rounds depends on the witness.
+- The code between two loops or branches is one program for the scheduler: at most 128 operations and 250
+  values. The scheduler does not look across them: the layouts around a loop or a branch are chosen with the
+  code next to it, not with all of the leaf.
+- The values a branch works on are moved to the top of the stack before it, also where reaching down from one
+  side would be shorter.
+- `raw` instructions are found in the script by their bytes. If the code scheduled around them happens to hold
+  the same bytes, the build fails with an internal error: use an ordinary operation for one or two opcodes.
+- `raw` instructions take and leave items of the stack only, not of the altstack.
+- Two `raw` lines with the same instructions and operands both run, but the check cannot tell one from two.
 - Expressions are still opcodes (`a b : ADD`), rules are opcodes that fail, and `OP_TX` fields are selector
   bytes.
 - A value pushed in two stretches of code is pushed twice. `gsr anchor` is not part of the build.

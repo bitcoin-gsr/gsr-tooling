@@ -22,8 +22,8 @@ implemented by [jmoik/bitcoin `gsr`](https://github.com/jmoik/bitcoin/tree/gsr) 
   stack code of few bytes, choosing the order of the operations and the copies and moves between them. The result
   is checked by running it on the named inputs as terms, independently of the search; the same check verifies
   hand-written code against a program. See [docs/stack-scheduling.md](docs/stack-scheduling.md).
-- **Building a leaf** (`gsr build`): one source text with constants, functions and loops with a fixed number of
-  rounds, over the programs of `gsr schedule`. One call schedules the code, joins and compresses it (the rounds of
+- **Building a leaf** (`gsr build`): one source text with constants, functions, branches and loops with a fixed
+  number of rounds, over the programs of `gsr schedule`. One call schedules the code, joins and compresses it (the rounds of
   a loop become one macro), verifies the script against the source and runs `gsr check` on it: a Merkle path of
   eight levels is 13 lines and 63 bytes. See [docs/build.md](docs/build.md).
 - **Analysis**: `gsr disasm` lists a script readably; `gsr attribute` splits a compressed script's bytes over

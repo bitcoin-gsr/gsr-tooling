@@ -159,9 +159,19 @@ fn says_where_the_source_is_wrong() {
     assert_eq!(err("y = x : SHA256\nrepeat 2:\ny = y : SHA256"), "line 6: an indented block must follow");
     assert_eq!(err("y = x : SHA256\n  y = y : SHA256"), "line 6: unexpected indentation");
     assert_eq!(err("y = x : SHA256\nrepeat 0:\n    y = y : SHA256"), "line 6: a loop has 1 to 4096 rounds, not 0");
+    assert_eq!(err("y = x : SHA256\nif x:\n    drop y"), "line 6: y is dropped in the branch, but defined before it");
     assert_eq!(
-        err("y = x : SHA256\nrepeat 2:\n    repeat 2:\n        y = y : SHA256"),
-        "line 7: a loop inside a loop is not supported yet"
+        err("y = x : SHA256\nif 1:\n    y = y : SHA256"),
+        "line 6: the condition is a constant: the branch is decided"
+    );
+    assert_eq!(
+        err("y = x : SHA256\nelse:\n    y = y : SHA256"),
+        "line 6: `else:` follows the block of an `if`, at its indentation"
+    );
+    assert_eq!(err("if x:\n    y = x : SHA256"), "line 4: y is not defined");
+    assert_eq!(
+        err("y = x : SHA256\nif x:\n    t = y : SHA256"),
+        "line 7: t is never used; list it in `out`, or say `drop t` if that is meant"
     );
     assert_eq!(err("for a in x:\n    y = a : SHA256"), "line 5: x is not an array of `in`");
     assert_eq!(err("y = x : SHA256\nconst DUP = 1"), "line 6: DUP is the name of an opcode");
@@ -199,4 +209,196 @@ fn says_where_the_source_is_wrong() {
     assert_eq!(text(&with(&[("K", "5")]).unwrap().plain), "5 ADD");
     assert_eq!(with(&[("J", "5")]).unwrap_err(), "J is not a `param` of the source");
     assert_eq!(with(&[("K", "five")]).unwrap_err(), "param K: five is not a number, 0x hex or \"text\"");
+}
+
+const SWAPPED: &str = "\
+param ROOT
+const LEVELS = 8
+in  path[LEVELS] leaf pos
+out ok
+node = leaf : SHA256
+for sibling in path:
+    bit = pos : 1 AND
+    l, r = sibling, node
+    if bit:
+        l, r = r, l
+    node = l r : CAT SHA256
+    pos = pos : 1 RSHIFT
+drop pos
+ok = node ROOT : EQUAL
+";
+
+#[test]
+fn builds_branches() {
+    // a swap that depends on a bit of the witness
+    let root = format!("0x{}", "ab".repeat(32));
+    let built = build(SWAPPED, &options(&[("ROOT", &root)], false)).unwrap();
+    assert_eq!((built.script.len(), built.plain.len()), (67, 142));
+    let round = "TUCK SWAP 2SWAP 1 AND NOTIF SWAP ENDIF CAT SHA256 SWAP 1 RSHIFT ";
+    assert_eq!(text(&built.plain), format!("SWAP SHA256 SWAP {}DROP <32B> EQUAL", round.repeat(8)));
+    let merged = "if bit'2\nelse\nend\nl'2 = node'2 else path'2\nr'2 = path'2 else node'2\n";
+    assert!(built.program.contains(merged), "{}", built.program);
+    let program = Program::parse(&built.program).unwrap();
+    program.verify(&built.script).unwrap();
+    // the other side of the branch is another script
+    let at = built.plain.iter().position(|&b| b == 0x64).unwrap();
+    let mut other = built.plain.clone();
+    other[at] = 0x63;
+    let wrong = program.verify(&other).unwrap_err();
+    assert!(
+        wrong.starts_with("the script leaves the stack [EQUAL(ROOT, SHA256(CAT((bit'8 ? ") && wrong.len() < 400,
+        "{wrong}"
+    );
+    // rules on one side, a value named on both sides, a branch in a branch
+    let source = "\
+fn pick(a, b, which) -> r:
+    r = a
+    if which:
+        r = b
+in  a b c which deep
+out ok
+x = pick(a, b, which)
+if deep:
+    y = x c : CAT SHA256
+    if which:
+        y = y : HASH160
+    else:
+        = c 3 : EQUALVERIFY
+else:
+    y = c x : CAT SHA256
+ok = y which : EQUAL
+";
+    let built = build(source, &options(&[], false)).unwrap();
+    let script = "OVER 2ROT ROT IF NIP ELSE DROP ENDIF 2SWAP SWAP 2SWAP SWAP IF OVER CAT SHA256 SWAP 2 PICK IF DROP \
+                  HASH160 ELSE 3 EQUALVERIFY ENDIF ELSE CAT SHA256 ENDIF EQUAL";
+    assert_eq!(text(&built.plain), script);
+    let merged = "if which\nelse\nend\nr = b else a\n";
+    assert!(built.program.contains(merged) && built.program.contains("\ny'5 = y'3 else y'4\n"), "{}", built.program);
+    // a loop in a branch, a branch that changes what a loop keeps, a loop in a loop
+    let source = "\
+in  acc n flag
+out acc
+if flag:
+    repeat 4:
+        acc = acc : SHA256
+repeat 3:
+    odd = n : 1 AND
+    if odd:
+        acc = acc n : CAT HASH160
+    repeat 2:
+        acc = acc : SHA256
+    n = n : 1 RSHIFT
+drop n
+";
+    let built = build(source, &options(&[], false)).unwrap();
+    let round = "TUCK 1 AND IF OVER CAT HASH160 ENDIF SHA256 SHA256 SWAP 1 RSHIFT ";
+    assert_eq!(
+        text(&built.plain),
+        format!("ROT SWAP IF SHA256 SHA256 SHA256 SHA256 ENDIF SWAP {}DROP", round.repeat(3))
+    );
+    let blocks = [(0, 2), (3, 6), (0, 1), (6, 13), (0, 1)];
+    assert_eq!(built.blocks.iter().map(|b| (b.line, b.bytes)).collect::<Vec<_>>(), blocks);
+    assert_eq!((built.script.len(), built.plain.len()), (31, 49));
+}
+
+#[test]
+fn builds_raw_instructions() {
+    // instructions that the build does not look into: they stay as written, where they are written
+    let source = "\
+const K = 7
+fn either(h, flag) -> x:
+    raw x = h flag : IF SHA256 ELSE HASH160 K ADD ENDIF
+in  a b n m
+out ok
+h = a b : CAT SHA256
+x = either(h, n)
+repeat 2:
+    x = either(x, m)
+raw = n : IFDUP NOTIF 1 VERIFY ENDIF
+ok = x a : EQUAL
+";
+    let built = build(source, &options(&[], false)).unwrap();
+    let either = "IF SHA256 ELSE HASH160 7 ADD ENDIF";
+    let script = format!(
+        "ROT 2OVER SWAP ROT CAT SHA256 SWAP {either} OVER {either} OVER {either} NIP SWAP IFDUP NOTIF 1 VERIFY ENDIF \
+         EQUAL"
+    );
+    assert_eq!(text(&built.plain), script);
+    assert!(built.program.contains("raw x'2 = x m : IF SHA256 ELSE HASH160 7 ADD ENDIF\n"), "{}", built.program);
+    let program = Program::parse(&built.program).unwrap();
+    program.verify(&built.script).unwrap();
+    assert!(program.trace(&built.plain).unwrap().contains("\nIF SHA256 ELSE HASH160 7 ADD ENDIF  a n m x'2\n"));
+    // other instructions in their place are not the program's
+    let at = built.plain.iter().position(|&b| b == 0xa9).unwrap();
+    let mut other = built.plain.clone();
+    other[at] = 0xa8;
+    assert!(program.verify(&other).is_err());
+    assert_eq!(error("in a\nout b\nraw b = a"), "line 3: expected `raw results = operands : instructions`");
+    assert_eq!(error("in a\nout b\nraw b = a : NOSUCH"), "line 3: NOSUCH: not an opcode, a number, 0x hex or \"text\"");
+}
+
+/// A random source: operations, rules, renames and raw instructions on a few names, in branches and loops of up
+/// to three levels.
+fn random_source(seed: u64) -> String {
+    fn block(random: &mut dyn FnMut(usize) -> usize, names: &[&str], depth: usize, left: &mut usize) -> String {
+        let (pad, mut text) = (" ".repeat(4 * depth), String::new());
+        for _ in 0..1 + random(3) {
+            let (x, y) = (names[random(names.len())], names[random(names.len())]);
+            let nested = depth < 3 && *left > 0;
+            let line = match random(12) {
+                0 => format!("{x} = {x} {y} : CAT SHA256"),
+                1 => format!("{x} = {y} {x} : ADD"),
+                2 => format!("{x} = {x} : 1 RSHIFT"),
+                3 => format!("= {x} {y} : EQUALVERIFY"),
+                4 if x != y => format!("{x}, {y} = {y}, {x}"),
+                5 => format!("raw {x} = {x} {y} : IF SHA256 ELSE HASH160 ENDIF"),
+                6..=8 if nested => {
+                    *left -= 1;
+                    let mut branch = format!("if {x}:\n{}", block(random, names, depth + 1, left));
+                    if random(2) == 0 {
+                        branch += &format!("{pad}else:\n{}", block(random, names, depth + 1, left));
+                    }
+                    branch.trim_end().to_string()
+                }
+                9..=10 if nested => {
+                    *left -= 1;
+                    format!("repeat {}:\n{}", 2 + random(2), block(random, names, depth + 1, left))
+                        .trim_end()
+                        .to_string()
+                }
+                _ => format!("{x} = {x} : HASH160"),
+            };
+            text += &format!("{pad}{line}\n");
+        }
+        text
+    }
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut random = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % n
+    };
+    let names = &["a", "b", "c", "d", "e"][..1 + random(5)];
+    let turned = random(names.len());
+    let out: Vec<&str> = (0..names.len()).map(|i| names[(i + turned) % names.len()]).collect();
+    format!("in {}\nout {}\n{}", names.join(" "), out.join(" "), block(&mut random, names, 0, &mut 4))
+}
+
+/// Whatever the source, the script that `build` gives computes it: `build` checks that itself, so a layout that
+/// does not fit at a loop, a branch or raw instructions shows as an internal error.
+#[test]
+fn builds_random_sources() {
+    // GSR_FUZZ sets how many sources to try
+    let count = std::env::var("GSR_FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
+    let options = Options { params: Vec::new(), beams: vec![20], piece: true };
+    let mut built = 0;
+    for seed in 0..count {
+        let source = random_source(seed);
+        match build(&source, &options) {
+            Ok(_) => built += 1,
+            Err(e) => assert!(e.ends_with("the loop does nothing"), "{e}\n{source}"),
+        }
+    }
+    assert!(10 * built > 9 * count, "{built}");
 }
