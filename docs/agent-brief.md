@@ -36,6 +36,13 @@ ok = node ROOT : EQUAL
 - `fn name(values) -> results:` is inlined. A call with one result can stand where a value goes:
   `node = thash(adrs(level, pos), node)`. A function sees only its values and the constants, and calls only
   functions defined above it.
+- `sub name(values) -> results:` is a function compiled once: every call runs the same code, and the compressed
+  script holds it once as a macro. Use it for a primitive called many times (a field multiplication, a curve
+  step). Each result must be made by an operation of the body, and the body must read every value it takes.
+- `hint q:<65536 m:<256` takes values from the witness that the leaf only checks (a quotient, an inverse). In a
+  function, a sub or a loop body each call or round gets its own. Read each where it is declared, in one stretch
+  of code (not inside a nested loop or branch, not on both sides of a loop); not in an `if` side yet. The
+  witness ends with the hints in the order `witness` lists them; generate their values in that order.
 - `repeat N:` runs N rounds. `for x in arr:` runs one round per item of an `in` array; `for a, b in arr:` takes
   two per round. `for j in 0..8:` names the round number, and `const W = [3, 5, 9]` is a list read as `W[j]`:
   both are values, named among the operands (`x = acc j W[j] : ADD MUL`), never among the instructions.
@@ -69,7 +76,8 @@ gsr build part.gsr --piece        # a part of a leaf: any stacks, e.g. `in a b |
 
 The script goes to stdout or `-o`. A JSON summary goes to stderr: `bytes`, `plain_bytes`, `witness` (item names,
 first witness item first), `witness_sizes`, `given` (sizes of `in` that nothing in the leaf checks), `blocks`
-(bytes per stretch of code and per loop round) and the `check` report. Errors
+(bytes per stretch of code and per loop round), `subs` (bytes of each body and how often it runs) and the
+`check` report. Errors
 name the source line and exit non-zero.
 
 ## Rules that will stop you

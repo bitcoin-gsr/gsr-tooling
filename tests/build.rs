@@ -714,3 +714,151 @@ fn builds_a_piece_above_the_limits_of_the_search() {
         assert!(built.script.len() < built.plain.len(), "{cost:?}: {} {}", built.script.len(), built.plain.len());
     }
 }
+
+/// A multiplication modulo `p` checked against a quotient and a remainder from the witness, compiled once.
+const MULMOD: &str = "
+const P = 251
+sub mulmod(a, b, p) -> r:
+    hint q:<65536 m:<256
+    x = a b : MUL
+    y = q p : MUL
+    z = y m : ADD
+    = z x : NUMEQUALVERIFY
+    r = m p : OVER GREATERTHAN VERIFY
+";
+
+/// Calls of `mulmod` in straight-line code, nested in another sub and in a loop, with a hint at the top level.
+fn mulmod_source(sub: &str) -> String {
+    let rest = "
+sub cube(a) -> r:
+    s = mulmod(a, a, P)
+    r = mulmod(s, a, P)
+
+in x:<256 y:<256
+out ok
+hint h:<256
+x = x h : ADD 251 MOD
+x = mulmod(x, y, P)
+x = cube(x)
+for j in 0..4:
+    x = mulmod(x, y, P)
+    x = x j : ADD
+ok = x : 0NOTEQUAL
+";
+    (MULMOD.to_string() + rest).replace("sub ", sub)
+}
+
+/// A sub is compiled once and every call runs its code; the hints its body reads, each call its own, are read
+/// off the altstack in the order the witness lists them, and the script is verified against the program with
+/// the sub inlined as a function, which is the same program `fn` gives.
+#[test]
+fn builds_subs_that_read_hints() {
+    let source = mulmod_source("sub ");
+    let built = build(&source, &options(&[], false)).unwrap();
+    assert_eq!(built.subs.iter().map(|s| (s.name.as_str(), s.calls)).collect::<Vec<_>>(), [("mulmod", 7), ("cube", 1)]);
+    let mulmod = built.subs[0].bytes;
+    // every call writes the body out; the hints are the last items of the witness, the first read deepest
+    assert_eq!(built.hints.len(), 15);
+    assert_eq!(built.witness[..3], ["x", "y", "h"]);
+    assert_eq!(built.witness[2..], built.hints[..]);
+    assert_eq!(built.witness_sizes[3], "a number below 65536");
+    assert_eq!(built.plain[..15], [0x6b; 15]);
+    assert_eq!(built.report.witness_items, Some(vec![17]));
+    let program = Program::parse(&built.program).unwrap();
+    program.verify(&built.plain).unwrap();
+    program.verify(&built.script).unwrap();
+    // the expanded program is the one of functions, with `hint` lines, and `gsr schedule` takes it
+    let expanded = expand_source(&source, &options(&[], false)).unwrap();
+    assert_eq!(expanded, expand_source(&mulmod_source("fn "), &options(&[], false)).unwrap());
+    assert!(expanded.contains("hint q'7:<65536\n") && !expanded.contains("sub") && !expanded.contains("raw"));
+    let found = gsr::schedule_greedy(&Program::parse(&expanded).unwrap(), Cost::Bytes).unwrap();
+    assert_eq!(found.hints.len(), 15);
+    // the body is one macro of the compressed script
+    let functions = build(&mulmod_source("fn "), &options(&[], false)).unwrap();
+    assert!(built.script.len() < functions.script.len(), "{} {}", built.script.len(), functions.script.len());
+    assert!(mulmod > 10 && built.script.len() < 15 + 2 * mulmod + 7 * 8, "{mulmod} {}", built.script.len());
+}
+
+/// A body of some tens of bytes called 20 times compresses to about one body and the calls.
+#[test]
+fn a_sub_compresses_to_one_body() {
+    let mut source = String::from(
+        "
+sub mix(a, b) -> c:
+    x = a b : CAT SHA256
+    y = x a : CAT SHA256 16 LEFT
+    z = y b : CAT SHA256
+    c = z x y : CAT CAT SHA256 20 LEFT
+
+in v k
+out v
+",
+    );
+    for _ in 0..20 {
+        source += "v = mix(v, k)\n";
+    }
+    source += "drop k\n";
+    let built = build(&source, &options(&[], true)).unwrap();
+    let body = built.subs[0].bytes;
+    assert!(body >= 20, "{body}");
+    assert!(built.plain.len() >= 20 * body);
+    assert!(built.script.len() <= body + 20 * 4 + 8, "{body} {}", built.script.len());
+    Program::parse(&built.program).unwrap().verify(&built.script).unwrap();
+}
+
+#[test]
+fn refuses_what_subs_and_hints_do_not_do_yet() {
+    let wrong = [
+        ("sub f(a) -> r:\n    r = a\nin x\nout y\ny = f(x)\n", "sub f: its result r is not made in it"),
+        ("sub f(a, b) -> r, s:\n    r = a b : ADD\n    s = r\nin x z\nout y\ny, w = f(x, z)\ndrop w\n", "its results r and s are one value"),
+        ("sub f(a, b) -> r:\n    r = 5 : 1ADD\n    drop a b\nin x z\nout y\ny = f(x, z)\n", "it never reads a"),
+        ("sub f(a) -> r:\n    hint q\n    r = a q : CAT\nin x c\nout y\nif c:\n    x = f(x)\ny = x : SHA256\n", "a `hint` inside a side of an `if` is not done yet"),
+        ("in x c\nout y\nif c:\n    hint q\n    x = x q : CAT\ny = x : SHA256\n", "a `hint` inside a side of an `if` is not done yet"),
+        ("in x\nout y\nhint q\nfor j in 0..3:\n    x = x q j : ADD ADD\ny = x : SHA256\n", "the hint q is read where it is not declared"),
+        ("in x\nout y\nhint q\nz = x q : ADD\nfor j in 0..3:\n    z = z j : ADD\ny = z q : ADD\n", "the hint q is read on both sides of a loop"),
+        ("in x\nout y\nhint q\nraw y = x q : CAT\n", "raw instructions read the hint q"),
+        ("in x\nout y\ntable T = x\ny = T x : 0 PICK\n", "does not take tables yet"),
+        ("in x\nout y\nfor j in 0..2:\n    sub f(a) -> b:\n        b = a : 1ADD\n    x = x j : ADD\ny = x : SHA256\n", "`sub` goes at the top level"),
+    ];
+    for (source, message) in wrong {
+        let e = error(source);
+        assert!(e.contains(message), "{source}\n{e}");
+    }
+    let piece = |source: &str| build(source, &options(&[], true)).err().unwrap();
+    let e = piece("in x | k\nout y | k\nhint q\ny = x q k : CAT CAT\n");
+    assert!(e.contains("keeps the altstack items of `in` where they are"), "{e}");
+    // in a piece the hints wait above altstack items that stay where they are
+    let built = build("in x | k\nout y | k\nhint q\ny = x q : CAT\n", &options(&[], true)).unwrap();
+    assert_eq!((text(&built.script), built.hints.clone()), ("FROMALTSTACK CAT".into(), vec!["q".to_string()]));
+    // a value named `sub` is no sub
+    build("in x\nout y\nsub = x : SHA256\ny = sub : SHA256\n", &options(&[], false)).unwrap();
+}
+
+/// 5,000 calls of a sub that reads two hints, with an operation between each two, build in seconds.
+#[test]
+fn builds_thousands_of_calls() {
+    let mut source = MULMOD.to_string() + "in x:<256 y:<256\nout ok\n";
+    for i in 0..5000 {
+        source += &format!("x = mulmod(x, y, P)\nx = x {} : ADD\n", i % 7 + 1);
+    }
+    source += "ok = x : 0NOTEQUAL\n";
+    let started = std::time::Instant::now();
+    let built = build(&source, &options(&[], false)).unwrap();
+    let total = started.elapsed();
+    let started = std::time::Instant::now();
+    let program = Program::parse(&built.program).unwrap();
+    program.verify(&built.plain).unwrap();
+    program.verify(&built.script).unwrap();
+    let verified = started.elapsed() / 2;
+    let started = std::time::Instant::now();
+    gsr::compress_for(&built.plain, 0, None).unwrap();
+    let compressed = started.elapsed();
+    eprintln!(
+        "5,000 calls: {} bytes, {} before compression, built in {total:?}: verified in {verified:?} each time, \
+         compressed in {compressed:?}",
+        built.script.len(),
+        built.plain.len()
+    );
+    assert_eq!(built.hints.len(), 10_000);
+    assert!(total.as_secs() < 60, "{total:?}");
+}

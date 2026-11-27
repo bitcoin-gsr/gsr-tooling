@@ -1,8 +1,9 @@
 # Building a leaf
 
 `gsr build` turns one source text into the script of a leaf. The source is written in the programs of
-[stack scheduling](stack-scheduling.md), with four additions: values given from outside, functions, branches, and
-loops with a fixed number of rounds. One call schedules the code, joins and compresses it, verifies the result against
+[stack scheduling](stack-scheduling.md), with these additions: values given from outside, functions, functions
+compiled once (`sub`), values from the witness that the leaf only checks (`hint`), branches, and loops with a fixed
+number of rounds. One call schedules the code, joins and compresses it, verifies the result against
 the source and runs `gsr check` on it.
 
 ```
@@ -59,6 +60,32 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
   `name(values)` alone if it has no results; a call with one result may stand where a value goes, in a call or
   among operands: `node = thash(adrs(level, pos), node)`. Functions are inlined, see only their values and the
   constants, and call only functions defined above them.
+- **Subs.** `sub name(values) -> results:` is written and called as a function is, and means the same: the
+  program the script is verified against is the one `fn` gives. The difference is how it is compiled: the body is
+  compiled once, with its operands on top of the stack in the order written and its results left on top in
+  order, and every call runs that code, which the scheduler places as one operation of the caller. Written out
+  at every call, the body becomes one macro of the compressed script. A sub may hold operations, calls of the
+  functions and subs above it, loops, branches, `raw` lines and hints. For now each result must be a value of
+  its own that an operation of the body makes (not a value it takes, a constant or another result), and the
+  body must read every value it takes.
+
+  ```
+  sub mulmod(a, b, p) -> r:
+      hint q:<65536 m:<256
+      x = a b : MUL
+      y = q p : MUL
+      z = y m : ADD
+      = z x : NUMEQUALVERIFY
+      r = m p : OVER GREATERTHAN VERIFY
+  ```
+- **Hints.** `hint q:<65536 m:<256` declares values that the witness gives and the leaf only checks: a quotient,
+  a remainder, an inverse. The line goes at the top level, in the body of a function or a sub and in the body of
+  a loop; each time it is expanded it declares new values, one each round of a loop and one each call of a
+  function. Their sizes are taken as given, and `given` lists them. Each must be read by an operation, in the
+  block that declares it (not in a loop or branch inside it), in one stretch of code between loops, branches and
+  `raw` lines. A hint inside a side of an `if`, also through a call, is refused for now. They wait on the
+  altstack in the order the script reads them, the first on top, and each comes off with one
+  `OP_FROMALTSTACK` where it is read, inside a sub's body too ([Hints](#hints)).
 - **Loops.** `repeat N:` runs its body N times. `for item in path:` runs it once per item of the array `path`,
   from the top of the stack down; `for a, b in pairs:` takes two items a round, `a` from above `b`. What a round
   names is gone after it; a name of before the loop that the body rebinds carries its value to the next round
@@ -103,8 +130,8 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
 
 ## What the build does
 
-1. **Expands** the source to one program without functions and loops (`--program` writes it, without searching
-   for a script). Each value gets a
+1. **Expands** the source to one program without functions, subs and loops (`--program` writes it, without
+   searching for a script). Each value gets a
    name of its own: the first value named `node` is `node`, the second `node'2`. The program is read for the
    [sizes](stack-scheduling.md#sizes) of its values (`--sizes` lists them): a value that is not of the size
    declared for it fails the build, and so does an opcode that cannot pass, such as an `OP_EQUALVERIFY` of 20
@@ -118,7 +145,8 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
    items `in` names.
 
 The summary on stderr has the sizes, the witness items in order (`witness`) with the size of each (`witness_sizes`),
-the bytes of each stretch of code and the report of the check. `given` lists the sizes of `in` that no rule of the
+the bytes of each stretch of code, each sub with the bytes of its body and how often it runs (`subs`, for a
+source with subs), and the report of the check. `given` lists the sizes of `in` that no rule of the
 source establishes: the leaf relies on them, and nothing in it checks them. `unrolling_charge` is what the macros
 cost in varops (300 per unrolled instruction and reference, plus the write cost of the unrolled script): a spend
 that is limited by its varops and not by its bytes gets heavier through macros, as
@@ -193,11 +221,51 @@ what lives past the branch | the values the sides read | the condition
 - In the expanded program a branch is `if value` … `else` … `end`, followed by one line `name = a else b` for
   each value that differs. A value that differs but that nothing reads is left out.
 
+### Subs
+
+Each sub that the leaf runs is compiled once, in the order the subs are defined: its body is expanded on values
+of its own, as every call expands it, and compiled as the code between loops and branches is, from its
+operands to its results, with loops and branches laid out as anywhere else. A call is then, in the code of the
+caller, a [raw operation](stack-scheduling.md#raw-operations): the body's code on the call's operands, leaving
+its results, and taking off the altstack the hints of this call in the order the body reads them, through its
+own calls and the rounds of its loops. The scheduler places it like any other operation. The summary lists
+each sub with the bytes of its body and how often the script runs it (`subs`).
+
+The compression is the one of every script: the body is written out at every call in the plain script, and the
+compression makes it a macro. A body of 22 bytes called 20 times is 460 bytes before compression and 53 after
+(119 with `fn`); 5,000 calls of a 13-byte body that reads two hints, with an addition between each two, build in
+5 seconds to 172 bytes (100,001 before compression, of which 10,000 are the prologue), against 226 bytes and 12
+seconds with `fn`.
+
+### Hints
+
+A leaf's witness is the items of `in`, then the hints in the order the script reads them, the first one read
+deepest; the script begins with one `OP_TOALTSTACK` for each, which puts the first one read on top of the
+altstack. `witness` and `witness_sizes` in the summary list the hints by their names in the expanded program
+(`q`, `q'2`, … in the order their lines were expanded), so a generator computes their values in that order. A
+piece (`--piece`) has no prologue: its hints wait on the altstack above its altstack items, which must then
+stay where they are.
+
+The order is chosen where the hints are read: the scheduler places the hints of a stretch of code as
+[`gsr schedule`](stack-scheduling.md#hints) does, the rounds of a loop read theirs in the order its first round
+reads its own, and the order of the script is that of its stretches, rounds and calls in turn.
+
+The build keeps one invariant for that: wherever code reads hints, itself or through a call, the only items above
+the hints still waiting on the altstack are ones that this code put there itself. So a loop parks values on the
+altstack between its rounds only where no hint is read from the loop on to the end of the code it is part of
+(where none is, the layouts are tried as before), and the altstack items of a piece stay below the hints. A
+branch and `out … | rest` put nothing on the altstack across code that reads hints.
+
 ## What is checked
 
 The script is verified against the expanded program, as [`gsr schedule --verify`](stack-scheduling.md#the-check)
 does it: it leaves exactly the outputs and applies exactly the program's opcodes to the same operands. Nothing of
-steps 2 to 4 has to be trusted for that, neither the layouts nor the search nor the compression.
+steps 2 to 4 has to be trusted for that, neither the layouts nor the search nor the compression. Subs are inlined
+in that program as functions are, so neither the compilation of a body nor the order of the hints is trusted:
+for a leaf the program takes the hints as its last inputs, in the order of the witness, and the script with its
+prologue is verified, plain and compressed; for a piece the program has its hints placed in that order on the
+altstack (`Program::with_hints`). `--program` writes the expanded program with its `hint` lines and no trace of
+the subs; `gsr schedule` takes it.
 
 The sizes are checked on the expanded program, apart from the script: they hold for whatever script computes
 the program.
@@ -229,6 +297,11 @@ Not checked:
 - `raw` instructions are found in the script by their bytes. If the code scheduled around them happens to hold
   the same bytes, the build fails with an internal error: use an ordinary operation for one or two opcodes.
 - `raw` instructions take and leave items of the stack only, not of the altstack.
+- Hints inside a side of a branch, a hint read in another stretch of code than the one that declares it, and
+  `table` lines are not done yet. A sub has no parameters of its own known at compile time (a constant it is
+  called with is an operand like any other), and its results are values its body makes. A hint read inside a
+  sub's body costs no more than its `OP_FROMALTSTACK`.
+- Where hints are read, a loop keeps the values its rounds work on on the main stack.
 - Two `raw` lines with the same instructions and operands both run, but the check cannot tell one from two.
 - Expressions are still opcodes (`a b : ADD`), rules are opcodes that fail, and `OP_TX` fields are selector
   bytes, whose sizes are not followed.

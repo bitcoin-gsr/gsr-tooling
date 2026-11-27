@@ -35,6 +35,7 @@ const OP_IF: u8 = 0x63;
 const OP_NOTIF: u8 = 0x64;
 const OP_ELSE: u8 = 0x67;
 const OP_ENDIF: u8 = 0x68;
+const OP_TOALTSTACK: u8 = 0x6b;
 const MAX_ROUNDS: usize = 4096;
 /// The varops a macro adds for each instruction it substitutes (BIP 440).
 const SUBSTITUTED: u64 = 300;
@@ -87,6 +88,21 @@ pub struct Built {
     pub blocks: Vec<Block>,
     /// What [`check`] says about `script`.
     pub report: Report,
+    /// The hints in the order the script reads them, the first on top of the altstack; for a leaf they are the
+    /// last items of `witness`, the first read deepest, and the script begins with an `OP_TOALTSTACK` for each.
+    pub hints: Vec<String>,
+    /// Each `sub` the script calls: its code is written out at every call.
+    pub subs: Vec<Sub>,
+}
+
+/// A `sub` of a source, compiled once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sub {
+    pub name: String,
+    /// The bytes of its body.
+    pub bytes: usize,
+    /// How often the script runs it.
+    pub calls: usize,
 }
 
 fn is_name(s: &str) -> bool {
@@ -202,10 +218,18 @@ enum Stmt {
         then: Vec<(usize, Stmt)>,
         other: Vec<(usize, Stmt)>,
     },
+    /// `hint names`: values from the witness, new ones each time the line is expanded.
+    Hint {
+        names: Vec<String>,
+        sizes: Sizes,
+    },
 }
 
 struct Function {
     name: String,
+    /// `sub`: compiled once, every call runs the same code; else inlined.
+    sub: bool,
+    line: usize,
     params: Vec<String>,
     results: Vec<String>,
     body: Vec<(usize, Stmt)>,
@@ -336,8 +360,13 @@ fn statement(text: &str) -> Result<Stmt, String> {
     if table.is_some_and(|(name, values)| name.split_whitespace().count() == 1 && !values.contains(':')) {
         return Err("`table` is for `gsr schedule` and `ProgramBuilder`: `gsr build` does not take tables yet".into());
     }
-    if keyword(text, "hint").is_some() && !text.contains('=') {
-        return Err("`hint` is for `gsr schedule` and `ProgramBuilder`: `gsr build` does not take hints yet".into());
+    if let Some(rest) = keyword(text, "hint").filter(|_| !text.contains('=')) {
+        let (rest, sizes) = sized(rest)?;
+        let names = names(&rest)?;
+        if names.is_empty() {
+            return Err("expected `hint name name:size …`".into());
+        }
+        return Ok(Stmt::Hint { names, sizes });
     }
     if let Some(rest) = keyword(text, "raw") {
         return match statement(rest)? {
@@ -360,6 +389,9 @@ fn statement(text: &str) -> Result<Stmt, String> {
     if ["in", "out", "fn", "param", "const"].contains(&word) && keyword(text, word).is_some() {
         return Err(format!("`{word}` goes at the top level"));
     }
+    if defines_sub(text) {
+        return Err("`sub` goes at the top level".into());
+    }
     let Some((left, right)) = text.split_once('=') else {
         return Ok(Stmt::Call { results: Vec::new(), call: call(text)?, sizes: Vec::new() });
     };
@@ -377,6 +409,18 @@ fn statement(text: &str) -> Result<Stmt, String> {
         return Err("no instructions".into());
     }
     Ok(Stmt::Op { results, operands, code, raw: false, sizes })
+}
+
+/// Whether `text` is the head of a `sub`: `sub name(values) -> results:`, and not a line about a value named
+/// `sub`.
+fn defines_sub(text: &str) -> bool {
+    keyword(text, "sub").is_some_and(|rest| {
+        let head = rest.split('(').next().unwrap_or_default().trim();
+        rest.ends_with(':')
+            && rest.contains('(')
+            && is_name(head)
+            && !rest.split('(').next().unwrap_or_default().contains('=')
+    })
 }
 
 /// Names, numbers and calls `name(values)`, whose values may be calls themselves.
@@ -538,8 +582,14 @@ fn parse(text: &str) -> Result<Source, String> {
             }
             source.declared.push(Declared { name: n, value: v, list, param, line });
             reader.at += 1;
-        } else if let Some(rest) = keyword(text, "fn") {
-            let expected = "expected `fn name(values) -> results:`";
+        } else if let Some((rest, sub)) = keyword(text, "fn")
+            .map(|r| (r, false))
+            .or(keyword(text, "sub").filter(|_| defines_sub(text)).map(|r| (r, true)))
+        {
+            let expected = match sub {
+                true => "expected `sub name(values) -> results:`",
+                false => "expected `fn name(values) -> results:`",
+            };
             let signature = rest.strip_suffix(':').ok_or(fail(expected.into()))?;
             let (head, results) = signature.split_once("->").unwrap_or((signature, ""));
             let (n, params) =
@@ -555,7 +605,7 @@ fn parse(text: &str) -> Result<Source, String> {
             }
             reader.at += 1;
             let body = reader.block(0)?;
-            source.functions.push(Function { name: n, params, results, body, sizes: (taken, given) });
+            source.functions.push(Function { name: n, sub, line, params, results, body, sizes: (taken, given) });
         } else if let Some(rest) = keyword(text, "in") {
             let (rest, sizes) = sized(rest).map_err(fail)?;
             source.sizes.0 = sizes;
@@ -599,9 +649,24 @@ struct Op {
     via: Option<usize>,
     /// Its instructions are not looked into: they run where they are written, on a stack laid out for them.
     raw: bool,
+    /// A call of a `sub`: raw code (`hex:…` once the sub is compiled) that the scheduler places, which takes
+    /// `hints` off the altstack in the order the body reads them.
+    call: bool,
+    hints: Vec<String>,
 }
 
 impl Op {
+    fn new(
+        results: Vec<String>,
+        operands: Vec<String>,
+        code: String,
+        line: usize,
+        via: Option<usize>,
+        raw: bool,
+    ) -> Op {
+        Op { results, operands, code, line, via, raw, call: false, hints: Vec::new() }
+    }
+
     /// The operation as a line of a program; without instructions, it gives a value another name.
     fn text(&self) -> String {
         self.line(&self.results)
@@ -609,6 +674,10 @@ impl Op {
 
     /// The line, with `results` for its results: their names, each with or without a size.
     fn line(&self, results: &[String]) -> String {
+        if self.call {
+            let hints = if self.hints.is_empty() { String::new() } else { format!(" | {}", self.hints.join(" ")) };
+            return format!("raw {} = {}{hints} : {}\n", results.join(" "), self.operands.join(" "), self.code);
+        }
         let (raw, colon) = (if self.raw { "raw " } else { "" }, if self.code.is_empty() { "" } else { " : " });
         format!("{raw}{} = {}{colon}{}\n", results.join(" "), self.operands.join(" "), self.code)
     }
@@ -655,6 +724,18 @@ enum Item {
     Op(Op),
     Loop(Loop),
     If(Branch),
+    /// `hint`: the values it declares, with its line.
+    Hint(Vec<String>, usize, Option<usize>),
+    /// A call of a `sub`: the operation the code of the caller runs, and the body inlined, which the expanded
+    /// program holds as it would hold the body of a function.
+    Call(Box<SubCall>),
+}
+
+/// A call of a `sub`.
+struct SubCall {
+    op: Op,
+    sub: usize,
+    items: Vec<Item>,
 }
 
 /// What items do with values, in the order of the program.
@@ -693,6 +774,8 @@ fn events<'a>(items: &'a [Item], out: &mut Vec<Event<'a>>) {
                     out.extend([Event::Read(then), Event::Read(other), Event::Made(result)]);
                 }
             }
+            Item::Hint(names, ..) => out.extend(names.iter().map(Event::Made)),
+            Item::Call(c) => events(&c.items, out),
         }
     }
 }
@@ -743,8 +826,39 @@ fn outline<'a>(items: &'a [Item], out: &mut Vec<(bool, &'a str)>) {
                 out.push((false, "end"));
                 out.extend(b.merges.iter().flatten().map(|v| (true, v.as_str())));
             }
+            Item::Hint(names, ..) => {
+                out.push((false, "hint"));
+                out.extend(names.iter().map(|v| (true, v.as_str())));
+            }
+            Item::Call(c) => outline(&c.items, out),
         }
     }
+}
+
+/// The hints `items` declare, in the order declared: in loops round by round, in calls the hints of the body.
+fn declared_hints(items: &[Item]) -> Vec<&String> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Item::Hint(names, ..) => out.extend(names),
+            Item::Call(c) => out.extend(declared_hints(&c.items)),
+            Item::Loop(l) => l.rounds.iter().for_each(|r| out.extend(declared_hints(r))),
+            Item::If(b) => out.extend(declared_hints(&b.then).into_iter().chain(declared_hints(&b.other))),
+            Item::Op(_) => {}
+        }
+    }
+    out
+}
+
+/// Whether `items` read a hint, also through calls and inside loops.
+fn reads_hints(items: &[Item], hints: &HashSet<String>) -> bool {
+    items.iter().any(|item| match item {
+        Item::Op(op) => op.operands.iter().any(|v| hints.contains(v)),
+        Item::Call(c) => !c.op.hints.is_empty() || reads_hints(&c.items, hints),
+        Item::Loop(l) => l.rounds.iter().any(|r| reads_hints(r, hints)),
+        Item::If(b) => reads_hints(&b.then, hints) || reads_hints(&b.other, hints),
+        Item::Hint(..) => false,
+    })
 }
 
 /// `items` as lines of a program, loops written out; `lines` is given the source line of each. A value among
@@ -811,6 +925,16 @@ fn write(
                     }
                     b.merges.iter().for_each(|m| checks(&m[0], text, lines));
                 }
+                Item::Hint(names, line, via) => {
+                    for h in names {
+                        let size = declared.get(h.as_str()).into_iter().flatten().find(|d| d.made);
+                        let size = size.map_or(String::new(), |d| format!(":{}", d.size));
+                        put(text, lines, (*line, *via), &format!("hint {h}{size}\n"));
+                        checks(h, text, lines);
+                    }
+                }
+                // a sub is inlined as a function is
+                Item::Call(c) => level(&c.items, dropped, declared, text, lines, made),
             }
         }
     }
@@ -823,8 +947,11 @@ fn write(
 }
 
 type Env = HashMap<String, String>;
-/// Scripts and the varops of their copies and moves, by the program they were scheduled from and the beam widths.
-type Scheduled = HashMap<(String, Vec<usize>), (Vec<u8>, u64)>;
+/// Scripts, the varops of their copies and moves and the order they read hints in, by the program they were
+/// scheduled from and the beam widths.
+type Scheduled = HashMap<(String, Vec<usize>), Piece>;
+/// The code of a piece, the varops of its copies and moves, and the hints in the order it reads them.
+type Piece = (Vec<u8>, u64, Vec<String>);
 
 /// Code, with its bytes counted as the script holds them, the rounds of loops in it once as a macro does, and the
 /// varops of its copies and moves each time it runs, every round of the loops in it included.
@@ -833,6 +960,8 @@ struct Made {
     script: Vec<u8>,
     once: usize,
     varops: u64,
+    /// The hints in the order the code reads them.
+    hints: Vec<String>,
 }
 /// The code of the rounds and sides that are in the script, and the ways they are laid out.
 type Settled = (HashSet<Vec<u8>>, Vec<Way>);
@@ -846,6 +975,8 @@ struct Scope {
     via: Option<usize>,
     /// Outside of functions and branches, where a loop may take an array of `in`.
     top: bool,
+    /// Inside a side of a branch, also through a call.
+    branch: bool,
 }
 
 fn located(line: usize, via: Option<usize>, error: String) -> String {
@@ -889,6 +1020,8 @@ struct Expander<'a> {
     declared: Vec<Stated>,
     /// What the pieces are scheduled for.
     cost: Cost,
+    /// The hints declared, every value of each.
+    hints: HashSet<String>,
 }
 
 impl Expander<'_> {
@@ -1030,7 +1163,7 @@ impl Expander<'_> {
                 let base = if self.lists.contains_key(&head) { head } else { format!("{number}_") };
                 let value = self.fresh(&base);
                 let (results, operands) = (vec![value.clone()], Vec::new());
-                let op = Op { results, operands, code: literal, line, via: scope.via, raw: false };
+                let op = Op::new(results, operands, literal, line, scope.via, false);
                 self.listed.push((round, key, op));
                 Ok(value)
             }
@@ -1070,10 +1203,19 @@ impl Expander<'_> {
             inner.insert(p.clone(), self.resolve(a, line, env, scope, out)?);
         }
         self.declare(&f.sizes.0, &inner, line, scope.via, false)?;
-        let scope = Scope { visible: index, via: scope.via.or(Some(line)), top: false };
-        self.statements(&f.body, &mut inner, scope, out)?;
+        let operands: Vec<String> = f.params.iter().map(|p| inner[p].clone()).collect();
+        let via = scope.via;
+        let scope = Scope { visible: index, via: scope.via.or(Some(line)), top: false, branch: scope.branch };
+        // a sub is inlined as a function is, and the caller's code runs it as one operation
+        let mut body = Vec::new();
+        self.statements(&f.body, &mut inner, scope, if f.sub { &mut body } else { out })?;
         let result = |r: &String| inner.get(r).cloned().ok_or(format!("{}: its result {r} is not defined", f.name));
         let results = f.results.iter().map(result).collect::<Result<Vec<_>, _>>()?;
+        if f.sub {
+            let mut op = Op::new(results.clone(), operands, String::new(), line, via, false);
+            op.call = true;
+            out.push(Item::Call(Box::new(SubCall { op, sub: index, items: body })));
+        }
         self.declare(&f.sizes.1, &inner, line, scope.via.filter(|&via| via != line), false)?;
         Ok(results)
     }
@@ -1126,7 +1268,7 @@ impl Expander<'_> {
                     made.push(self.fresh(r));
                     env.insert(r.clone(), made[made.len() - 1].clone());
                 }
-                out.push(Item::Op(Op { results: made, operands, code, line, via: scope.via, raw: *raw }));
+                out.push(Item::Op(Op::new(made, operands, code, line, scope.via, *raw)));
                 self.declare(sizes, env, line, scope.via, true)?;
             }
             Stmt::Call { results, call, sizes } => {
@@ -1159,6 +1301,20 @@ impl Expander<'_> {
                 }
                 self.declare(sizes, env, line, scope.via, false)?;
             }
+            Stmt::Hint { names, sizes } => {
+                if scope.branch {
+                    return Err("a `hint` inside a side of an `if` is not done yet".into());
+                }
+                let mut made = Vec::new();
+                for n in names {
+                    self.bindable(n)?;
+                    made.push(self.fresh(n));
+                    env.insert(n.clone(), made[made.len() - 1].clone());
+                }
+                self.hints.extend(made.iter().cloned());
+                out.push(Item::Hint(made, line, scope.via));
+                self.declare(sizes, env, line, scope.via, true)?;
+            }
             Stmt::Drop(names) => {
                 for n in names {
                     self.dropped.push(env.remove(n).ok_or(format!("{n} is not defined"))?);
@@ -1173,7 +1329,7 @@ impl Expander<'_> {
                 outer.sort();
                 let mut side = |stmts: &[(usize, Stmt)]| {
                     let (mut names, mut items) = (env.clone(), Vec::new());
-                    self.statements(stmts, &mut names, Scope { top: false, ..scope }, &mut items)?;
+                    self.statements(stmts, &mut names, Scope { top: false, branch: true, ..scope }, &mut items)?;
                     match outer.iter().find(|n| !names.contains_key(*n)) {
                         Some(gone) => Err(format!("{gone} is dropped in the branch, but defined before it")),
                         None => Ok((items, names)),
@@ -1257,7 +1413,7 @@ impl Expander<'_> {
                     let (own, value) = (self.fresh(n), env[n].clone());
                     self.owned.push((own.clone(), id.0, id.1));
                     let (results, operands) = (vec![own.clone()], vec![value]);
-                    out.push(Item::Op(Op { results, operands, code: String::new(), line, via: scope.via, raw: false }));
+                    out.push(Item::Op(Op::new(results, operands, String::new(), line, scope.via, false)));
                     env.insert(n.clone(), own);
                 }
                 let mut chains: Vec<Vec<String>> = outer.iter().map(|n| vec![env[n].clone()]).collect();
@@ -1266,14 +1422,9 @@ impl Expander<'_> {
                     let taken = named(self, r);
                     let round = self.round(body, (names, sizes, line), &taken, &outer, env, inside)?;
                     // the number is pushed before the round, if the round reads it
-                    let number = from.filter(|_| read(&round).contains(&&taken[0])).map(|from| Op {
-                        results: taken.clone(),
-                        operands: Vec::new(),
-                        code: (from + r).to_string(),
-                        line,
-                        via: scope.via,
-                        raw: false,
-                    });
+                    let number = from
+                        .filter(|_| read(&round).contains(&&taken[0]))
+                        .map(|from| Op::new(taken.clone(), Vec::new(), (from + r).to_string(), line, scope.via, false));
                     // and so are the values of lists it reads
                     let mut given: Vec<Op> = number.into_iter().collect();
                     if from.is_some() {
@@ -1356,14 +1507,26 @@ impl Expander<'_> {
         }
         let mut text = format!("in {} | {}\n", stack.join(" "), alt.join(" "));
         text += &format!("out {} | {}\n", stack_after.join(" "), alt_after.join(" "));
+        // the hints the operations read, and those calls take
+        let mut hints: Vec<&String> = Vec::new();
+        for op in ops {
+            for h in op.operands.iter().filter(|v| self.hints.contains(*v)).chain(&op.hints) {
+                if !hints.contains(&h) {
+                    hints.push(h);
+                }
+            }
+        }
+        if !hints.is_empty() {
+            text += &format!("hint {}\n", hints.iter().map(|h| h.as_str()).collect::<Vec<_>>().join(" "));
+        }
         text += &self.constants(ops.iter().flat_map(|o| &o.operands).chain(&stack_after).chain(&alt_after));
         text.extend(ops.iter().map(|o| o.text()));
         Some(text + &self.drops(ops.iter().flat_map(|o| &o.results).collect()))
     }
 
-    /// The code of a piece, and the varops of its copies and moves.
-    fn code(&self, before: &Layout, after: &Layout, ops: &[&Op], beams: &[usize]) -> Result<(Vec<u8>, u64), String> {
-        let Some(text) = self.piece(before, after, ops) else { return Ok((Vec::new(), 0)) };
+    /// The code of a piece, the varops of its copies and moves, and the hints in the order it reads them.
+    fn code(&self, before: &Layout, after: &Layout, ops: &[&Op], beams: &[usize]) -> Result<Piece, String> {
+        let Some(text) = self.piece(before, after, ops) else { return Ok((Vec::new(), 0, Vec::new())) };
         let key = (text, beams.to_vec());
         if let Some(code) = self.scheduled.lock().expect("no thread panicked").get(&key) {
             return Ok(code.clone());
@@ -1372,7 +1535,7 @@ impl Expander<'_> {
         // rounds of loops, and most of the rest
         let substituted = if self.cost == Cost::Varops { SUBSTITUTED } else { 0 };
         let (found, varops) = schedule_charged(&Program::parse(&key.0)?, beams, self.cost, substituted)?;
-        let code = (found.script, varops);
+        let code = (found.script, varops, found.hints);
         self.scheduled.lock().expect("no thread panicked").insert(key, code.clone());
         Ok(code)
     }
@@ -1413,7 +1576,15 @@ impl Expander<'_> {
             live.extend(read(std::slice::from_ref(item)));
         }
         later.reverse();
-        let (mut script, mut once, mut varops) = (Vec::new(), 0, 0);
+        // whether hints are read from each item on: values may be parked on the altstack only where none are,
+        // as they would lie above the hints still waiting there
+        let mut hinted = vec![false; items.len() + 1];
+        if !self.hints.is_empty() {
+            for i in (0..items.len()).rev() {
+                hinted[i] = hinted[i + 1] || reads_hints(std::slice::from_ref(&items[i]), &self.hints);
+            }
+        }
+        let (mut script, mut once, mut varops, mut hints) = (Vec::new(), 0, 0, Vec::new());
         let (mut at, mut pending): (Layout, Vec<&Op>) = (input, Vec::new());
         let mut last = None;
         for (i, item) in items.iter().enumerate() {
@@ -1422,8 +1593,13 @@ impl Expander<'_> {
                     pending.push(op);
                     continue;
                 }
+                Item::Call(c) => {
+                    pending.push(&c.op);
+                    continue;
+                }
+                Item::Hint(..) => continue,
                 Item::Op(op) => self.raw(op, &at, &pending, &later[i])?,
-                Item::Loop(l) => self.repeated(l, &at, &pending, &later[i])?,
+                Item::Loop(l) => self.repeated(l, &at, &pending, &later[i], !hinted[i])?,
                 Item::If(b) => self.branched(b, &at, &pending, &later[i]),
             };
             let Join { what, line, rounds, pushes, first, every, near, layout, body } = &join;
@@ -1432,8 +1608,10 @@ impl Expander<'_> {
             // follow, the code after it
             let rest: Option<Vec<&Op>> = items[i + 1..]
                 .iter()
+                .filter(|x| !matches!(x, Item::Hint(..)))
                 .map(|x| match x {
                     Item::Op(op) if !op.raw => Some(op),
+                    Item::Call(c) => Some(&c.op),
                     _ => None,
                 })
                 .collect();
@@ -1486,7 +1664,7 @@ impl Expander<'_> {
                     let before = self.code(&at, &stacks, &pending, beams)?;
                     let after = match &rest {
                         Some(rest) => self.code(&then, output, rest, beams)?,
-                        None => (Vec::new(), 0),
+                        None => (Vec::new(), 0, Vec::new()),
                     };
                     if self.cost == Cost::Varops {
                         let round = match beams == LAYOUT_BEAM {
@@ -1533,14 +1711,28 @@ impl Expander<'_> {
             }
             let (stacks, then) = layout(&best);
             let before = self.code(&at, &stacks, &pending, beams);
-            let (before, before_varops) =
+            let (before, before_varops, before_hints) =
                 before.map_err(|e| format!("the code before the {what} at line {line}: {e}"))?;
+            hints.extend(before_hints);
             let made = body(&best, beams, settled).map_err(fail)?;
             // code that the script has already counts as a reference to it
             let compared = match settled || beams != LAYOUT_BEAM {
                 true => body(&best, &LAYOUT_BEAM, false).map_err(fail)?,
                 false => made.clone(),
             };
+            // the hints each round reads, in the order the first reads its own
+            match item {
+                Item::Loop(l) if !made.hints.is_empty() => {
+                    let first = declared_hints(&l.rounds[0]);
+                    let at = |h: &String| first.iter().position(|f| *f == h).expect("a hint of the first round");
+                    let order: Vec<usize> = made.hints.iter().map(at).collect();
+                    for round in &l.rounds {
+                        let own = declared_hints(round);
+                        hints.extend(order.iter().map(|&k| own[k].clone()));
+                    }
+                }
+                _ => hints.extend(made.hints.iter().cloned()),
+            }
             let (round, counted) = (made.script, made.once.min(self.counted(&compared)));
             varops += before_varops + made.varops * *rounds as u64;
             if settled {
@@ -1566,7 +1758,7 @@ impl Expander<'_> {
             }
             (at, pending, last) = (then, Vec::new(), Some((*what, *line)));
         }
-        let (end, end_varops) = self.code(&at, output, &pending, beams).map_err(|e| match last {
+        let (end, end_varops, end_hints) = self.code(&at, output, &pending, beams).map_err(|e| match last {
             Some((what, line)) => format!("the code after the {what} at line {line}: {e}"),
             None => e,
         })?;
@@ -1575,7 +1767,8 @@ impl Expander<'_> {
         }
         once += end.len();
         script.extend(end);
-        Ok(Made { script, once, varops: varops + end_varops })
+        hints.extend(end_hints);
+        Ok(Made { script, once, varops: varops + end_varops, hints })
     }
 
     /// Where the values lie that a loop or a branch leaves alone. It comes at the stacks `at` after `pending`,
@@ -1636,7 +1829,9 @@ impl Expander<'_> {
             every: None,
             near: Box::new(|_| Vec::new()),
             layout: Box::new(move |_| stacks.clone()),
-            body: Box::new(move |_, _, _| Ok(Made { script: code.clone(), once: code.len(), varops: 0 })),
+            body: Box::new(move |_, _, _| {
+                Ok(Made { script: code.clone(), once: code.len(), varops: 0, hints: Vec::new() })
+            }),
         })
     }
 
@@ -1648,6 +1843,7 @@ impl Expander<'_> {
         at: &Layout,
         pending: &[&Op],
         later: &HashSet<&String>,
+        park: bool,
     ) -> Result<Join<'a>, String> {
         let (first, taken, count) = (&l.rounds[0], &l.takes[0], l.rounds.len());
         // what is pushed before a round lies on top of the stack when it starts
@@ -1729,10 +1925,12 @@ impl Expander<'_> {
         let mut ways: Vec<Way> = orders(n).into_iter().map(|o| (o, 0)).collect();
         {
             let known = self.settled.lock().expect("no thread panicked");
-            let like: Vec<Way> = known.1.iter().filter(|w| w.0.len() == n && !ways.contains(w)).cloned().collect();
+            let like = known.1.iter().filter(|w| w.0.len() == n && !ways.contains(w) && (park || w.1 == 0));
+            let like: Vec<Way> = like.cloned().collect();
             ways.extend(like);
         }
-        let every = (n <= MAX_SPLIT).then(|| {
+        // where hints are read while values would be parked, the ways on the stack only
+        let every = (n <= MAX_SPLIT && park).then(|| {
             let orders = permutations(n);
             (0..=n).flat_map(|away| orders.iter().map(move |o| (o.clone(), away))).collect::<Vec<Way>>()
         });
@@ -1746,7 +1944,7 @@ impl Expander<'_> {
                 (order, away)
             };
             // a value of the stack to the top of the altstack, and one of the altstack to the top of the stack
-            next.extend((0..on).map(|i| moved(i, n - 1, away + 1)));
+            next.extend((0..on).filter(|_| park).map(|i| moved(i, n - 1, away + 1)));
             next.extend((on..n).map(|i| moved(i, on, away - 1)));
             // a value to another place of its stack
             for (low, high) in [(0, on), (on, n)] {
@@ -1829,7 +2027,7 @@ impl Expander<'_> {
                 (_, true) => [vec![OP_IF], then, vec![OP_ENDIF]].concat(),
                 _ => [vec![OP_IF], then, vec![OP_ELSE], other, vec![OP_ENDIF]].concat(),
             };
-            Ok(Made { script, once, varops })
+            Ok(Made { script, once, varops, hints: Vec::new() })
         };
         Join {
             what: "branch",
@@ -1910,7 +2108,8 @@ fn unmerge(items: &mut Vec<Item>, output: &Layout, dropped: &[String]) {
         let mut changed = false;
         for item in items.iter_mut() {
             match item {
-                Item::Op(_) => {}
+                Item::Op(_) | Item::Hint(..) => {}
+                Item::Call(c) => changed |= prune(&mut c.items, used),
                 Item::Loop(l) => l.rounds.iter_mut().for_each(|round| changed |= prune(round, used)),
                 Item::If(b) => {
                     let merges = b.merges.len();
@@ -1994,6 +2193,7 @@ fn expand<'a>(
         settled: Arc::default(),
         declared: Vec::new(),
         cost: options.cost,
+        hints: HashSet::new(),
     };
     // the constants and parameters
     for (n, _) in &options.params {
@@ -2060,7 +2260,7 @@ fn expand<'a>(
     }
     // the operations, and the stacks after
     let mut items = Vec::new();
-    let scope = Scope { visible: source.functions.len(), via: None, top: true };
+    let scope = Scope { visible: source.functions.len(), via: None, top: true, branch: false };
     x.statements(&source.body, &mut env, scope, &mut items)?;
     let (stack, alt, out_line) = source.output.clone().ok_or("no `out` line")?;
     let side = |names: &[String]| {
@@ -2084,6 +2284,199 @@ fn expand<'a>(
         return Err(never(v));
     }
     Ok(Expanded { x, items, input, output, witness, lines: (in_line, out_line) })
+}
+
+/// A `sub` compiled once: its code, and for each hint it reads, in that order, its place among the hints it
+/// declares.
+struct Compiled {
+    code: Vec<u8>,
+    order: Vec<usize>,
+}
+
+/// The values made by operations of `items`, in loops and branches too, not by `hint` lines or by a new name for
+/// a value.
+fn made_by_operations(items: &[Item]) -> HashSet<&String> {
+    let mut out = HashSet::new();
+    for item in items {
+        match item {
+            Item::Op(op) if !op.code.is_empty() => out.extend(&op.results),
+            Item::Call(c) => out.extend(&c.op.results),
+            Item::Loop(l) => l.rounds.iter().for_each(|r| out.extend(made_by_operations(r))),
+            Item::If(b) => {
+                out.extend(made_by_operations(&b.then));
+                out.extend(made_by_operations(&b.other));
+                out.extend(b.merges.iter().map(|m| &m[0]));
+            }
+            Item::Op(_) | Item::Hint(..) => {}
+        }
+    }
+    out
+}
+
+/// Gives every call of a compiled sub among `items` its code and its hints, in the order its body reads them.
+fn fill(items: &mut [Item], compiled: &HashMap<usize, Compiled>) {
+    for item in items {
+        match item {
+            Item::Call(c) => {
+                if let Some(sub) = compiled.get(&c.sub) {
+                    let declared: Vec<String> = declared_hints(&c.items).into_iter().cloned().collect();
+                    c.op.code = format!("hex:{}", sub.code.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                    c.op.hints = sub.order.iter().map(|&k| declared[k].clone()).collect();
+                }
+                fill(&mut c.items, compiled);
+            }
+            Item::Loop(l) => l.rounds.iter_mut().for_each(|r| fill(r, compiled)),
+            Item::If(b) => {
+                fill(&mut b.then, compiled);
+                fill(&mut b.other, compiled);
+            }
+            Item::Op(_) | Item::Hint(..) => {}
+        }
+    }
+}
+
+/// How often each sub runs in `items`, its calls from other subs included.
+fn calls(items: &[Item], out: &mut HashMap<usize, usize>) {
+    for item in items {
+        match item {
+            Item::Call(c) => {
+                *out.entry(c.sub).or_default() += 1;
+                calls(&c.items, out);
+            }
+            Item::Loop(l) => l.rounds.iter().for_each(|r| calls(r, out)),
+            Item::If(b) => {
+                calls(&b.then, out);
+                calls(&b.other, out);
+            }
+            Item::Op(_) | Item::Hint(..) => {}
+        }
+    }
+}
+
+/// The name a source gives a value: `q` for `q'3`.
+fn source_name(value: &str) -> &str {
+    value.split('\'').next().unwrap_or(value)
+}
+
+/// Checks that each hint of `items` is read in one stretch of the code that declares it, between the same loops,
+/// branches and raw instructions: it comes off the altstack there, and is not carried to another stretch. A
+/// call reads the hints of its body where it runs. `outputs` are read at the end.
+fn check_hints(items: &[Item], hints: &HashSet<String>, outputs: &[String]) -> Result<(), String> {
+    let mut here: HashSet<&String> = HashSet::new();
+    for item in items {
+        match item {
+            Item::Hint(names, ..) => here.extend(names),
+            Item::Call(c) => here.extend(declared_hints(&c.items)),
+            _ => {}
+        }
+    }
+    let (mut stretch, mut read_in): (usize, HashMap<String, usize>) = (0, HashMap::new());
+    let is_hint = |v: &&String| hints.contains(*v);
+    let mut read = |h: &String, line: usize, via: Option<usize>, stretch: usize| {
+        let name = source_name(h);
+        if !here.contains(h) {
+            let why = "a hint is read in the block that declares it, not in a loop or a branch inside it";
+            return Err(located(line, via, format!("the hint {name} is read where it is not declared: {why}")));
+        }
+        match read_in.insert(h.clone(), stretch) {
+            Some(other) if other != stretch => Err(located(
+                line,
+                via,
+                format!(
+                    "the hint {name} is read on both sides of a loop, a branch or raw instructions: a hint comes off \
+                     the altstack once, and is read in one stretch of code"
+                ),
+            )),
+            _ => Ok(()),
+        }
+    };
+    for item in items {
+        match item {
+            Item::Op(op) if !op.raw => {
+                for h in op.operands.iter().filter(is_hint) {
+                    read(h, op.line, op.via, stretch)?;
+                }
+            }
+            Item::Call(c) => {
+                for h in c.op.operands.iter().filter(is_hint).chain(declared_hints(&c.items)) {
+                    read(h, c.op.line, c.op.via, stretch)?;
+                }
+            }
+            Item::Hint(..) => {}
+            Item::Op(op) => {
+                if let Some(h) = op.operands.iter().find(is_hint) {
+                    let why = "read it with an operation, and give raw instructions the result";
+                    return Err(located(
+                        op.line,
+                        op.via,
+                        format!("raw instructions read the hint {}: {why}", source_name(h)),
+                    ));
+                }
+                stretch += 1;
+            }
+            Item::Loop(l) => {
+                l.rounds.iter().try_for_each(|r| check_hints(r, hints, &[]))?;
+                stretch += 1;
+            }
+            Item::If(b) => {
+                if hints.contains(&b.cond) {
+                    let why = "name a value an operation makes of it";
+                    return Err(located(b.line, b.via, format!("a hint is the condition of a branch: {why}")));
+                }
+                check_hints(&b.then, hints, &[])?;
+                check_hints(&b.other, hints, &[])?;
+                stretch += 1;
+            }
+        }
+    }
+    for h in outputs.iter().filter(is_hint) {
+        read(h, 0, None, stretch)?;
+    }
+    Ok(())
+}
+
+/// The body of a sub expanded once: the expander that named its values, its items, and the values of its
+/// parameters and results.
+type Canonical<'a> = (Expander<'a>, Vec<Item>, Vec<String>, Vec<String>);
+
+impl<'a> Expander<'a> {
+    /// The body of sub `index` expanded on parameters of its own, as every call expands it: the expander that
+    /// named its values, its items, and the values of its parameters and results. Fails where the body does not
+    /// keep to what a sub must: each result a value of its own made by an operation of the body, and each
+    /// parameter read.
+    fn canonical(&self, index: usize) -> Result<Canonical<'a>, String> {
+        let f = &self.functions[index];
+        let fail = |e: String| located(f.line, None, format!("sub {}: {e}", f.name));
+        let mut x = self.clone();
+        (x.own, x.dropped) = (None, Vec::new());
+        let mut env = Env::new();
+        let params: Vec<String> = f.params.iter().map(|p| x.fresh(p)).collect();
+        env.extend(f.params.iter().cloned().zip(params.iter().cloned()));
+        let scope = Scope { visible: index, via: None, top: false, branch: false };
+        let mut items = Vec::new();
+        x.statements(&f.body, &mut env, scope, &mut items)?;
+        let result = |r: &String| env.get(r).cloned().ok_or(fail(format!("its result {r} is not defined")));
+        let results = f.results.iter().map(result).collect::<Result<Vec<_>, _>>()?;
+        let made = made_by_operations(&items);
+        for (k, (r, name)) in results.iter().zip(&f.results).enumerate() {
+            if results[..k].contains(r) {
+                return Err(fail(format!(
+                    "its results {} and {name} are one value: give each result its own",
+                    f.results[results[..k].iter().position(|x| x == r).expect("found")]
+                )));
+            }
+            if !made.contains(r) {
+                let why = "a result of a sub is a value an operation of its body makes, not one it takes, a constant or a hint";
+                return Err(fail(format!("its result {name} is not made in it: {why}")));
+            }
+        }
+        let read = read(&items);
+        if let Some(p) = f.params.iter().zip(&params).find(|(_, v)| !read.contains(v)) {
+            return Err(fail(format!("it never reads {}: a sub reads every value it takes", p.0)));
+        }
+        unmerge(&mut items, &(results.clone(), Vec::new()), &x.dropped);
+        Ok((x, items, params, results))
+    }
 }
 
 /// A source expanded to one program, before any code is scheduled.
@@ -2154,6 +2547,29 @@ fn front<'a>(source: &'a Source, options: &Options) -> Result<Front<'a>, String>
     Ok(Front { x, items, input, output, witness, program, expanded })
 }
 
+/// The expanded program `program` with its hints as the last inputs of the stack, in the order `hints` (the first
+/// read deepest), with the sizes declared for them: what the script of a leaf, which puts them on the altstack
+/// itself, is verified against.
+fn hinted_inputs(program: &str, hints: &[String]) -> String {
+    let mut sizes: HashMap<&str, &str> = HashMap::new();
+    let mut rest = String::new();
+    for line in program.lines().skip(1) {
+        match line.strip_prefix("hint ") {
+            Some(names) => {
+                for word in names.split_whitespace() {
+                    let name = word.split(':').next().unwrap_or(word);
+                    sizes.insert(name, word);
+                }
+            }
+            None => rest += &format!("{line}\n"),
+        }
+    }
+    let first = program.lines().next().unwrap_or_default();
+    let (stack, alt) = first.split_once(" | ").unwrap_or((first, ""));
+    let added: Vec<&str> = hints.iter().map(|h| sizes.get(h.as_str()).copied().unwrap_or(h)).collect();
+    format!("{} {} | {alt}\n{rest}", stack.trim_end(), added.join(" "))
+}
+
 /// The program that [`build`] expands `source` to and verifies its script against, without the search for the
 /// script: functions inlined, loops written out, every value with a name of its own. The sizes are followed, so
 /// a size that does not hold and an opcode that cannot pass are errors here as in [`build`].
@@ -2186,17 +2602,71 @@ pub fn expand_source(source: &str, options: &Options) -> Result<String, String> 
 /// ```
 pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     let source = parse(source)?;
-    let Front { x, items, input, output, witness, program, expanded } = front(&source, options)?;
-    // the script, and what it is checked against
+    let Front { x, mut items, input, output, witness, program, expanded } = front(&source, options)?;
     let beams = if options.beams.is_empty() { &crate::DEFAULT_BEAMS[..] } else { &options.beams };
+    // the hints lie on the altstack above the altstack inputs of a piece: these stay where they are
+    if !x.hints.is_empty() {
+        let kept = output.1.starts_with(&input.1)
+            && !input.1.iter().any(|v| read(&items).contains(&v) || output.0.contains(v));
+        if !kept {
+            return Err("a source with hints keeps the altstack items of `in` where they are, below the hints".into());
+        }
+    }
+    // each sub that runs, compiled once in the order defined, and every call of it given its code
+    let mut runs = HashMap::new();
+    calls(&items, &mut runs);
+    let (mut compiled, mut subs) = (HashMap::new(), Vec::new());
+    for (index, f) in source.functions.iter().enumerate().filter(|(i, _)| runs.contains_key(i)) {
+        let (cx, mut body, params, results) = x.canonical(index)?;
+        fill(&mut body, &compiled);
+        let fail = |e: String| located(f.line, None, format!("sub {}: {e}", f.name));
+        check_hints(&body, &cx.hints, &[]).map_err(fail)?;
+        let made = cx.compile(&body, (params, Vec::new()), &(results, Vec::new()), beams, true, None).map_err(fail)?;
+        let declared = declared_hints(&body);
+        let at = |h: &String| declared.iter().position(|d| *d == h);
+        let order = made.hints.iter().map(at).collect::<Option<Vec<usize>>>();
+        let order = order
+            .filter(|o| o.len() == declared.len())
+            .ok_or(fail("internal error, the body reads other hints than it declares".into()))?;
+        subs.push(Sub { name: f.name.clone(), bytes: made.script.len(), calls: runs[&index] });
+        compiled.insert(index, Compiled { code: made.script, order });
+    }
+    fill(&mut items, &compiled);
+    check_hints(&items, &x.hints, &output.0.iter().chain(&output.1).cloned().collect::<Vec<_>>())?;
+    // the script, and what it is checked against
     let mut blocks = Vec::new();
     let stack = input.0.clone();
-    let plain = x.compile(&items, input, &output, beams, true, Some(&mut blocks))?.script;
+    let made = x.compile(&items, input, &output, beams, true, Some(&mut blocks))?;
+    let hints = made.hints;
+    if hints.len() != x.hints.len() {
+        return Err("internal error, the script does not read every hint once".into());
+    }
+    // a leaf puts the hints from the end of the witness onto the altstack, the first one read on top
+    let prologue = vec![OP_TOALTSTACK; if options.piece { 0 } else { hints.len() }];
+    if !prologue.is_empty() {
+        blocks.insert(0, Block { line: 0, rounds: 1, bytes: prologue.len() });
+    }
+    let plain = [prologue, made.script].concat();
     blocks.retain(|b| b.bytes > 0 || b.line > 0);
+    // for a leaf, the hints are the last inputs; for a piece they wait on the altstack in the order read
+    let (program, expanded) = match (hints.is_empty(), options.piece) {
+        (true, _) => (program, expanded),
+        (false, true) => {
+            let placed = expanded.with_hints(&hints.iter().map(String::as_str).collect::<Vec<_>>())?;
+            (program, placed)
+        }
+        (false, false) => {
+            let text = hinted_inputs(&program, &hints);
+            let parsed = Program::parse(&text)?;
+            (text, parsed)
+        }
+    };
     let wrong = |what: &str, e: String| format!("internal error, the {what} does not compute the source: {e}");
     expanded.verify(&plain).map_err(|e| wrong("script", e))?;
     let (script, _) = crate::compress_for(&plain, 0, options.spend.as_ref()).map_err(|e| e.to_string())?;
     expanded.verify(&script).map_err(|e| wrong("compressed script", e))?;
+    let witness: Vec<String> = witness.into_iter().chain(hints.iter().cloned()).collect();
+    let stack: Vec<String> = stack.into_iter().chain(hints.iter().cloned()).collect();
     let report = check(&script);
     if !options.piece {
         if let Some(d) = report.diagnostics.iter().find(|d| d.severity() == Severity::Error) {
@@ -2216,5 +2686,5 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     };
     let given = expanded.given().iter().map(named).collect();
     let operations = expanded.operations();
-    Ok(Built { script, plain, program, operations, witness, witness_sizes, given, blocks, report })
+    Ok(Built { script, plain, program, operations, witness, witness_sizes, given, blocks, report, hints, subs })
 }

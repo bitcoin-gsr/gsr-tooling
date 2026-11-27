@@ -219,6 +219,33 @@ fn build_writes_a_checked_leaf() {
     assert!(String::from_utf8(out.stderr).unwrap().contains("--param K: expected NAME=VALUE"));
 }
 
+/// A source with a sub and hints: the summary lists the hints among the witness items and the sub with its
+/// calls; `--program` writes the program with `hint` lines and the sub inlined, which `gsr schedule` takes.
+#[test]
+fn build_with_subs_and_hints() {
+    let source = b"sub check(a, b) -> r:\n    hint q:8\n    r = a b q : CAT CAT SHA256\n\n\
+                   in x y\nout z\nhint h\nu = check(x, y)\nv = check(u, h)\nz = v : SHA256\n";
+    let out = gsr(&["build", "--beam", "50"], source);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let summary = String::from_utf8(out.stderr).unwrap();
+    assert!(summary.contains("\"subs\": [{\"name\": \"check\", \"bytes\": 4, \"calls\": 2}]"), "{summary}");
+    assert!(summary.contains("\"witness_items\": [5]"), "{summary}");
+    for name in ["\"h\"", "\"q\"", "\"q'2\""] {
+        assert!(summary.split("\"witness_sizes\"").next().unwrap().contains(name), "{summary}");
+    }
+    let program = gsr(&["build", "--program"], source).stdout;
+    let text = String::from_utf8(program.clone()).unwrap();
+    assert_eq!(
+        text,
+        "in x y | \nout z | \nhint h\nhint q:8\nr = x y q : CAT CAT SHA256\nhint q'2:8\n\
+         r'2 = r h q'2 : CAT CAT SHA256\nz = r'2 : SHA256\n"
+    );
+    let out = gsr(&["schedule", "--beam", "50"], &program);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let listing = String::from_utf8(gsr(&["build", "--beam", "50", "--trace"], source).stdout).unwrap();
+    assert!(listing.starts_with("              x y h q q'2\nTOALTSTACK    x y h q | q'2\n"), "{listing}");
+}
+
 #[test]
 fn asm_reads_what_schedule_writes() {
     let out = gsr(&["asm"], b"TUCK CAT SHA256 SWAP  # one step\n0x0011 \"leaf\" 17 OP_ADD\n");

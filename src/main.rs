@@ -648,7 +648,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let built = build(&read_text(&input)?, &options)?;
             let charge = info(&built.script).map_err(|e| e.to_string())?.unrolling_charge;
             if trace {
-                write_text(&output, &Program::parse(&built.program)?.trace(&built.plain)?)?;
+                let mut verified = Program::parse(&built.program)?;
+                if piece && !built.hints.is_empty() {
+                    verified = verified.with_hints(&built.hints.iter().map(String::as_str).collect::<Vec<_>>())?;
+                }
+                write_text(&output, &verified.trace(&built.plain)?)?;
             } else {
                 write_script(&output, if plain { &built.plain } else { &built.script })?;
             }
@@ -656,25 +660,26 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 json(&[("line", b.line.to_string()), ("rounds", b.rounds.to_string()), ("bytes", b.bytes.to_string())])
             };
             let list = |items: Vec<String>| format!("[{}]", items.join(", "));
-            eprintln!(
-                "{}",
-                json(&[
-                    ("bytes", built.script.len().to_string()),
-                    ("plain_bytes", built.plain.len().to_string()),
-                    ("unrolling_charge", charge.to_string()),
-                    (
-                        "weight",
-                        spend.map_or("null".to_string(), |s| s.weight_of(built.script.len(), charge).to_string())
-                    ),
-                    ("operations", built.operations.to_string()),
-                    ("witness", list(built.witness.iter().map(|w| json_str(w)).collect())),
-                    ("witness_sizes", list(built.witness_sizes.iter().map(|w| json_str(w)).collect())),
-                    ("given", list(built.given.iter().map(|w| json_str(w)).collect())),
-                    ("blocks", list(built.blocks.iter().map(block).collect())),
-                    ("check", report_json(&built.report)),
-                    ("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())),
-                ])
-            );
+            let sub = |s: &gsr::Sub| {
+                json(&[("name", json_str(&s.name)), ("bytes", s.bytes.to_string()), ("calls", s.calls.to_string())])
+            };
+            let mut fields = vec![
+                ("bytes", built.script.len().to_string()),
+                ("plain_bytes", built.plain.len().to_string()),
+                ("unrolling_charge", charge.to_string()),
+                ("weight", spend.map_or("null".to_string(), |s| s.weight_of(built.script.len(), charge).to_string())),
+                ("operations", built.operations.to_string()),
+                ("witness", list(built.witness.iter().map(|w| json_str(w)).collect())),
+                ("witness_sizes", list(built.witness_sizes.iter().map(|w| json_str(w)).collect())),
+                ("given", list(built.given.iter().map(|w| json_str(w)).collect())),
+                ("blocks", list(built.blocks.iter().map(block).collect())),
+                ("check", report_json(&built.report)),
+            ];
+            if !built.subs.is_empty() {
+                fields.push(("subs", list(built.subs.iter().map(sub).collect())));
+            }
+            fields.push(("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())));
+            eprintln!("{}", json(&fields));
         }
         Command::Asm { input, output } => {
             let text = read_text(&input)?;

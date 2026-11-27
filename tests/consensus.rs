@@ -766,6 +766,77 @@ fn raw_code_takes_its_hints_on_core() {
     }
 }
 
+/// A leaf with a `sub` that reads its quotient and remainder from the witness, called in straight-line code,
+/// from another sub and in a loop, passes on Bitcoin Core with the witness computed here in the order the build
+/// lists it, plain and compressed; with one remainder wrong it fails.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn a_leaf_with_subs_and_hints_passes() {
+    let source = "
+const P = 251
+sub mulmod(a, b, p) -> r:
+    hint q:<65536 m:<256
+    x = a b : MUL
+    y = q p : MUL
+    z = y m : ADD
+    = z x : NUMEQUALVERIFY
+    r = m p : OVER GREATERTHAN VERIFY
+
+sub cube(a) -> r:
+    s = mulmod(a, a, P)
+    r = mulmod(s, a, P)
+
+in x:<256 y:<256
+out ok
+hint h:<256
+x = x h : ADD 251 MOD
+x = mulmod(x, y, P)
+x = cube(x)
+for j in 0..4:
+    x = mulmod(x, y, P)
+    x = x j : ADD
+ok = x : 0NOTEQUAL
+";
+    let core = Core::new();
+    let built = build(source, &Options::default()).unwrap();
+    for (x, y, h) in [(200u64, 233u64, 100u64), (7, 9, 250), (0, 255, 3)] {
+        // the values, by the names the expanded program gives them: the calls name their hints q, q'2, …
+        let mut values: HashMap<String, Vec<u8>> = HashMap::new();
+        values.insert("x".into(), number(x));
+        values.insert("y".into(), number(y));
+        values.insert("h".into(), number(h));
+        let mut call = 0;
+        let mut mulmod = |a: u64, b: u64, values: &mut HashMap<String, Vec<u8>>| {
+            call += 1;
+            let suffix = if call == 1 { String::new() } else { format!("'{call}") };
+            values.insert(format!("q{suffix}"), number(a * b / 251));
+            values.insert(format!("m{suffix}"), number(a * b % 251));
+            a * b % 251
+        };
+        let mut v = (x + h) % 251;
+        v = mulmod(v, y, &mut values);
+        let s = mulmod(v, v, &mut values);
+        v = mulmod(s, v, &mut values);
+        for j in 0..4 {
+            v = mulmod(v, y, &mut values) + j;
+        }
+        let witness: Vec<Vec<u8>> = built.witness.iter().map(|n| values[n].clone()).collect();
+        let wanted = Ok(vec![number(u64::from(v != 0))]);
+        for script in [&built.plain, &built.script] {
+            assert_eq!(core.run(script, &witness), wanted, "{x} {y} {h}");
+            let mut wrong = witness.clone();
+            let at = built.witness.iter().position(|n| n == "m'3").unwrap();
+            wrong[at] = number((built_value(&values["m'3"]) + 1) % 251);
+            assert!(core.run(script, &wrong).is_err());
+        }
+    }
+}
+
+/// A number as the witness holds it.
+fn built_value(item: &[u8]) -> u64 {
+    item.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b))
+}
+
 /// A read of a table picks the entry its index names, on Bitcoin Core: tables of 16 and 256 entries, read at
 /// several indices (each bounded with `AND`, so 300 reads entry 44), with the reads at different distances from
 /// the table; and the bits of a number read into a hash chain leave what the same rounds without a table leave.

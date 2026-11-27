@@ -138,7 +138,11 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     reads a table at the distance it lies (`apply_raw_reading`); `Scheduled::peak_items` and `Limits` for a cap
     on the items. Open there: a body's own items beyond its stack effect where an opcode's is unknown. Done next:
     raw code that takes its hints off the altstack itself (`raw r = a | q m : …`, `apply_raw_hinted`), the hints
-    placed next to each other where it runs. Every user cut their script at each branch and joined the pieces with raw
+    placed next to each other where it runs; on it, `sub` and `hint` in `gsr build`: a function compiled once,
+    each call a raw operation of the caller that takes its own hints, and the script verified against the
+    program with the sub inlined (5,000 calls of a 13-byte body that reads two hints: 172 bytes, 5 seconds).
+    Open there: hints in branches; a hint carried from one stretch of code to another; compile-time parameters
+    of a sub; values parked on the altstack around a loop where hints are read later. Every user cut their script at each branch and joined the pieces with raw
     opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
     the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
     branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`
@@ -402,7 +406,9 @@ changes).
   program (`docs/stack-scheduling.md`).
 - Hints: values from the witness whose place on the altstack the scheduler chooses (`hint` lines,
   `ProgramBuilder::hint`, `Scheduled::hints`, `Program::with_hints`, `gsr schedule --hints`;
-  `docs/stack-scheduling.md#hints`).
+  `docs/stack-scheduling.md#hints`); in `gsr build` too (`docs/build.md#hints`).
+- `sub` in `gsr build`: functions compiled once and called as raw operations, also with hints
+  (`docs/build.md#subs`).
 - `ProgramBuilder`: a straight-line program recorded from Rust, the same as its text (`to_text`)
   (`docs/stack-scheduling.md#from-rust`).
 - Raw operations in scheduled programs (`raw` lines, `ProgramBuilder::apply_raw`, `apply_raw_reading`,

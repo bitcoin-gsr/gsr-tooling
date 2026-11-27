@@ -117,6 +117,8 @@ the last one on top, and leave the results there. Blocks are indented with space
 | `drop x` | say that a value is meant to go unused. Every other value must be used |
 | `const N = 8`, `param KEY`, `param KEY = 0x…` | name a number, data or text. `--param KEY=value` sets a `param` |
 | `fn f(a, b) -> c, d:` | define a function. `c, d = f(x, y)` calls it; a call with one result may stand where a value goes |
+| `sub f(a, b) -> c:` | define a function that is compiled once: every call runs the same code, which the compression makes one macro |
+| `hint q:32 m` | take values from the witness that the leaf only checks; the build chooses the order they wait in on the altstack |
 | `repeat N:` | run the body N times |
 | `for j in 0..8:` | run the body eight times, with the round number `j` as a value: `x = acc j : ADD` |
 | `const W = [3, 5, 9]` | a list with one value per round: `W[j]` in a `for j in` loop, `W[2]` anywhere |
