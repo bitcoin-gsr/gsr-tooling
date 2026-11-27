@@ -80,26 +80,65 @@ impl Flow {
     }
 }
 
+/// The rules with more than λ references and everything they depend on, in increasing order: no closed set
+/// with a positive Σ(uses − λ) reaches beyond them.
+fn reach(deps: &[Vec<usize>], uses: &[i64], lambda: i64) -> Vec<usize> {
+    let n = deps.len();
+    let mut seen = vec![false; n];
+    let mut stack: Vec<usize> = (0..n).filter(|&v| uses[v] > lambda).collect();
+    for &v in &stack {
+        seen[v] = true;
+    }
+    while let Some(v) = stack.pop() {
+        for &d in &deps[v] {
+            if !seen[d] {
+                seen[d] = true;
+                stack.push(d);
+            }
+        }
+    }
+    (0..n).filter(|&v| seen[v]).collect()
+}
+
 /// The smallest dependency-closed set maximizing Σ(uses − λ): the source side of a minimum cut.
+///
+/// The cut is taken in the part of the graph that the rules with more than λ references reach: the source only
+/// links to those, and no edge leaves that part, so a maximum flow there is one of the whole graph, and the
+/// smallest minimum cut, which every maximum flow leaves reachable from the source, is the same. On a grammar
+/// with thousands of rules most binary-search steps then cut a graph of a few hundred.
 fn closure(deps: &[Vec<usize>], uses: &[i64], lambda: i64) -> Vec<bool> {
     let n = deps.len();
-    let (s, t) = (n, n + 1);
-    let mut f = Flow::new(n + 2);
-    for v in 0..n {
+    let part = reach(deps, uses, lambda);
+    let mut id = vec![usize::MAX; n];
+    for (i, &v) in part.iter().enumerate() {
+        id[v] = i;
+    }
+    let (s, t) = (part.len(), part.len() + 1);
+    let mut f = Flow::new(part.len() + 2);
+    for (i, &v) in part.iter().enumerate() {
         let p = uses[v] - lambda;
         if p > 0 {
-            f.add(s, v, p);
+            f.add(s, i, p);
         }
         if p < 0 {
-            f.add(v, t, -p);
+            f.add(i, t, -p);
         }
         for &d in &deps[v] {
-            f.add(v, d, i64::MAX / 8);
+            f.add(i, id[d], i64::MAX / 8);
         }
     }
     f.run(s, t);
     f.bfs(s, t); // reachable in the residual graph
-    (0..n).map(|v| f.level[v] >= 0).collect()
+    let mut set = vec![false; n];
+    for (i, &v) in part.iter().enumerate() {
+        set[v] = f.level[i] >= 0;
+    }
+    set
+}
+
+/// Whether the closure for λ has at most [`HOT`] rules, without a cut when everything it can reach fits.
+fn fits(deps: &[Vec<usize>], uses: &[i64], lambda: i64) -> bool {
+    reach(deps, uses, lambda).len() <= HOT || closure(deps, uses, lambda).iter().filter(|&&c| c).count() <= HOT
 }
 
 /// Adds rules by references, each with its missing dependencies, while they fit.
@@ -159,7 +198,7 @@ pub fn choose_order(g: &Grammar, uses: &[i64]) -> Vec<usize> {
         let (mut lo, mut hi) = (0i64, uses.iter().copied().max().unwrap() + 1); // closure(hi) is empty
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if closure(&deps, uses, mid).iter().filter(|&&c| c).count() <= HOT {
+            if fits(&deps, uses, mid) {
                 hi = mid;
             } else {
                 lo = mid + 1;

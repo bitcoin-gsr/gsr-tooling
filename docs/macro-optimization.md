@@ -135,6 +135,17 @@ to the input and keeps the protected prefix.
 - **Index order:** the Lagrangian closure (binary search on `λ`, Dinic minimum cut), filled greedily by uses, or
   the plain greedy fill if better; then a topological order with the hot set first.
 
+**Running time.** irr builds a suffix array for every rule it adds, and ls re-parses once for every rule, so both
+grow with the number of rules times the length of the script; a script whose many small repeats each pay for a
+rule with a 4-byte reference ends with thousands. A Groth16 verifier generated as one straight line of
+big-integer steps (1.82 MB, 3,124 rules) took 288 s on 14 cores, three quarters of it in ls, which parsed the
+whole unrolled script (1.35M instructions) for each of about 7,000 tries per configuration. Three changes compute the same
+results faster, 32 s for that script: the suffix array is built by induced sorting (SA-IS) in linear time
+instead of by prefix doubling; a try in ls re-parses only after each end of the dropped rule's expansion, until
+the parse's cost differs from the kept parse by the same offset over the reach of the next words, from where on
+it makes the same choices; and the minimum cut for a `λ` is taken in the part of the dependency graph the rules
+with more than `λ` uses reach, which no edge leaves, and skipped when that whole part fits in the 253.
+
 **For the weight.** The search above minimizes `|C|`, which is `min W*` only while the budget does not bind.
 `gsr compress --varops E --weight W_0` (`compress_for`) minimizes `W*` for `c = 1`: from the smallest grammar it
 writes rules out again while `E + K + 500,000 > 10,000 · W`. Writing rule `j` out everywhere saves 300 varops

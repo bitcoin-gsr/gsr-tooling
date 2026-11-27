@@ -239,7 +239,10 @@ Also open: `gsr anchor` as a step of `gsr build` (the check does not follow `OP_
 no line; `OP_SIZE` keeps its operand, and the error for not naming it again does not
 say so; the summary has `"tried": null` when the plain schedule wins; `gsr schedule` has no `--program`, which
 one user looked for; a listing with the code of each operation beside it, for review; a writer for listings
-as a library, so that a project does not format them by hand.
+as a library, so that a project does not format them by hand. `gsr compress` on a script that ends with thousands
+of macros: repeat replacement still builds a suffix array for every macro it adds, 18 of the 32 s on a 1.8 MB
+Groth16 verifier (local search, three quarters of the earlier 288 s, now re-parses only what a dropped macro
+changes).
 
 ## Reports from users
 
