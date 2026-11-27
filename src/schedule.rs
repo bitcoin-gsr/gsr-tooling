@@ -156,6 +156,8 @@ pub struct Program {
     hints: Vec<String>,
     hint_terms: Vec<TermId>,
     placed: Option<Vec<String>>,
+    /// The hints each raw operation that takes hints takes, the first on top.
+    taken: Vec<Vec<String>>,
     /// The altstack inputs below the hints.
     alt_inputs: usize,
     /// The names of the tables: with one, a computed `OP_PICK` is read as a read of a table.
@@ -178,7 +180,8 @@ pub(crate) struct Compact {
 impl Compact {
     /// The program with the indices of the search, if it is within its limits.
     pub(crate) fn of(wide: &Wide) -> Option<Compact> {
-        if wide.lines.len() > MAX_LINES || wide.repeatable.len() > MAX_VALUES {
+        // raw code that takes hints goes to the greedy scheduler and the windows, which keep its hints in order
+        if wide.lines.len() > MAX_LINES || wide.repeatable.len() > MAX_VALUES || wide.lines.iter().any(Line::takes) {
             return None;
         }
         let narrow = |items: &[u32]| items.iter().map(|&v| v as u8).collect::<Vec<u8>>();
@@ -219,6 +222,8 @@ pub(crate) struct Line<I = u8> {
     pub(crate) varops: u64,
     pub(crate) instructions: u64,
     pub(crate) operands: Vec<I>,
+    /// The hints it takes off the top of the altstack, the first on top: raw code only.
+    pub(crate) hints: Vec<I>,
     pub(crate) results: Vec<I>,
     /// The orders (bottom to top) of the operands that give the same results, the written one first.
     pub(crate) arrangements: Vec<Vec<I>>,
@@ -239,6 +244,13 @@ impl Kind {
     }
 }
 
+impl<I> Line<I> {
+    /// Whether it is raw code that takes hints off the altstack.
+    pub(crate) fn takes(&self) -> bool {
+        !self.hints.is_empty()
+    }
+}
+
 impl Line<u32> {
     /// The line with the indices of the search, which the caller has checked to fit.
     fn narrow(&self) -> Line {
@@ -248,6 +260,7 @@ impl Line<u32> {
             varops: self.varops,
             instructions: self.instructions,
             operands: narrow(&self.operands),
+            hints: narrow(&self.hints),
             results: narrow(&self.results),
             arrangements: self.arrangements.iter().map(|a| narrow(a)).collect(),
             consumes: self.consumes.iter().map(|&(v, k)| (v as u8, k as u8)).collect(),
@@ -264,6 +277,7 @@ impl Line<u32> {
             varops: self.varops,
             instructions: self.instructions,
             operands: renumber(&self.operands),
+            hints: renumber(&self.hints),
             results: renumber(&self.results),
             arrangements: self.arrangements.iter().map(|a| renumber(a)).collect(),
             consumes: self.consumes.iter().map(|&(v, k)| (to(v), k)).collect(),
@@ -402,6 +416,17 @@ impl Program {
         }
         if let Some(k) = seen.iter().position(|s| !s) {
             return Err(format!("the hint {} is not placed", self.hints[k]));
+        }
+        // the hints raw code takes lie next to each other, the first on top
+        for taken in &self.taken {
+            let at: Vec<usize> =
+                taken.iter().map(|h| order.iter().position(|o| o == h).expect("every hint is placed")).collect();
+            if at.windows(2).any(|w| w[1] != w[0] + 1) {
+                return Err(format!(
+                    "the hints {} are taken by one raw operation: place them next to each other, in that order",
+                    taken.join(" ")
+                ));
+            }
         }
         let mut placed = self.clone();
         let ks: Vec<usize> = order.iter().rev().map(|name| at(name).expect("checked")).collect();
@@ -653,6 +678,8 @@ struct Branch {
 /// An operation as read: its terms, its line in the text, and the operand orders that compute the same.
 struct Parsed {
     operands: Vec<TermId>,
+    /// The hints raw code takes off the altstack, the first on top.
+    hints: Vec<TermId>,
     results: Vec<TermId>,
     code: Vec<u8>,
     number: usize,
@@ -808,6 +835,7 @@ impl Parser {
         // no results: the entries stay where they are, and come back as ordinary items after the last read
         self.lines.push(Parsed {
             operands: layout,
+            hints: Vec::new(),
             results: Vec::new(),
             code: Vec::new(),
             number,
@@ -846,6 +874,7 @@ impl Parser {
         let orders = vec![(0..operands.len()).collect()];
         self.lines.push(Parsed {
             operands,
+            hints: Vec::new(),
             results: vec![x],
             code: before,
             number,
@@ -1013,7 +1042,8 @@ impl Parser {
             }
         }
         self.applications.extend(applied);
-        self.lines.push(Parsed { operands, results: left, code, number, orders, kind: Kind::Plain });
+        let hints = Vec::new();
+        self.lines.push(Parsed { operands, hints, results: left, code, number, orders, kind: Kind::Plain });
         Ok(())
     }
 
@@ -1081,63 +1111,103 @@ impl Parser {
 
     /// `raw results = operands : instructions`: instructions that are not run on terms. They are taken to compute
     /// the results from the operands, whatever they hold. `hex:…` in place of the instructions gives their bytes.
+    /// `raw results = operands | h1 h2 : instructions` also takes the hints `h1 h2` off the top of the altstack,
+    /// `h1` on top.
     fn raw(&mut self, line: &str, number: usize) -> Result<(), String> {
         let expected = "expected `raw results = operands : instructions`";
         let (results, rest) = line.split_once('=').ok_or(expected)?;
         let (operands, tokens) = rest.split_once(':').ok_or(expected)?;
         let (results, sizes) = sized(results);
-        let ((results, none), (names, none2)) = (layout(&results)?, layout(&self.literals(operands, number)?)?);
-        if !none.is_empty() || !none2.is_empty() {
-            return Err("operations take from and leave on the stack, not the altstack".into());
+        let ((results, none), (names, hints)) = (layout(&results)?, layout(&self.literals(operands, number)?)?);
+        if !none.is_empty() {
+            return Err("operations leave their results on the stack, not the altstack".into());
         }
         let operands = names.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
         let operands = operands.collect::<Result<Vec<_>, _>>()?;
+        let hints = hints.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
+        let hints = hints.collect::<Result<Vec<_>, _>>()?;
         let code = match tokens.trim().strip_prefix("hex:") {
             Some(hex) => unhex(hex).ok_or("expected the bytes in hex after `hex:`")?,
             None => assemble(tokens)?,
         };
-        self.raw_op(&results, sizes, operands, code, number)
+        self.raw_op(&results, sizes, operands, hints, code, number)
     }
 
-    /// What a raw operation of `code` on `operands` leaves, `results` values: one function of the code and the
-    /// operands each, or for code that only pushes and takes no operands, what it pushes.
+    /// What a raw operation of `code` on `operands` and `hints` leaves, `results` values: one function of the
+    /// code, the operands and the hints each, or for code that only pushes and takes nothing, what it pushes.
     pub(crate) fn raw_values(
         &mut self,
         code: &[u8],
         operands: &[TermId],
+        hints: &[TermId],
         results: usize,
     ) -> Result<Vec<TermId>, String> {
         first_instruction(code)?;
         if results > u8::MAX as usize {
             return Err("too many results".into());
         }
-        if operands.is_empty() && pushes_only(code) {
+        if operands.is_empty() && hints.is_empty() && pushes_only(code) {
             let (left, _) = self.run(code, Vec::new())?;
             if left.len() != results {
                 return Err(format!("the instructions leave {} items, but {results} are named", left.len()));
             }
             return Ok(left);
         }
-        let args = [vec![self.terms.intern(Term::Const(code.to_vec()))], operands.to_vec()].concat();
+        let args = self.raw_args(code, operands, hints);
         Ok((0..results as u8).map(|out| self.terms.intern(Term::App { op: RAW, args: args.clone(), out })).collect())
     }
 
-    /// A raw operation: `code` on `operands`, leaving the values named `results`, with sizes declared for them
-    /// taken as given. The same code on the same operands is the same operation. Code that only pushes, without
-    /// operands, is an ordinary operation.
+    /// What a raw operation applies: its code, its operands, and its hints as one item if it has any.
+    fn raw_args(&mut self, code: &[u8], operands: &[TermId], hints: &[TermId]) -> Vec<TermId> {
+        let mut args = [vec![self.terms.intern(Term::Const(code.to_vec()))], operands.to_vec()].concat();
+        if !hints.is_empty() {
+            args.push(self.terms.intern(Term::Items(hints.to_vec())));
+        }
+        args
+    }
+
+    /// Checks the hints of a raw operation: each a hint of the program, once, and read by nothing before.
+    fn raw_hints(&self, hints: &[TermId]) -> Result<(), String> {
+        for (k, &h) in hints.iter().enumerate() {
+            let name = self.named.iter().find(|n| n.1 == h).map_or("a value", |n| n.0.as_str());
+            if !self.hints.iter().any(|x| x.1 == h) {
+                return Err(format!("{name} is not a hint: raw code takes only hints off the altstack"));
+            }
+            if hints[..k].contains(&h) {
+                return Err(format!("the hint {name} is taken twice"));
+            }
+            if self.lines.iter().any(|l| l.operands.contains(&h) || l.hints.contains(&h)) {
+                return Err(format!("the hint {name} is read before: a hint raw code takes is read by it alone"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A raw operation: `code` on `operands` and `hints`, leaving the values named `results`, with sizes declared
+    /// for them taken as given. The same code on the same operands and hints is the same operation. Code that only
+    /// pushes, without operands or hints, is an ordinary operation.
     pub(crate) fn raw_op(
         &mut self,
         results: &[String],
         sizes: Vec<(String, String)>,
         operands: Vec<TermId>,
+        hints: Vec<TermId>,
         code: Vec<u8>,
         number: usize,
     ) -> Result<(), String> {
-        if !code.is_empty() && operands.is_empty() && pushes_only(&code) {
+        if !code.is_empty() && operands.is_empty() && hints.is_empty() && pushes_only(&code) {
             return self.operation(results, sizes, operands, code, number);
         }
-        let made = self.raw_values(&code, &operands, results.len())?;
-        self.raws.block(&code, operands.len(), results.len())?;
+        let made = self.raw_values(&code, &operands, &hints, results.len())?;
+        let args = self.raw_args(&code, &operands, &hints);
+        if !hints.is_empty() && !self.guard.is_empty() {
+            return Err("raw code that takes hints inside a branch is not done yet".into());
+        }
+        let known = self.applications.contains(&(RAW, args.clone(), self.sorted_guard()));
+        if !known {
+            self.raw_hints(&hints)?;
+        }
+        self.raws.block(&code, operands.len(), hints.len(), results.len())?;
         for (name, &t) in results.iter().zip(&made) {
             self.bind(name, t)?;
         }
@@ -1145,15 +1215,15 @@ impl Parser {
         for (name, size) in sizes {
             self.declare(&name, &size, number, true)?;
         }
-        let args = [vec![self.terms.intern(Term::Const(code.clone()))], operands.clone()].concat();
         let application = (RAW, args.clone(), self.sorted_guard());
         if !self.applications.insert(application) {
             return Ok(());
         }
         let leaves = results.len() as u8;
-        self.raws.op(RawOp { operands: operands.clone(), args, leaves, code: RawCode::Fixed(code.clone()) })?;
+        let (fixed, taken) = (RawCode::Fixed(code.clone()), hints.clone());
+        self.raws.op(RawOp { operands: operands.clone(), hints: taken, args, leaves, code: fixed })?;
         let orders = vec![(0..operands.len()).collect()];
-        self.lines.push(Parsed { operands, results: made, code, number, orders, kind: Kind::Raw });
+        self.lines.push(Parsed { operands, hints, results: made, code, number, orders, kind: Kind::Raw });
         Ok(())
     }
 
@@ -1206,11 +1276,12 @@ impl Parser {
         self.raws.readings.push(Arc::new(reading));
         let layout: Vec<TermId> = self.tables[t].1.iter().rev().copied().collect();
         let leaves = results.len() as u8;
-        let raw = RawOp { operands: operands.clone(), args, leaves, code: RawCode::Reading { reading: r, layout } };
+        let code_of = RawCode::Reading { reading: r, layout };
+        let raw = RawOp { operands: operands.clone(), hints: Vec::new(), args, leaves, code: code_of };
         self.raws.op(raw)?;
         let orders = vec![(0..operands.len()).collect()];
         let kind = Kind::RawRead(t as u32, r as u32);
-        self.lines.push(Parsed { operands, results: made, code, number, orders, kind });
+        self.lines.push(Parsed { operands, hints: Vec::new(), results: made, code, number, orders, kind });
         Ok(())
     }
 
@@ -1311,8 +1382,34 @@ impl Parser {
             return Err(format!("{}: {name} is never used", place(*number)));
         }
         for (name, t, number) in &self.hints {
-            if !self.lines.iter().any(|l| l.operands.contains(t)) {
-                return Err(format!("{}: the hint {name} is never read by an operation", place(*number)));
+            let readers = self.lines.iter().filter(|l| l.operands.contains(t) || l.hints.contains(t));
+            match readers.clone().count() {
+                0 => return Err(format!("{}: the hint {name} is never read by an operation", place(*number))),
+                1 => {}
+                _ => {
+                    if let Some(raw) = readers.clone().find(|l| l.hints.contains(t)) {
+                        let other = readers.clone().find(|l| l.number != raw.number).unwrap_or(raw);
+                        return Err(format!(
+                            "{}: the hint {name} is taken by raw code and read by another operation",
+                            place(other.number.max(raw.number))
+                        ));
+                    }
+                }
+            }
+            if self.lines.iter().any(|l| l.hints.contains(t)) && output.0.iter().chain(&output.1).any(|o| o == t) {
+                return Err(format!("{}: the hint {name} is taken by raw code: it is no output", place(out_line)));
+            }
+        }
+        // raw code that takes hints finds them on top of the altstack: nothing may take the altstack inputs, which
+        // lie below them, off before
+        if self.lines.iter().any(|l| !l.hints.is_empty()) && !input.1.is_empty() {
+            let kept = output.1.starts_with(&input.1)
+                && !input.1.iter().any(|t| output.0.contains(t) || output.1[input.1.len()..].contains(t))
+                && !self.lines.iter().any(|l| l.operands.iter().any(|o| input.1.contains(o)));
+            if !kept {
+                return Err("a program with raw code that takes hints keeps its altstack inputs where they are: \
+                            no operation reads them, and they are the first altstack outputs"
+                    .into());
             }
         }
         for line in &self.lines {
@@ -1346,9 +1443,17 @@ impl Parser {
             hints: self.hints.iter().map(|h| h.0.clone()).collect(),
             hint_terms: self.hints.iter().map(|h| h.1).collect(),
             placed: None,
+            taken: Vec::new(),
             alt_inputs: input.1.len(),
             tables: self.tables.iter().map(|t| t.0.clone()).collect(),
         };
+        let hint_name = |t: &TermId| self.hints.iter().find(|h| h.1 == *t).expect("a hint").0.clone();
+        program.taken = self
+            .lines
+            .iter()
+            .filter(|l| !l.hints.is_empty())
+            .map(|l| l.hints.iter().map(hint_name).collect())
+            .collect();
         // the sizes: no opcode that cannot pass, and every value of the size declared for it
         for (name, size) in std::mem::take(&mut self.declared_out) {
             let term = self.env.get(&name).copied().ok_or(format!("{}: {name} is not defined", place(out_line)))?;
@@ -1432,8 +1537,8 @@ fn wide(
     };
     let input = (index(&input.0), index(&input.1));
     let mut lines = Vec::with_capacity(parsed.len());
-    for Parsed { operands, results, code, orders, kind, .. } in parsed {
-        let (operands, results) = (index(operands), index(results));
+    for Parsed { operands, hints, results, code, orders, kind, .. } in parsed {
+        let (operands, hints, results) = (index(operands), index(hints), index(results));
         let mut consumes: Vec<(u32, u32)> = Vec::new();
         for &v in &operands {
             let taken = operands.iter().filter(|&&o| o == v).count();
@@ -1442,7 +1547,7 @@ fn wide(
                 consumes.push((v, (taken - left) as u32));
             }
         }
-        let repeatable = operands.is_empty() && results.len() == 1 && code.len() <= REPEAT_BYTES;
+        let repeatable = operands.is_empty() && hints.is_empty() && results.len() == 1 && code.len() <= REPEAT_BYTES;
         // a repeatable one is priced below, as a push of its value
         let picks = u64::from(matches!(kind, Kind::Read(_)));
         let instructions = (decode(code).map_or(code.len(), |d| d.main.len()) as u64 + picks).max(1);
@@ -1454,6 +1559,7 @@ fn wide(
             code: code.clone(),
             consumes,
             operands,
+            hints,
             results,
             kind: *kind,
         });
@@ -1806,7 +1912,7 @@ pub(crate) fn peak<I>(start: usize, moves: &[Move], lines: &[Line<I>]) -> usize 
         if let Kind::Pin(_) = line.kind {
             continue;
         }
-        let (taken, left) = (line.operands.len() as i64, line.results.len() as i64);
+        let (taken, left) = ((line.operands.len() + line.hints.len()) as i64, line.results.len() as i64);
         let rise = match line.kind {
             // a read with an offset: `1 ADD PICK` for any
             Kind::Read(_) => rise(&[&line.code[..], &[0x51, OP_ADD, OP_PICK]].concat()),

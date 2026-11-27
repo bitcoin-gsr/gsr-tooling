@@ -58,8 +58,9 @@ pub(crate) const OP_CAT: u8 = 0x7e;
 pub(crate) const OP_IF: u8 = 0x63;
 /// What stands for the opcode where raw instructions are applied: their code is the first operand.
 pub(crate) const RAW: u8 = 0x50;
-/// Raw instructions: their code, and how many items they take and leave.
-pub(crate) type Block = (Vec<u8>, usize, usize);
+/// Raw instructions: their code, how many items they take from the stack and from the altstack, and how many
+/// they leave.
+pub(crate) type Block = (Vec<u8>, usize, usize, usize);
 
 /// The code of raw instructions that read a table: a function of `k`, the items between the table's entry 0 and
 /// the deepest operand, called at most once for each `k`.
@@ -91,10 +92,13 @@ pub(crate) enum RawCode {
     Reading { reading: usize, layout: Vec<TermId> },
 }
 
-/// A raw operation of a program: the check takes its code for it where the operands are on top, in order.
+/// A raw operation of a program: the check takes its code for it where the operands are on top, in order, and
+/// its hints on top of the altstack, the first on top.
 pub(crate) struct RawOp {
     pub(crate) operands: Vec<TermId>,
-    /// What is applied: the code (for a reading, at `k` = 0), the table's entries for a reading, the operands.
+    pub(crate) hints: Vec<TermId>,
+    /// What is applied: the code (for a reading, at `k` = 0), the table's entries for a reading, the operands,
+    /// and the hints as one item, if there are any.
     pub(crate) args: Vec<TermId>,
     pub(crate) leaves: u8,
     pub(crate) code: RawCode,
@@ -133,10 +137,11 @@ impl Raws {
         self.blocks.is_empty() && self.ops.is_empty()
     }
 
-    /// Adds raw instructions that take and leave so many items; the same code always takes and leaves as many.
-    pub(crate) fn block(&mut self, code: &[u8], takes: usize, leaves: usize) -> Result<(), String> {
+    /// Adds raw instructions that take so many items from the stack and from the altstack, and leave so many; the
+    /// same code always takes and leaves as many.
+    pub(crate) fn block(&mut self, code: &[u8], takes: usize, hints: usize, leaves: usize) -> Result<(), String> {
         match self.by_bytes.get(code) {
-            Some(&b) if self.blocks[b] != (code.to_vec(), takes, leaves) => {
+            Some(&b) if self.blocks[b] != (code.to_vec(), takes, hints, leaves) => {
                 Err("the same raw instructions take or leave another number of items".into())
             }
             Some(_) => Ok(()),
@@ -144,7 +149,7 @@ impl Raws {
                 let first = first_instruction(code)?;
                 self.by_bytes.insert(code.to_vec(), self.blocks.len());
                 self.by_first.entry(first).or_default().push(self.blocks.len());
-                self.blocks.push((code.to_vec(), takes, leaves));
+                self.blocks.push((code.to_vec(), takes, hints, leaves));
                 Ok(())
             }
         }
@@ -170,15 +175,32 @@ impl Raws {
     /// of `stack`, the longest if several are: its length, what is applied and how many items it leaves. A reading
     /// finds its table below the operands, the entries next to each other in order, the nearest such place whose
     /// code for its `k` is there.
-    fn here(&self, stack: &[TermId], script: &[u8], at: usize, instruction: &[u8]) -> Option<(usize, usize)> {
-        self.all_here(stack, script, at, instruction).first().copied()
+    fn here(
+        &self,
+        stacks: (&[TermId], &[TermId]),
+        script: &[u8],
+        at: usize,
+        instruction: &[u8],
+    ) -> Option<(usize, usize)> {
+        self.all_here(stacks, script, at, instruction).first().copied()
     }
 
     /// Every raw operation [`here`](Self::here) could take, the longest first.
-    fn all_here(&self, stack: &[TermId], script: &[u8], at: usize, instruction: &[u8]) -> Vec<(usize, usize)> {
-        let n = stack.len();
+    fn all_here(
+        &self,
+        (stack, alt): (&[TermId], &[TermId]),
+        script: &[u8],
+        at: usize,
+        instruction: &[u8],
+    ) -> Vec<(usize, usize)> {
+        let (n, m) = (stack.len(), alt.len());
         let top = stack.last();
-        let on_top = |op: &RawOp| op.operands.len() <= n && stack[n - op.operands.len()..] == op.operands[..];
+        let on_top = |op: &RawOp| {
+            op.operands.len() <= n
+                && stack[n - op.operands.len()..] == op.operands[..]
+                && op.hints.len() <= m
+                && alt[m - op.hints.len()..].iter().rev().eq(&op.hints)
+        };
         let mut found: Vec<(usize, usize)> = Vec::new();
         let mut consider = |i: usize, bytes: &[u8]| {
             if script[at..].starts_with(bytes) {
@@ -486,20 +508,31 @@ impl<'a> Machine<'a> {
             let fail = |e: String| format!("byte {at}: {e}");
             // raw instructions, the longest that are here
             if let Some(raws) = self.raws.clone() {
-                if let Some((len, i)) = raws.here(&self.stack, code, at, instruction) {
+                if let Some((len, i)) = raws.here((&self.stack, &self.alt), code, at, instruction) {
                     self.take_raw(&raws.ops[i]);
                     done = at + len;
                     each(self, &code[at..done]);
                     continue;
                 }
-                if let Some((block, takes, leaves)) = raws.any_here(code, at, instruction).filter(|_| self.any_raw) {
+                if let Some((block, takes, hints, leaves)) =
+                    raws.any_here(code, at, instruction).filter(|_| self.any_raw)
+                {
                     if self.stack.len() < *takes {
                         return Err(fail("the raw instructions reach below the stack".into()));
                     }
+                    if self.alt.len() < *hints {
+                        return Err(fail("the raw instructions reach below the altstack".into()));
+                    }
                     let operands = self.stack.split_off(self.stack.len() - takes);
+                    let mut taken = self.alt.split_off(self.alt.len() - hints);
+                    taken.reverse();
                     done = at + block.len();
                     let block = self.terms.intern(Term::Const(block.clone()));
-                    self.apply(RAW, [vec![block], operands].concat(), *leaves as u8);
+                    let mut args = [vec![block], operands].concat();
+                    if !taken.is_empty() {
+                        args.push(self.terms.intern(Term::Items(taken)));
+                    }
+                    self.apply(RAW, args, *leaves as u8);
                     each(self, &code[at..done]);
                     continue;
                 }
@@ -574,7 +607,7 @@ impl<'a> Machine<'a> {
                 false
             } else {
                 let (instruction, at) = tokens[i];
-                let found = raws.all_here(&self.stack, code, at, instruction);
+                let found = raws.all_here((&self.stack, &self.alt), code, at, instruction);
                 if found.is_empty() {
                     i += 1;
                     self.ordinary(instruction, &mut open).is_ok()
@@ -614,9 +647,10 @@ impl<'a> Machine<'a> {
         passed
     }
 
-    /// Takes the operands of a raw operation and leaves its results.
+    /// Takes the operands and the hints of a raw operation and leaves its results.
     fn take_raw(&mut self, op: &RawOp) {
         self.stack.truncate(self.stack.len() - op.operands.len());
+        self.alt.truncate(self.alt.len() - op.hints.len());
         self.apply(RAW, op.args.clone(), op.leaves);
     }
 

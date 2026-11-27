@@ -382,3 +382,150 @@ fn raw_code_that_looks_like_a_copy() {
         program.verify(&found.script).unwrap();
     }
 }
+
+/// Raw code that takes hints, among ordinary hints: `y` takes `q r` off the altstack, `c` reads `s` as usual.
+const TAKES: &str = "in a b
+out c d
+hint q r s:8
+x = a b : ADD
+raw y = x | q r : FROMALTSTACK ADD FROMALTSTACK ADD
+c = y s : MUL
+raw d = b : 1ADD
+";
+
+fn hints(found: &Scheduled) -> Vec<&str> {
+    found.hints.iter().map(String::as_str).collect()
+}
+
+/// Wherever the schedule runs raw code that takes hints, they lie on top of the altstack in order, and the script
+/// passes with the hints placed as the schedule lists them, not in another order.
+#[test]
+fn raw_code_takes_its_hints_in_order() {
+    let program = Program::parse(TAKES).unwrap();
+    assert!(!program.searchable());
+    let limited = schedule_within(&program, &[50], Cost::Bytes, Limits { max_items: Some(4) }).unwrap();
+    for found in all(&program).into_iter().chain([limited]) {
+        let order = hints(&found);
+        let at = |h: &str| order.iter().position(|o| *o == h).unwrap();
+        assert_eq!(at("r"), at("q") + 1, "{order:?}");
+        let placed = program.with_hints(&order).unwrap();
+        placed.verify(&found.script).unwrap_or_else(|e| panic!("{}: {e}", found.text()));
+        assert!(found.text().contains("FROMALTSTACK ADD FROMALTSTACK ADD"), "{}", found.text());
+        assert_eq!(found.peak_items, simulated_peak(&found.script, 5), "{}", found.text());
+        // the other order that keeps `q r` together
+        let other: Vec<&str> = match order[0] {
+            "s" => vec!["q", "r", "s"],
+            _ => vec!["s", "q", "r"],
+        };
+        assert!(program.with_hints(&other).unwrap().verify(&found.script).is_err());
+    }
+    // a program placed in any order that keeps them together schedules and passes
+    for order in [["q", "r", "s"], ["s", "q", "r"]] {
+        let placed = program.with_hints(&order).unwrap();
+        for found in all(&placed) {
+            assert_eq!(hints(&found), order);
+            placed.verify(&found.script).unwrap_or_else(|e| panic!("{order:?} {}: {e}", found.text()));
+        }
+    }
+}
+
+/// The hints of one raw operation are placed next to each other, the first on top.
+#[test]
+fn places_the_hints_raw_code_takes_together() {
+    let program = Program::parse(TAKES).unwrap();
+    for order in [["q", "s", "r"], ["r", "q", "s"], ["s", "r", "q"]] {
+        let error = program.with_hints(&order).err().unwrap();
+        assert_eq!(error, "the hints q r are taken by one raw operation: place them next to each other, in that order");
+    }
+}
+
+#[test]
+fn refuses_wrong_hints_of_raw_code() {
+    let err = |text: &str| Program::parse(text).err().unwrap_or_else(|| panic!("no error for {text}"));
+    let start = "in a\nout x\nhint q r\n";
+    let wrong = [
+        ("raw x = a | b : FROMALTSTACK ADD\n", "b is not defined"),
+        ("raw x = | a : FROMALTSTACK ADD\nraw = q r : 2DROP\n", "a is not a hint"),
+        ("raw x = a | q q : FROMALTSTACK ADD\nraw = r : DROP\n", "the hint q is taken twice"),
+        ("y = q : 1ADD\nraw x = a y | q r : FROMALTSTACK FROMALTSTACK 2DROP ADD\n", "the hint q is read before"),
+        ("raw x = a | q r : FROMALTSTACK FROMALTSTACK 2DROP\ny = x q : ADD\ndrop y\n", "taken by raw code and read"),
+        (
+            "raw y = a | q r : FROMALTSTACK FROMALTSTACK 2DROP\nraw x = y | q r : FROMALTSTACK FROMALTSTACK 2DROP\n",
+            "the hint q is read before",
+        ),
+    ];
+    for (lines, message) in wrong {
+        let error = err(&format!("{start}{lines}"));
+        assert!(error.contains(message), "{lines}: {error}");
+    }
+    let error = err("in a\nout x q\nhint q\nraw x = a | q : FROMALTSTACK ADD\n");
+    assert!(error.contains("the hint q is taken by raw code: it is no output"), "{error}");
+    let error = err("in a | k\nout x | k\nhint q\nraw x = a | q : FROMALTSTACK ADD\ny = k : 1ADD\ndrop y\n");
+    assert!(error.contains("keeps its altstack inputs where they are"), "{error}");
+    let error = err("in a c\nout x\nhint q\nif c\nraw x = a | q : FROMALTSTACK ADD\nend\n");
+    assert!(error.contains("inside a branch is not done yet"), "{error}");
+    // altstack inputs that stay where they are are no matter
+    let program = Program::parse("in a | k\nout x | k\nhint q\nraw x = a | q : FROMALTSTACK ADD\n").unwrap();
+    for found in all(&program) {
+        program.with_hints(&hints(&found)).unwrap().verify(&found.script).unwrap();
+    }
+}
+
+/// The text the builder writes holds the hints after `|`, and reads as the same program; the same code on the
+/// same operands with other hints is another operation.
+#[test]
+fn records_raw_code_that_takes_hints() {
+    let mut b = Program::builder();
+    let a = b.input("a", None).unwrap();
+    let (q, r) = (b.hint("q", Some("8")).unwrap(), b.hint("r", None).unwrap());
+    let body = code("FROMALTSTACK ADD");
+    let x = b.apply_raw_hinted(&body, &[a], &[q], 1).unwrap().one().unwrap();
+    let y = b.apply_raw_hinted(&body, &[a], &[r], 1).unwrap().one().unwrap();
+    assert_ne!(x, y);
+    assert!(b.apply_raw_hinted(&body, &[a], &[a], 1).unwrap_err().contains("a is not a hint"));
+    let mut b = Program::builder();
+    let a = b.input("a", None).unwrap();
+    let (q, r) = (b.hint("q", Some("8")).unwrap(), b.hint("r", None).unwrap());
+    let x = b.apply_raw_hinted(&body, &[a], &[q], 1).unwrap().one().unwrap();
+    let y = b.apply_raw_hinted(&code("FROMALTSTACK"), &[], &[r], 1).unwrap().one().unwrap();
+    let z = b.apply("CAT", &[x, y]).unwrap().one().unwrap();
+    b.output(&[z]);
+    let text = b.to_text();
+    assert_eq!(
+        text,
+        "in a\nout _v3\nhint q:8\nhint r\nraw _v1 = a | q : FROMALTSTACK ADD\nraw _v2 = | r : FROMALTSTACK\n\
+         _v3 = _v1 _v2 : CAT\n"
+    );
+    let (recorded, parsed) = (b.finish().unwrap(), Program::parse(&text).unwrap());
+    for cost in [Cost::Bytes, Cost::Varops] {
+        let found = schedule_for(&recorded, &[50], cost).unwrap();
+        assert_eq!(found, schedule_for(&parsed, &[50], cost).unwrap());
+        parsed.with_hints(&hints(&found)).unwrap().verify(&found.script).unwrap();
+    }
+}
+
+/// A few thousand raw operations that take hints, among ordinary operations and hints, are scheduled and checked
+/// in seconds.
+#[test]
+fn thousands_of_raw_operations_that_take_hints() {
+    let mut text = String::from("in x0 k\nout x3000 k\n");
+    for i in 0..3000 {
+        let (q, r, s) = (format!("q{i}"), format!("r{i}"), format!("s{i}"));
+        text += &format!("hint {q} {r} {s}\n");
+        text += &format!("raw t{i} = x{i} k | {q} {r} : FROMALTSTACK ADD FROMALTSTACK ADD ADD\n");
+        text += &format!("u{i} = t{i} {s} : MUL\n");
+        text += &format!("x{} = u{i} x{i} : ADD\n", i + 1);
+    }
+    let program = Program::parse(&text).unwrap();
+    let started = Instant::now();
+    let found = schedule(&program, &[]).unwrap();
+    let scheduled = started.elapsed();
+    let started = Instant::now();
+    program.with_hints(&hints(&found)).unwrap().verify(&found.script).unwrap();
+    let checked = started.elapsed();
+    eprintln!(
+        "3000 raw operations that take hints: {} bytes, scheduled in {scheduled:?}, checked in {checked:?}",
+        found.script.len()
+    );
+    assert!(scheduled.as_secs() < 20 && checked.as_secs() < 5, "{scheduled:?} {checked:?}");
+}

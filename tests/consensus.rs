@@ -725,6 +725,47 @@ fn hinted_scripts_compute_with_the_prologue() {
     }
 }
 
+/// Raw code that takes its hints off the altstack with `OP_FROMALTSTACK` runs on Bitcoin Core with the hints the
+/// prologue put there in the order the schedule lists them: a chain of multiplications modulo `p`, each checked
+/// against a hinted quotient and remainder inside the raw code; a wrong quotient fails.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn raw_code_takes_its_hints_on_core() {
+    let core = Core::new();
+    let rounds = 60;
+    let (p, y, x0) = (251u64, 233u64, 7u64);
+    let mut text = format!("in p y x0\nout x{rounds}\n");
+    let (mut x, mut values, mut quotients) = (x0, HashMap::new(), Vec::new());
+    for i in 0..rounds {
+        let r = x * y;
+        values.insert(format!("q{i}"), number(r / p));
+        values.insert(format!("m{i}"), number(r % p));
+        quotients.push(r / p);
+        x = r % p;
+        text += &format!("hint q{i} m{i}\n");
+        // a b p | q m: a b = p q + m, leaving m
+        let body = "ROT ROT MUL SWAP FROMALTSTACK MUL FROMALTSTACK TUCK ADD ROT EQUALVERIFY";
+        text += &format!("raw x{} = x{i} y p | q{i} m{i} : {body}\n", i + 1);
+    }
+    let program = Program::parse(&text).unwrap();
+    let given = [number(p), number(y), number(x0)];
+    for found in [schedule(&program, &[50]).unwrap(), schedule_greedy(&program, Cost::Varops).unwrap()] {
+        program
+            .with_hints(&found.hints.iter().map(String::as_str).collect::<Vec<_>>())
+            .unwrap()
+            .verify(&found.script)
+            .unwrap();
+        let script = [found.hint_prologue(), found.script.clone()].concat();
+        let witness: Vec<Vec<u8>> =
+            given.iter().cloned().chain(found.hints.iter().map(|h| values[h].clone())).collect();
+        assert_eq!(core.run(&script, &witness), Ok(vec![number(x)]), "{}", found.text());
+        let mut wrong = witness.clone();
+        let q = 3 + found.hints.iter().position(|h| h == "q7").unwrap();
+        wrong[q] = number(quotients[7] + 1);
+        assert!(core.run(&script, &wrong).is_err());
+    }
+}
+
 /// A read of a table picks the entry its index names, on Bitcoin Core: tables of 16 and 256 entries, read at
 /// several indices (each bounded with `AND`, so 300 reads entry 44), with the reads at different distances from
 /// the table; and the bits of a number read into a hash chain leave what the same rounds without a table leave.

@@ -70,8 +70,8 @@ enum Record {
     Table(u32, Vec<Value>),
     /// `result = table operands : instructions PICK`.
     Read { result: Value, table: u32, operands: Vec<Value>, instructions: String },
-    /// `raw results = operands : code`.
-    Raw { results: Vec<Value>, operands: Vec<Value>, code: Vec<u8> },
+    /// `raw results = operands | hints : code`.
+    Raw { results: Vec<Value>, operands: Vec<Value>, hints: Vec<Value>, code: Vec<u8> },
     /// Raw instructions that read a table, which the text cannot hold.
     RawReading { results: Vec<Value>, table: u32, operands: Vec<Value> },
 }
@@ -344,18 +344,40 @@ impl ProgramBuilder {
     /// Code that only pushes, without operands, is an ordinary operation of what it pushes: a constant, pushed
     /// again wherever it is read if it is at most 2 bytes.
     pub fn apply_raw(&mut self, code: &[u8], operands: &[Value], results: usize) -> Result<Results, String> {
+        self.apply_raw_hinted(code, operands, &[], results)
+    }
+
+    /// Raw instructions that also take hints off the altstack, as `raw results = operands | hints : code` holds
+    /// them: [`apply_raw`](Self::apply_raw), with the code taken to take the operands from the stack, then exactly
+    /// `hints` off the top of the altstack, the first on top, to leave the results, and to leave the rest of the
+    /// altstack as it found it. Each of `hints` is a [`hint`](Self::hint) that nothing else reads and that is no
+    /// output. The scheduler places them on the altstack next to each other in this order, where this operation
+    /// reads them; the check takes the code only where they are on top of the altstack so. The same code on the
+    /// same operands with other hints is another operation.
+    pub fn apply_raw_hinted(
+        &mut self,
+        code: &[u8],
+        operands: &[Value],
+        hints: &[Value],
+        results: usize,
+    ) -> Result<Results, String> {
         self.start()?;
         let what = format!("operation {} (raw, {} bytes)", self.operations + 1, code.len());
-        let operand_terms: Vec<TermId> =
-            self.attempt(|b| operands.iter().map(|&v| b.index(v).map(|v| b.terms[v])).collect::<Result<_, _>>())?;
-        let made = self.parser.raw_values(code, &operand_terms, results).map_err(|e| format!("{what}: {e}"));
+        let terms_of = |b: &mut Self, values: &[Value]| -> Result<Vec<TermId>, String> {
+            b.attempt(|b| values.iter().map(|&v| b.index(v).map(|v| b.terms[v])).collect::<Result<_, _>>())
+        };
+        let operand_terms = terms_of(self, operands)?;
+        let hint_terms = terms_of(self, hints)?;
+        let made =
+            self.parser.raw_values(code, &operand_terms, &hint_terms, results).map_err(|e| format!("{what}: {e}"));
         let made = self.attempt(|_| made)?;
         let (names, fresh) = self.names_for(&made);
         let number = self.label(what.clone());
-        let applied = self.parser.raw_op(&names, Vec::new(), operand_terms, code.to_vec(), number);
+        let applied = self.parser.raw_op(&names, Vec::new(), operand_terms, hint_terms, code.to_vec(), number);
         self.attempt(|_| applied.map_err(|e| format!("{what}: {e}")))?;
         let values = self.record_values(&made, fresh);
-        let record = Record::Raw { results: values.clone(), operands: operands.to_vec(), code: code.to_vec() };
+        let (operands, hints, code) = (operands.to_vec(), hints.to_vec(), code.to_vec());
+        let record = Record::Raw { results: values.clone(), operands, hints, code };
         self.records.push(record);
         self.operations += 1;
         Ok(Results { values, what })
@@ -503,12 +525,15 @@ impl ProgramBuilder {
                     let size = size.as_ref().map_or(String::new(), |s| format!(":{s}"));
                     format!("hint {}{size}\n", self.names[value.index as usize])
                 }
-                Record::Raw { results, operands, code } => {
+                Record::Raw { results, operands, hints, code } => {
                     let code = written(code).unwrap_or_else(|| {
                         let hex: String = code.iter().map(|b| format!("{b:02x}")).collect();
                         format!("hex:{hex}")
                     });
-                    let (results, operands) = (names(results).join(" "), names(operands).join(" "));
+                    let (results, mut operands) = (names(results).join(" "), names(operands).join(" "));
+                    if !hints.is_empty() {
+                        operands = format!("{operands} | {}", names(hints).join(" ")).trim_start().to_string();
+                    }
                     let results = if results.is_empty() { String::new() } else { format!("{results} ") };
                     format!("raw {results}= {operands} : {code}\n").replace("=  :", "= :")
                 }

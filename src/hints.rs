@@ -113,7 +113,8 @@ fn first_reads(wide: &Wide, moves: impl Iterator<Item = Move>) -> Vec<u32> {
     let mut reads = Vec::new();
     for mv in moves {
         if let Move::Line(i) = mv {
-            for &v in &wide.lines[i as usize].operands {
+            let line = &wide.lines[i as usize];
+            for &v in line.operands.iter().chain(&line.hints) {
                 if std::mem::replace(&mut seen[v as usize], false) {
                     reads.push(v);
                 }

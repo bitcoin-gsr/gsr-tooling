@@ -121,7 +121,7 @@ take only that (`gsr schedule --verify script.hex --hints q,m`), and fail on a p
 At the start of a leaf the witness is on the main stack: the witness ends with the hints in that order, the first
 read deepest, and the leaf begins with one `OP_TOALTSTACK` for each (`Scheduled::hint_prologue`), which the
 scheduled script does not include. Altstack inputs that the program declares go onto the altstack before them.
-`gsr build` does not take hints yet.
+`gsr build` takes hints too ([its documentation](build.md)).
 
 On rounds of the program above (5 operations and 2 hints a round), by bytes, then varops:
 
@@ -269,6 +269,28 @@ table at another place, fails. `code` is called at most once for each `k`. Such 
 program without the text. A table of 513 entries read by 200 such operations is scheduled and checked in a fifth of
 a second.
 
+**Raw code that takes hints.** `raw results = operands | h1 h2 : code`, or
+`ProgramBuilder::apply_raw_hinted(code, &operands, &hints, results)`, declares code that takes the operands from
+the stack (the last on top), then exactly the hints `h1 h2` off the top of the altstack, `h1` first (on top), and
+leaves the results, with the rest of the altstack as it found it: a gadget that reads its witness values with
+`OP_FROMALTSTACK` where it needs them, for no more than that byte each. Each name after `|` is a hint of the
+program that this operation alone reads: no other operation reads it, it is no output and no entry of a table, and
+it never reaches the main stack. The same code on the same operands with other hints is another operation. While
+the hints are not placed, the operation runs wherever its operands exist and its hints take the next places of the
+queue, in their order, where it runs: the greedy scheduler places them as it reads them, the plain schedule in
+the order written, and every order a schedule lists keeps them next to each other. In a placed program the
+operation takes the top items of the altstack, which must be its hints in order: `with_hints` with an order that
+separates or reorders the hints of one such operation fails and says so, and the greedy scheduler, reading a
+placed program in another order than the queue's, takes off what lies above them and puts them back in order
+before the operation. The search does not model the altstack this way, so a program with such an operation goes
+to the greedy scheduler and the windows whatever its length, and a window that holds one keeps its greedy moves.
+The altstack inputs of such a program must stay where they are (no operation reads them, and they are the first
+altstack outputs), as they lie below the hints; and such an operation inside a branch is refused for now. The
+check takes the code where its operands are on top of the stack and its hints on top of the altstack in order, as
+one application to both, and fails where the altstack holds anything else there. 3,000 such operations among
+6,000 ordinary ones are scheduled in a second and checked in a seventh of one; a test runs a chain of them on
+Bitcoin Core.
+
 ## The peak and a limit
 
 `Scheduled::peak_items` is the most items on both stacks together at any point of the script, counting the
@@ -303,7 +325,10 @@ each opcode gets the same operands in both, whatever it does with them.
 **The order of the operations is not kept.** The check compares what is applied, not when: of two rules that
 both fail, either may fail first, and an operation runs wherever the search puts it after its operands exist. So
 an operation must depend on nothing but its operands. Code that works through state the program does not name
-(a macro that takes items off the altstack, for one) cannot be an operation. The only facts used about opcodes are
+(a macro that takes items off the altstack, for one) cannot be an operation, with one exception: raw code that
+takes hints names them, and the check takes it only where they lie on top of the altstack in the order declared.
+What that code does with them is declared, not checked: that it takes exactly those items off the altstack, leaves
+the rest of it as it found it, and computes its results from its operands and those hints alone. The only facts used about opcodes are
 their stack effects (`gsr::opcodes`), that the operands of fourteen opcodes are unordered (`OP_ADD`, `OP_MUL`,
 `OP_AND`, `OP_OR`, `OP_XOR`, `OP_EQUAL`, `OP_EQUALVERIFY`, `OP_BOOLAND`, `OP_BOOLOR`, `OP_NUMEQUAL`,
 `OP_NUMEQUALVERIFY`, `OP_NUMNOTEQUAL`, `OP_MIN`, `OP_MAX`), the bounds above, and that `OP_CAT` is associative:

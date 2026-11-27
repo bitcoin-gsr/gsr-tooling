@@ -262,6 +262,8 @@ impl Window {
                 Move::Op(OP_TOALTSTACK) => alt_low = alt_low.min(al.len()),
                 Move::Op(OP_FROMALTSTACK) => alt_low = alt_low.min(al.len() - 1),
                 Move::Line(i) if matches!(wide.lines[i as usize].kind, Kind::Pin(_)) => return None,
+                // raw code that takes hints keeps its greedy moves, which take them in order
+                Move::Line(i) if wide.lines[i as usize].takes() => return None,
                 _ => {}
             }
             if let (Move::Line(i), Some(k)) = (mv, run.apply(wide, mv)) {

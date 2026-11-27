@@ -487,6 +487,7 @@ assert_eq!(found.text(), "DUP TOALTSTACK 2 MOD ROLL CAT SHA256 FROMALTSTACK 1 RS
 // the order, found.hint_prologue() the code that puts them on the altstack, program.with_hints(..) the program
 // b.apply_raw(&code, &[x, y], 1)? records code that is not looked into, placed and written as it is;
 // b.apply_raw_reading(table, |k| code(k), &[x], 1)? raw code that reads a table k items below its operands;
+// b.apply_raw_hinted(&code, &[x], &[q, r], 1)? raw code that also takes the hints q r off the altstack itself;
 // found.peak_items is the most items on the stacks; gsr::schedule_within(.., gsr::Limits { max_items: Some(1000) })
 // b.table("T", &[t0, t1, t2, t3])? keeps values in place on the stack, b.lookup(table, "3 AND", &[s])? reads the
 // entry at the index the instructions compute, b.read(table, i)? at an index bounded already

@@ -276,6 +276,7 @@ impl Wide {
             for (placed, &v) in line.operands.iter().enumerate() {
                 st.fetch_plain(v, placed, needed[i][placed], pushes[v as usize]);
             }
+            st.restore_hints(i as u32);
             st.apply(Move::Line(i as u32));
         }
         // everything onto the stack, then what is not wanted off it, the lowest first
@@ -378,6 +379,8 @@ impl Run {
         };
         self.stack.truncate(base);
         self.pins.truncate(base);
+        self.alt.truncate(self.alt.len() - line.hints.len());
+        self.alt_pins.truncate(self.alt.len());
         self.stack.extend(&line.results);
         self.pins.resize(self.stack.len(), NONE);
         if let Some(t) = line.kind.reads() {
@@ -494,6 +497,17 @@ impl<'a> Stacks<'a> {
                 self.stack.truncate(base);
                 self.fixed.truncate(base);
                 self.pins.truncate(base);
+                // the hints raw code takes: those that wait are placed here, the others lie on top of the altstack
+                for &h in &line.hints {
+                    if std::mem::replace(&mut self.waiting[h as usize], false) {
+                        self.read.push(h);
+                    } else {
+                        let top = self.alt.pop();
+                        debug_assert_eq!(top, Some(h), "the hints raw code takes are on top of the altstack");
+                    }
+                    self.on_alt[h as usize] -= 1;
+                    self.copies[h as usize] -= 1;
+                }
                 for &v in &line.results {
                     self.copies[v as usize] += 1;
                     self.stack.push(v);
@@ -567,6 +581,36 @@ impl<'a> Stacks<'a> {
         self.pins.push(NONE);
         self.moves.push(Move::Op(OP_FROMALTSTACK));
         self.read.push(v);
+    }
+
+    /// Puts the hints that raw code `i` takes on top of the altstack, the first on top, where they are not: a
+    /// placed program read in another order took some off. They come off, with what lies above them, and go back
+    /// in order, and the operands, on top of the stack, are put back on top. Hints that still wait are placed
+    /// where the code takes them.
+    fn restore_hints(&mut self, i: u32) {
+        let line = &self.wide.lines[i as usize];
+        let (hints, placed) = (&line.hints, line.operands.len());
+        let (m, n) = (self.alt.len(), hints.len());
+        if hints.iter().all(|&h| self.waiting[h as usize]) || (m >= n && self.alt[m - n..].iter().rev().eq(hints)) {
+            return;
+        }
+        let mut base = self.stack.len() - placed;
+        while hints.iter().any(|&h| self.on_alt[h as usize] > 0) {
+            self.pop_alt();
+        }
+        for &h in hints.iter().rev() {
+            // one that came off before may lie below the operands
+            let at = self.nearest(h, |_| true).expect("a hint off the altstack");
+            base -= usize::from(at < base);
+            self.apply_some(roll(self.depth(at)));
+            self.apply(Move::Op(OP_TOALTSTACK));
+        }
+        let above = self.stack.len() - base - placed;
+        if above > 0 {
+            for _ in 0..placed {
+                self.apply_some(roll(above + placed - 1));
+            }
+        }
     }
 
     /// Takes the top of the altstack off: the hints that still wait first, as they lie above it.
@@ -1136,6 +1180,7 @@ impl<'a> Greedy<'a> {
     }
 
     fn run_line(&mut self, i: u32) {
+        self.st.restore_hints(i);
         self.st.apply(Move::Line(i));
         self.done[i as usize] = true;
         for (v, read, consumed) in taken(&self.wide().lines[i as usize]) {
@@ -1377,10 +1422,12 @@ impl<'a> Greedy<'a> {
 /// Each value an operation reads, once: how many copies it reads and how many it consumes.
 fn taken(line: &Line<u32>) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
     let first = |&(k, v): &(usize, &u32)| !line.operands[..k].contains(v);
-    line.operands.iter().enumerate().filter(first).map(|(_, &v)| {
+    let operands = line.operands.iter().enumerate().filter(first).map(|(_, &v)| {
         let reads = line.operands.iter().filter(|&&o| o == v).count() as u32;
         (v, reads, line.consumes.iter().find(|c| c.0 == v).map_or(0, |c| c.1))
-    })
+    });
+    // the hints raw code takes, each once: a copy that came off the altstack is kept for it
+    operands.chain(line.hints.iter().map(|&h| (h, 1, 1)))
 }
 
 /// The copies of a value wanted by `outputs`, by operations that consume `consumes` copies of it, and by `keeps`
