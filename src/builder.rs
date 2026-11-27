@@ -10,7 +10,7 @@ use crate::disasm::instruction_text;
 use crate::schedule::{literal_name, name_ok, Parser, Program};
 use crate::script::{decode, Token};
 use crate::sizes::Size;
-use crate::symbolic::{assemble, TermId};
+use crate::symbolic::{assemble, Reading, TermId};
 
 /// The builders made so far, for telling the values of one from those of another.
 static BUILDERS: AtomicU32 = AtomicU32::new(0);
@@ -70,6 +70,10 @@ enum Record {
     Table(u32, Vec<Value>),
     /// `result = table operands : instructions PICK`.
     Read { result: Value, table: u32, operands: Vec<Value>, instructions: String },
+    /// `raw results = operands : code`.
+    Raw { results: Vec<Value>, operands: Vec<Value>, code: Vec<u8> },
+    /// Raw instructions that read a table, which the text cannot hold.
+    RawReading { results: Vec<Value>, table: u32, operands: Vec<Value> },
 }
 
 /// Records a straight-line [`Program`] from host code: inputs, operations over value handles, and outputs, as the
@@ -331,6 +335,98 @@ impl ProgramBuilder {
         self.lookup(table, "", &[index])
     }
 
+    /// Raw instructions: `code` on `operands`, the last on top, leaving `results` values, as a `raw` line holds
+    /// them. Nothing is run or looked into: the code is taken to take exactly the operands and leave the results,
+    /// with the altstack as it found it, and to compute the results from the operands alone. It must decode as
+    /// instructions (any, also branches and the altstack) without macros. The scheduler places it like any
+    /// operation and writes the code as it is; the check takes it where the script holds this code with these
+    /// operands on top in this order. The same code on the same operands is the same operation, the same values.
+    /// Code that only pushes, without operands, is an ordinary operation of what it pushes: a constant, pushed
+    /// again wherever it is read if it is at most 2 bytes.
+    pub fn apply_raw(&mut self, code: &[u8], operands: &[Value], results: usize) -> Result<Results, String> {
+        self.start()?;
+        let what = format!("operation {} (raw, {} bytes)", self.operations + 1, code.len());
+        let operand_terms: Vec<TermId> =
+            self.attempt(|b| operands.iter().map(|&v| b.index(v).map(|v| b.terms[v])).collect::<Result<_, _>>())?;
+        let made = self.parser.raw_values(code, &operand_terms, results).map_err(|e| format!("{what}: {e}"));
+        let made = self.attempt(|_| made)?;
+        let (names, fresh) = self.names_for(&made);
+        let number = self.label(what.clone());
+        let applied = self.parser.raw_op(&names, Vec::new(), operand_terms, code.to_vec(), number);
+        self.attempt(|_| applied.map_err(|e| format!("{what}: {e}")))?;
+        let values = self.record_values(&made, fresh);
+        let record = Record::Raw { results: values.clone(), operands: operands.to_vec(), code: code.to_vec() };
+        self.records.push(record);
+        self.operations += 1;
+        Ok(Results { values, what })
+    }
+
+    /// Raw instructions that read `table`, as [`apply_raw`](Self::apply_raw), with code that depends on where the
+    /// table lies: `code(k)` is the code where `k` items lie between the table's entry 0 (the entry nearest the
+    /// top) and the deepest operand, as the operation starts with its operands on top; for an operation without
+    /// operands, `k` is the number of items above entry 0. The code may read the entries at depths it computes from
+    /// `k` (`<k+c> OP_ADD OP_PICK`). The table stays where it is until the last of its reads and such operations.
+    ///
+    /// The scheduler prices the operation by its code for the `k` it would have, emission writes the code for the
+    /// real `k`, and the check finds the table below the operands, computes `k` and compares the script with
+    /// `code(k)`: what it applies names the table, so the code for another `k`, or another place of the table,
+    /// fails. `code` is called at most once for each `k`; `code(0)` stands for the operation in messages, and the
+    /// same table, `code(0)` and operands are the same operation. Such an operation has no text form.
+    pub fn apply_raw_reading(
+        &mut self,
+        table: Table,
+        code: impl Fn(usize) -> Vec<u8> + Send + Sync + 'static,
+        operands: &[Value],
+        results: usize,
+    ) -> Result<Results, String> {
+        self.start()?;
+        if table.builder != self.id || table.index as usize >= self.tables.len() {
+            return self.fail("a table of another builder".into());
+        }
+        let t = table.index as usize;
+        let what = format!("operation {} (raw, reading {})", self.operations + 1, self.tables[t].0);
+        let operand_terms: Vec<TermId> =
+            self.attempt(|b| operands.iter().map(|&v| b.index(v).map(|v| b.terms[v])).collect::<Result<_, _>>())?;
+        let reading = Reading::new(code);
+        let made = self.parser.raw_reading_values(t, &reading, &operand_terms, results);
+        let (made, _) = self.attempt(|_| made.map_err(|e| format!("{what}: {e}")))?;
+        let (names, fresh) = self.names_for(&made);
+        let number = self.label(what.clone());
+        let applied = self.parser.raw_reading(&names, t, reading, operand_terms, number);
+        self.attempt(|_| applied.map_err(|e| format!("{what}: {e}")))?;
+        let values = self.record_values(&made, fresh);
+        let record = Record::RawReading { results: values.clone(), table: table.index, operands: operands.to_vec() };
+        self.records.push(record);
+        self.operations += 1;
+        Ok(Results { values, what })
+    }
+
+    /// The names of the values `made`: a known value keeps its own, a new one is given one.
+    fn names_for(&mut self, made: &[TermId]) -> (Vec<String>, Vec<(TermId, String)>) {
+        let mut fresh: Vec<(TermId, String)> = Vec::new();
+        let mut names = Vec::new();
+        for &t in made {
+            let name = match (self.values.get(&t), fresh.iter().find(|f| f.0 == t)) {
+                (Some(&v), _) => self.names[v as usize].clone(),
+                (None, Some(f)) => f.1.clone(),
+                (None, None) => {
+                    self.made += 1;
+                    fresh.push((t, format!("_v{}", self.made)));
+                    fresh.last().expect("pushed").1.clone()
+                }
+            };
+            names.push(name);
+        }
+        (names, fresh)
+    }
+
+    fn record_values(&mut self, made: &[TermId], fresh: Vec<(TermId, String)>) -> Vec<Value> {
+        for (t, name) in fresh {
+            self.new_value(t, name, true);
+        }
+        made.iter().map(|t| Value { builder: self.id, index: self.values[t] }).collect()
+    }
+
     /// Results that are meant to go unused, as `drop` does.
     pub fn drop(&mut self, values: &[Value]) -> Result<(), String> {
         self.start()?;
@@ -368,7 +464,10 @@ impl ProgramBuilder {
     }
 
     /// The program in the text format, which [`Program::parse`] reads as the same program: for a listing of what
-    /// a generator recorded, or for `gsr schedule --verify` and `--trace`.
+    /// a generator recorded, or for `gsr schedule --verify` and `--trace`. Raw instructions are a `raw` line, as
+    /// text where the text writes them as these bytes and as `hex:…` otherwise. Raw instructions that read a table
+    /// have no text form: they are a `raw-reading results = table operands` line, which `Program::parse` refuses,
+    /// so a program with one is made with [`finish`](Self::finish) alone.
     pub fn to_text(&self) -> String {
         let side = |values: &[(Value, Option<String>)]| {
             let words = values.iter().map(|(v, size)| match size {
@@ -403,6 +502,19 @@ impl ProgramBuilder {
                 Record::Hint(value, size) => {
                     let size = size.as_ref().map_or(String::new(), |s| format!(":{s}"));
                     format!("hint {}{size}\n", self.names[value.index as usize])
+                }
+                Record::Raw { results, operands, code } => {
+                    let code = written(code).unwrap_or_else(|| {
+                        let hex: String = code.iter().map(|b| format!("{b:02x}")).collect();
+                        format!("hex:{hex}")
+                    });
+                    let (results, operands) = (names(results).join(" "), names(operands).join(" "));
+                    let results = if results.is_empty() { String::new() } else { format!("{results} ") };
+                    format!("raw {results}= {operands} : {code}\n").replace("=  :", "= :")
+                }
+                Record::RawReading { results, table, operands } => {
+                    let (results, operands) = (names(results).join(" "), names(operands).join(" "));
+                    format!("raw-reading {results} = {} {operands}\n", self.tables[*table as usize].0)
                 }
                 Record::Table(t, entries) => {
                     format!("table {} = {}\n", self.tables[*t as usize].0, names(entries).join(" "))

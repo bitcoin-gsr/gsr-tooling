@@ -407,8 +407,10 @@ fn verifies_raw_instructions() {
     assert_eq!(wrong, "the script leaves the stack [raw[IF SHA256 ELSE HASH160 ENDIF](CAT(b, a), flag)], not [x]");
     let wrong = program.verify(&script("ROT ROT CAT SWAP IF HASH160 ELSE SHA256 ENDIF")).unwrap_err();
     assert_eq!(wrong, "the script leaves the stack [(flag ? HASH160(h) : SHA256(h))], not [x]");
-    let refused = schedule(&program, &[100]).err().unwrap();
-    assert!(refused.contains("raw instructions can be verified, but not scheduled"), "{refused}");
+    // and scheduled, as written
+    let found = schedule(&program, &[100]).unwrap();
+    program.verify(&found.script).unwrap();
+    assert!(found.text().ends_with("IF SHA256 ELSE HASH160 ENDIF"), "{}", found.text());
     let twice = format!("{text}raw y z = h flag : IF SHA256 ELSE HASH160 ENDIF\n");
     let e = Program::parse(&twice).err().unwrap();
     assert_eq!(e, "line 5: the same raw instructions take or leave another number of items");

@@ -10,11 +10,14 @@
 //! end. The cheapest of the orders and of the plain schedule is kept and checked with [`Program::verify`].
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use crate::symbolic::Reading;
 
 use crate::schedule::{
-    emit, move_bytes, offset, offset_varops, pick, roll, shuffle_items, shuffle_varops, write, Cost, Kind, Line, Move,
-    Program, Scheduled, OP_2DROP, OP_2DUP, OP_2OVER, OP_2ROT, OP_2SWAP, OP_3DUP, OP_DROP, OP_DUP, OP_FROMALTSTACK,
-    OP_NIP, OP_OVER, OP_PICK, OP_ROT, OP_SWAP, OP_TOALTSTACK, OP_TUCK,
+    emit, move_bytes, offset, offset_varops, peak, pick, roll, shuffle_items, shuffle_varops, write, Cost, Kind,
+    Limits, Line, Move, Program, Scheduled, OP_2DROP, OP_2DUP, OP_2OVER, OP_2ROT, OP_2SWAP, OP_3DUP, OP_DROP, OP_DUP,
+    OP_FROMALTSTACK, OP_NIP, OP_OVER, OP_PICK, OP_ROT, OP_SWAP, OP_TOALTSTACK, OP_TUCK,
 };
 
 /// No operation, or no value.
@@ -29,7 +32,7 @@ const NEAR: usize = 64;
 const PRICED: usize = 4;
 
 /// A program with values and operations as indices of any size: what [`schedule_greedy`] and the wide plain
-/// schedule work on. Every program without branches and raw instructions has it.
+/// schedule work on. Every program without branches has it.
 #[derive(Clone)]
 pub(crate) struct Wide {
     pub(crate) input: (Vec<u32>, Vec<u32>),
@@ -44,6 +47,8 @@ pub(crate) struct Wide {
     pub(crate) hints: Vec<u32>,
     /// The length of each table.
     pub(crate) tables: Vec<usize>,
+    /// The code of each raw operation that reads a table, by `k`.
+    pub(crate) readings: Vec<Arc<Reading>>,
 }
 
 /// Finds stack code for `program` of any length, for the least `cost`, in about linear time: 100,000 operations
@@ -53,15 +58,22 @@ pub(crate) struct Wide {
 /// never worse than the plain schedule by `cost`, and often worse than the search of [`schedule`](crate::schedule):
 /// a level of a Merkle path takes 12 bytes, the search 10 and the plain schedule 18.
 ///
-/// `plain_bytes` is the size of the plain schedule and `tried` is empty. Fails for a program with branches or
-/// raw instructions, or if the result does not pass [`Program::verify`], which would be an error of this
+/// `plain_bytes` is the size of the plain schedule and `tried` is empty. Fails for a program with branches,
+/// or if the result does not pass [`Program::verify`], which would be an error of this
 /// function.
 pub fn schedule_greedy(program: &Program, cost: Cost) -> Result<Scheduled, String> {
+    schedule_greedy_within(program, cost, Limits::default())
+}
+
+/// [`schedule_greedy`] keeping to `limits`: of the schedules it compares, the cheapest that keeps to them, or if
+/// none does, the one with the fewest items at its peak ([`Scheduled::peak_items`]).
+pub fn schedule_greedy_within(program: &Program, cost: Cost, limits: Limits) -> Result<Scheduled, String> {
+    let max = limits.max_items;
     if program.unplaced() {
-        return crate::hints::schedule_hinted(program, &[], cost, 0, true).map(|(found, _, _)| found);
+        return crate::hints::schedule_hinted(program, &[], cost, 0, true, max).map(|(found, _, _)| found);
     }
     let wide = program.wide()?;
-    let best = greedy(wide, cost, 0);
+    let best = greedy_within(wide, cost, 0, max);
     let script = wide.code(&best);
     program.verify(&script).map_err(|e| format!("internal error, the greedy schedule is wrong: {e}"))?;
     Ok(Scheduled {
@@ -70,7 +82,17 @@ pub fn schedule_greedy(program: &Program, cost: Cost) -> Result<Scheduled, Strin
         plain_bytes: wide.code(&wide.plain()).len(),
         tried: Vec::new(),
         hints: program.queue().to_vec(),
+        peak_items: wide.peak(&best),
     })
+}
+
+/// How a schedule with `items` at its peak stands to `max`: under it it is as good as any, over it the fewer the
+/// better.
+pub(crate) fn over(items: impl FnOnce() -> usize, max: Option<usize>) -> (bool, usize) {
+    match max.map(|max| (items(), max)) {
+        Some((items, max)) if items > max => (true, items),
+        _ => (false, 0),
+    }
 }
 
 /// For a program whose hints are not placed: the moves of the greedy schedule in each order for either cost,
@@ -89,7 +111,13 @@ pub(crate) fn greedy_reading(wide: &Wide) -> Vec<(Vec<Move>, Vec<u32>)> {
 
 /// The moves of the cheapest greedy schedule of `wide` by `cost`, or of the plain one, with `substituted` varops
 /// more for each instruction.
+#[cfg(test)]
 pub(crate) fn greedy(wide: &Wide, cost: Cost, substituted: u64) -> Vec<Move> {
+    greedy_within(wide, cost, substituted, None)
+}
+
+/// [`greedy`], preferring the schedules that keep to `max` items, else the one with the fewest.
+pub(crate) fn greedy_within(wide: &Wide, cost: Cost, substituted: u64, max: Option<usize>) -> Vec<Move> {
     let trees = Trees::new(wide);
     // every order for either cost: what is cheapest by the one is sometimes cheapest by the other
     let found: Vec<Vec<Move>> = std::thread::scope(|s| {
@@ -101,12 +129,18 @@ pub(crate) fn greedy(wide: &Wide, cost: Cost, substituted: u64) -> Vec<Move> {
         runs.into_iter().map(|run| run.join().expect("greedy thread panicked")).collect()
     });
     let measure = |moves: &[Move]| wide.measure(moves, cost, substituted);
-    found.into_iter().chain([wide.plain()]).min_by_key(|moves| measure(moves)).expect("a schedule")
+    let key = |moves: &Vec<Move>| (over(|| wide.peak(moves), max), measure(moves));
+    found.into_iter().chain([wide.plain()]).min_by_key(key).expect("a schedule")
 }
 
 impl Wide {
     fn values(&self) -> usize {
         self.repeatable.len()
+    }
+
+    /// The most items on both stacks while `moves` run: [`Scheduled::peak_items`].
+    pub(crate) fn peak(&self, moves: &[Move]) -> usize {
+        peak(self.input.0.len() + self.input.1.len(), moves, &self.lines)
     }
 
     pub(crate) fn code(&self, moves: &[Move]) -> Vec<u8> {
@@ -116,17 +150,34 @@ impl Wide {
         }
     }
 
+    /// The code of operation `i`, a read of a table or raw instructions that read one, where `k` items lie
+    /// between the table and its index or deepest operand.
+    pub(crate) fn read_code(&self, i: u32, k: usize) -> Vec<u8> {
+        let line = &self.lines[i as usize];
+        match line.kind {
+            Kind::RawRead(_, r) => self.readings[r as usize].bytes(k).to_vec(),
+            _ => [&line.code[..], &offset(k), &[OP_PICK]].concat(),
+        }
+    }
+
+    /// What operation `i`, which reads a table, costs more for `k` than for none: bytes and varops.
+    fn read_extra(&self, i: u32, k: usize) -> (u64, u64) {
+        match self.lines[i as usize].kind {
+            Kind::RawRead(_, r) => {
+                let reading = &self.readings[r as usize];
+                ((reading.bytes(k).len() as u64).saturating_sub(reading.bytes(0).len() as u64), 0)
+            }
+            _ => (offset(k).len() as u64, offset_varops(k, 0)),
+        }
+    }
+
     /// The script of `moves` run from `run`: each read of a table with the `<k> OP_ADD` that reaches the table
     /// from where its index is.
     pub(crate) fn code_from(&self, run: &mut Run, moves: &[Move]) -> Vec<u8> {
         let mut out = Vec::new();
         for &mv in moves {
             match (mv, run.apply(self, mv)) {
-                (Move::Line(i), Some(k)) => {
-                    out.extend(&self.lines[i as usize].code);
-                    out.extend(offset(k));
-                    out.push(OP_PICK);
-                }
+                (Move::Line(i), Some(k)) => out.extend(self.read_code(i, k)),
                 _ => out.extend(emit(&[mv], |i| &self.lines[i as usize].code)),
             }
         }
@@ -154,8 +205,10 @@ impl Wide {
                     total += substituted * if matches!(mv, Move::Op(_)) { 1 } else { 2 };
                 }
             }
-            if let Some(k) = run.apply(self, mv) {
-                total += offset_varops(k, substituted);
+            if let (Some(k), Move::Line(i)) = (run.apply(self, mv), mv) {
+                if let Kind::Read(_) = self.lines[i as usize].kind {
+                    total += offset_varops(k, substituted);
+                }
             }
         }
         total
@@ -183,7 +236,7 @@ impl Wide {
     pub(crate) fn reads(&self) -> Vec<u32> {
         let mut reads = vec![0; self.tables.len()];
         for line in &self.lines {
-            if let Kind::Read(t) = line.kind {
+            if let Some(t) = line.kind.reads() {
                 reads[t as usize] += 1;
             }
         }
@@ -316,8 +369,8 @@ impl Run {
             return None;
         }
         let base = n - line.operands.len();
-        let k = match line.kind {
-            Kind::Read(t) => {
+        let k = match line.kind.reads() {
+            Some(t) => {
                 let top = self.pins.iter().rposition(|&p| p == t).expect("a table is pinned before it is read");
                 Some(base - 1 - top)
             }
@@ -327,7 +380,7 @@ impl Run {
         self.pins.truncate(base);
         self.stack.extend(&line.results);
         self.pins.resize(self.stack.len(), NONE);
-        if let Kind::Read(t) = line.kind {
+        if let Some(t) = line.kind.reads() {
             self.read(t, 1);
         }
         k
@@ -447,7 +500,7 @@ impl<'a> Stacks<'a> {
                     self.fixed.push(false);
                     self.pins.push(NONE);
                 }
-                if let Kind::Read(t) = line.kind {
+                if let Some(t) = line.kind.reads() {
                     self.moves.push(mv);
                     self.read_table(t, 1);
                     return;
@@ -571,7 +624,7 @@ struct Trees {
     /// Per value: the roots that read it as an external value, in the order written.
     readers: Vec<Vec<u32>>,
     /// Per root: the table of each read among its operations.
-    tables: Vec<Vec<u32>>,
+    tables: Vec<Vec<(u32, u32)>>,
 }
 
 impl Trees {
@@ -611,8 +664,8 @@ impl Trees {
         for (root, _) in once().filter(|(i, _)| !inlined[*i]) {
             let mut walk: Vec<(u32, usize)> = vec![(root as u32, 0)];
             while let Some(top) = walk.last_mut() {
-                if let (Kind::Read(t), 0) = (wide.lines[top.0 as usize].kind, top.1) {
-                    tables[root].push(t);
+                if let (Some(t), 0) = (wide.lines[top.0 as usize].kind.reads(), top.1) {
+                    tables[root].push((t, top.0));
                 }
                 let operands = &wide.lines[top.0 as usize].operands;
                 let Some(&v) = operands.get(top.1) else {
@@ -775,7 +828,7 @@ impl<'a> Greedy<'a> {
                 p != NONE && !trees.lazy[p as usize]
             };
             missing[root] = external.iter().filter(made).count() as u32;
-            let mut tables = trees.tables[root].clone();
+            let mut tables: Vec<u32> = trees.tables[root].iter().map(|r| r.0).collect();
             tables.sort_unstable();
             tables.dedup();
             for t in tables {
@@ -958,10 +1011,10 @@ impl<'a> Greedy<'a> {
         }
         // each read of a table: the `<k> OP_ADD` to reach it from the top as the stack stands
         let n = self.st.stack.len();
-        for &t in &self.trees.tables[root as usize] {
+        for &(t, line) in &self.trees.tables[root as usize] {
             let k = (0..NEAR.min(n)).find(|&depth| self.st.pins[n - 1 - depth] == t).unwrap_or(NEAR);
-            bytes += offset(k).len() as u64;
-            varops += offset_varops(k, 0);
+            let (b, v) = self.wide().read_extra(line, k);
+            (bytes, varops) = (bytes + b, varops + v);
         }
         self.measure(bytes, varops)
     }
@@ -1462,6 +1515,41 @@ pub(crate) mod tests {
             compared += 1;
         }
         assert!(compared > 1500, "{compared}");
+    }
+
+    /// With a limit on the items, the greedy scheduler takes the cheapest of its schedules that keep to it, and the
+    /// one with the fewest items where none does.
+    #[test]
+    fn keeps_to_a_limit_where_a_schedule_does() {
+        let (mut chosen, mut fewest) = (0, 0);
+        let mut texts: Vec<String> = (0..200).map(random_program).collect();
+        texts.extend([mix(80), merkle(60)]);
+        for text in &texts {
+            let Ok(program) = Program::parse(text) else { continue };
+            let wide = program.wide().unwrap();
+            let trees = Trees::new(wide);
+            let mut all: Vec<Vec<Move>> = [Cost::Bytes, Cost::Varops]
+                .into_iter()
+                .flat_map(|cost| ORDERS.map(|order| Greedy::new(wide, &trees, cost).run(order)))
+                .collect();
+            all.push(wide.plain());
+            let peaks: Vec<usize> = all.iter().map(|m| wide.peak(m)).collect();
+            let (low, high) = (*peaks.iter().min().unwrap(), *peaks.iter().max().unwrap());
+            let free = wide.peak(&greedy(wide, Cost::Bytes, 0));
+            for max in [low.saturating_sub(1), low, free.saturating_sub(1), high] {
+                let moves = greedy_within(wide, Cost::Bytes, 0, Some(max));
+                program.verify(&wide.code(&moves)).unwrap();
+                let peak = wide.peak(&moves);
+                if max >= low {
+                    assert!(peak <= max, "{max} {peak} {peaks:?}\n{text}");
+                    chosen += usize::from(free > max);
+                } else {
+                    assert_eq!(peak, low, "{text}");
+                    fewest += 1;
+                }
+            }
+        }
+        assert!(chosen > 10 && fewest > 10, "{chosen} {fewest}");
     }
 
     /// The greedy schedule passes the check and is never worse than the plain one, by the cost it is made for.

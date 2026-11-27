@@ -133,7 +133,10 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     and read with a computed index (`table T = …`, `x = T s : 15 AND PICK`, `ProgramBuilder::table`), each read
     checked as a function of its index and the entries it reaches (a hash chain over windows of bits: 2,763 bytes
     for 1,000 operations against 10,916 with the entries as operands). Open there: tables and hints in
-    `gsr build`; a table anchored from the bottom of the stack; reads with `ROLL`. Every user cut their script at each branch and joined the pieces with raw
+    `gsr build`; a table anchored from the bottom of the stack; reads with `ROLL`. Done next: raw operations scheduled
+    (`raw` lines, `ProgramBuilder::apply_raw`), found by the check by their operands on top, and raw code that
+    reads a table at the distance it lies (`apply_raw_reading`); `Scheduled::peak_items` and `Limits` for a cap
+    on the items. Open there: a body's own items beyond its stack effect where an opcode's is unknown. Every user cut their script at each branch and joined the pieces with raw
     opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
     the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
     branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`
@@ -400,6 +403,8 @@ changes).
   `docs/stack-scheduling.md#hints`).
 - `ProgramBuilder`: a straight-line program recorded from Rust, the same as its text (`to_text`)
   (`docs/stack-scheduling.md#from-rust`).
+- Raw operations in scheduled programs (`raw` lines, `ProgramBuilder::apply_raw`, `apply_raw_reading`;
+  `docs/stack-scheduling.md#raw-operations`); `Scheduled::peak_items` and `Limits`.
 - Tables: values kept in place on the stack and read with a computed index (`table` lines, reads
   `x = T operands : … PICK`, `ProgramBuilder::table`, `lookup`, `read`; `docs/stack-scheduling.md#tables`).
 - The greedy script of a long program improved window by window with the search, by `gsr schedule` and by

@@ -10,10 +10,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::greedy::{greedy, Run, Wide};
+use crate::greedy::{greedy_within, Run, Wide};
 use crate::schedule::{
-    offset, shuffle_items, Compact, Cost, Kind, Move, Program, Scheduled, OP_2DROP, OP_2DUP, OP_2OVER, OP_2ROT,
-    OP_2SWAP, OP_3DUP, OP_DROP, OP_DUP, OP_FROMALTSTACK, OP_NIP, OP_OVER, OP_ROT, OP_SWAP, OP_TOALTSTACK, OP_TUCK,
+    peak, searched_code, shuffle_items, Compact, Cost, Kind, Move, Program, Scheduled, OP_2DROP, OP_2DUP, OP_2OVER,
+    OP_2ROT, OP_2SWAP, OP_3DUP, OP_DROP, OP_DUP, OP_FROMALTSTACK, OP_NIP, OP_OVER, OP_ROT, OP_SWAP, OP_TOALTSTACK,
+    OP_TUCK,
 };
 
 /// The operations that run once in a window. A window whose program the search does not take is halved, down to
@@ -33,9 +34,10 @@ pub(crate) fn schedule_long(
     program: &Program,
     cost: Cost,
     substituted: u64,
+    max: Option<usize>,
 ) -> Result<(Scheduled, u64, Vec<Move>), String> {
-    let first = greedy(program.wide()?, cost, substituted);
-    improve_greedy(program, first, cost, substituted)
+    let first = greedy_within(program.wide()?, cost, substituted, max);
+    improve_greedy(program, first, cost, substituted, max)
 }
 
 /// `first`, moves of `program`, improved window by window, as [`schedule_long`] does.
@@ -44,15 +46,17 @@ pub(crate) fn improve_greedy(
     first: Vec<Move>,
     cost: Cost,
     substituted: u64,
+    max: Option<usize>,
 ) -> Result<(Scheduled, u64, Vec<Move>), String> {
     let wide = program.wide()?;
-    let improved = improve(wide, &first, cost, substituted, WINDOW, BEAM);
+    let improved = improve_within(wide, &first, cost, substituted, WINDOW, BEAM, max);
     let plain_bytes = wide.code(&wide.plain()).len();
     let scheduled = |moves: Vec<Move>| {
         let script = wide.code(&moves);
         program.verify(&script)?;
         let hints = program.queue().to_vec();
-        let found = Scheduled { varops: wide.varops(&moves, 0), script, plain_bytes, tried: Vec::new(), hints };
+        let (varops, peak_items) = (wide.varops(&moves, 0), wide.peak(&moves));
+        let found = Scheduled { varops, script, plain_bytes, tried: Vec::new(), hints, peak_items };
         Ok::<_, String>((found, wide.varops(&moves, substituted), moves))
     };
     scheduled(improved)
@@ -62,6 +66,7 @@ pub(crate) fn improve_greedy(
 
 /// `moves` with each window of `window` operations replaced by what the search finds cheaper at `beam`, in two
 /// passes: one with cuts every `window` operations, and one with them half a window further on.
+#[cfg(test)]
 pub(crate) fn improve(
     wide: &Wide,
     moves: &[Move],
@@ -70,9 +75,23 @@ pub(crate) fn improve(
     window: usize,
     beam: usize,
 ) -> Vec<Move> {
+    improve_within(wide, moves, cost, substituted, window, beam, None)
+}
+
+/// [`improve`], keeping to `max` items where the moves of a window do: a window's result that has more items at
+/// some point than `max` and than its greedy moves is left out.
+pub(crate) fn improve_within(
+    wide: &Wide,
+    moves: &[Move],
+    cost: Cost,
+    substituted: u64,
+    window: usize,
+    beam: usize,
+    max: Option<usize>,
+) -> Vec<Move> {
     let window = window.max(SMALLEST);
-    let first = pass(wide, moves, &cuts(wide, moves, window, window), cost, substituted, beam);
-    pass(wide, &first, &cuts(wide, &first, window, window / 2), cost, substituted, beam)
+    let first = pass(wide, moves, &cuts(wide, moves, window, window), cost, substituted, beam, max);
+    pass(wide, &first, &cuts(wide, &first, window, window / 2), cost, substituted, beam, max)
 }
 
 /// The places in `moves` that a pass cuts at: the start, after operation `first` (counting those that run
@@ -102,14 +121,22 @@ struct Window {
     program: Compact,
     lines: Vec<u32>,
     moves: Vec<Move>,
-    /// For a program with tables, the stacks it starts with: the search writes each read with the `<k>` of the
-    /// greedy moves, and what it finds is measured again from here.
+    /// For a program with tables, or with a limit on the items, the stacks it starts with: the search writes each
+    /// read with the `<k>` of the greedy moves, and what it finds is measured again from here.
     entry: Option<Run>,
 }
 
 /// One pass: the windows between `cuts` searched in parallel, each cheaper result in place of its moves.
-fn pass(wide: &Wide, moves: &[Move], cuts: &[usize], cost: Cost, substituted: u64, beam: usize) -> Vec<Move> {
-    let windows = windows(wide, moves, cuts);
+fn pass(
+    wide: &Wide,
+    moves: &[Move],
+    cuts: &[usize],
+    cost: Cost,
+    substituted: u64,
+    beam: usize,
+    max: Option<usize>,
+) -> Vec<Move> {
+    let windows = windows(wide, moves, cuts, max.is_some());
     let found = search(&windows, cost, substituted, beam);
     let mut out = Vec::with_capacity(moves.len());
     let mut at = 0;
@@ -122,9 +149,16 @@ fn pass(wide: &Wide, moves: &[Move], cuts: &[usize], cost: Cost, substituted: u6
                 mv => mv,
             })
             .collect();
-        if let Some(entry) = &w.entry {
+        if let (Some(entry), false) = (&w.entry, wide.tables.is_empty()) {
             let measure = |moves: &[Move]| wide.measure_from(entry, moves, cost, substituted);
             if measure(&better) >= measure(&moves[w.from..w.to]) {
+                continue;
+            }
+        }
+        if let (Some(entry), Some(max)) = (&w.entry, max) {
+            let start = entry.stack.len() + entry.alt.len();
+            let items = |moves: &[Move]| peak(start, moves, &wide.lines);
+            if items(&better) > max.max(items(&moves[w.from..w.to])) {
                 continue;
             }
         }
@@ -164,12 +198,12 @@ fn search(windows: &[Window], cost: Cost, substituted: u64, beam: usize) -> Vec<
 }
 
 /// The windows between `cuts` whose programs the search takes, halving those it does not.
-fn windows(wide: &Wide, moves: &[Move], cuts: &[usize]) -> Vec<Window> {
+fn windows(wide: &Wide, moves: &[Move], cuts: &[usize], keep: bool) -> Vec<Window> {
     let pushes = wide.pushes();
     let mut run = Run::new(wide);
     let mut out = Vec::new();
     for span in cuts.windows(2) {
-        split(wide, &pushes, moves, (span[0], span[1]), &run, &mut out);
+        split(wide, &pushes, moves, (span[0], span[1]), &run, keep, &mut out);
         for &mv in &moves[span[0]..span[1]] {
             run.apply(wide, mv);
         }
@@ -179,8 +213,16 @@ fn windows(wide: &Wide, moves: &[Move], cuts: &[usize]) -> Vec<Window> {
 
 /// Adds the window of `moves[from..to]` that starts with `stacks`, or, if the search does not take it, the
 /// windows of its two halves.
-fn split(wide: &Wide, pushes: &[u32], moves: &[Move], (from, to): (usize, usize), stacks: &Run, out: &mut Vec<Window>) {
-    if let Some(window) = Window::new(wide, pushes, moves, from, to, stacks) {
+fn split(
+    wide: &Wide,
+    pushes: &[u32],
+    moves: &[Move],
+    (from, to): (usize, usize),
+    stacks: &Run,
+    keep: bool,
+    out: &mut Vec<Window>,
+) {
+    if let Some(window) = Window::new(wide, pushes, moves, (from, to), stacks, keep) {
         out.push(window);
         return;
     }
@@ -189,18 +231,25 @@ fn split(wide: &Wide, pushes: &[u32], moves: &[Move], (from, to): (usize, usize)
         return;
     }
     let middle = once[once.len() / 2 - 1] + 1;
-    split(wide, pushes, moves, (from, middle), stacks, out);
+    split(wide, pushes, moves, (from, middle), stacks, keep, out);
     let mut run = stacks.clone();
     for &mv in &moves[from..middle] {
         run.apply(wide, mv);
     }
-    split(wide, pushes, moves, (middle, to), &run, out);
+    split(wide, pushes, moves, (middle, to), &run, keep, out);
 }
 
 impl Window {
     /// The window of `moves[from..to]` that starts with `stacks`, if the search takes its program: at most 128
     /// operations, 250 values and `FRAME` items, no pin of a table and no pinned item in the frame.
-    fn new(wide: &Wide, pushes: &[u32], moves: &[Move], from: usize, to: usize, stacks: &Run) -> Option<Window> {
+    fn new(
+        wide: &Wide,
+        pushes: &[u32],
+        moves: &[Move],
+        (from, to): (usize, usize),
+        stacks: &Run,
+        keep: bool,
+    ) -> Option<Window> {
         let (stack, alt) = (&stacks.stack[..], &stacks.alt[..]);
         // the frame: the lowest items of either stack the moves reach; and the `<k>` of each read of a table
         let mut run = stacks.clone();
@@ -260,12 +309,18 @@ impl Window {
         // a read of a table, to the search, is its instructions with the `<k>` of the greedy moves
         for (line, i) in renumbered.iter_mut().zip(&lines) {
             if let Some(&k) = offsets.get(i) {
-                line.code.extend(offset(k));
-                line.code.push(crate::schedule::OP_PICK);
-                line.instructions += 2 * u64::from(k > 0);
-                line.varops = crate::schedule::BASE * line.instructions;
+                if let Kind::Read(_) = line.kind {
+                    line.instructions += 2 * u64::from(k > 0);
+                    line.varops = crate::schedule::BASE * line.instructions;
+                }
+                line.code = wide.read_code(*i, k);
                 line.kind = Kind::Plain;
+                if let Kind::RawRead(..) = wide.lines[*i as usize].kind {
+                    line.kind = Kind::Raw;
+                }
             }
+            // long raw code is searched as short: it runs once in every schedule
+            line.code = searched_code(&line.code, line.kind, line.repeatable);
         }
         let part = Wide {
             input,
@@ -275,6 +330,7 @@ impl Window {
             spans: values.iter().map(|&v| wide.spans[v as usize]).collect(),
             hints: Vec::new(),
             tables: Vec::new(),
+            readings: Vec::new(),
         };
         let program = Compact::of(&part)?;
         let local = |i: u32| lines.iter().position(|&l| l == i).expect("an operation of the window") as u32;
@@ -285,7 +341,7 @@ impl Window {
                 mv => mv,
             })
             .collect();
-        let entry = (!wide.tables.is_empty()).then(|| stacks.clone());
+        let entry = (keep || !wide.tables.is_empty()).then(|| stacks.clone());
         Some(Window { from, to, program, lines, moves, entry })
     }
 }
@@ -351,6 +407,7 @@ fn reach_shuffle(mv: Move) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::greedy::greedy;
     use crate::greedy::tests::{merkle, mix, random_program};
 
     /// Searched window by window, a greedy schedule passes the check and is never worse by the cost asked for,

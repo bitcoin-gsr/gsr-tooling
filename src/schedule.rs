@@ -21,11 +21,14 @@ use std::hash::{Hash, Hasher};
 
 use crate::disasm::instruction_text;
 use crate::greedy::Wide;
+use crate::opcodes::{Class, Opcode};
 use crate::script::{decode, minimal_push, Token};
 use crate::sizes::{sizes, Size, Wrong};
 use crate::symbolic::{
-    assemble, listed, settle, Application, Block, Guard, Machine, Term, TermId, Terms, OP_CAT, OP_IF, RAW,
+    assemble, first_instruction, listed, settle, Application, Guard, Machine, RawCode, RawOp, Raws, Reading, Term,
+    TermId, Terms, OP_CAT, OP_IF, RAW,
 };
+use std::sync::Arc;
 
 /// The beam widths [`schedule`] tries by default.
 pub const DEFAULT_BEAMS: [usize; 3] = [300, 1000, 3000];
@@ -135,7 +138,7 @@ pub struct Program {
     before: (Vec<TermId>, Vec<TermId>),
     after: (Vec<TermId>, Vec<TermId>),
     operations: usize,
-    /// Why the program can be verified but not scheduled: it has branches or raw instructions.
+    /// Why the program can be verified but not scheduled: it has branches.
     unschedulable: Option<String>,
     /// The values and operations with indices of any size, for any program that can be scheduled.
     pub(crate) wide: Option<Box<Wide>>,
@@ -143,7 +146,7 @@ pub struct Program {
     pub(crate) compact: Option<Box<Compact>>,
     applications: BTreeSet<Application>,
     /// The raw instructions of the program.
-    blocks: Vec<Block>,
+    pub(crate) raws: Arc<Raws>,
     /// Every name with the size of its value, in words.
     sizes: Vec<(String, String)>,
     /// The sizes declared for inputs that no rule of the program establishes, as written.
@@ -194,12 +197,17 @@ impl Compact {
 pub(crate) enum Kind {
     /// Instructions on its operands.
     Plain,
+    /// Raw instructions, not looked into.
+    Raw,
     /// `table`: the operands, the entries of table `t` bottom to top, stay where they are placed, pinned, until
     /// its last read. No instructions.
     Pin(u32),
     /// A read of table `t`: the instructions compute the index from the operands; `<k> OP_ADD OP_PICK` follows,
     /// with `k` the items between the index and the table where it runs.
     Read(u32),
+    /// Raw instructions that read table `t`: reading `r` of the program, its code for `k`, the items between the
+    /// table's entry 0 and the deepest operand where it runs (above entry 0 for one without operands).
+    RawRead(u32, u32),
 }
 
 /// An operation, with values as indices: `u8` for the search, `u32` for the [`Wide`] form.
@@ -219,6 +227,16 @@ pub(crate) struct Line<I = u8> {
     /// Runs wherever its value is wanted, not once.
     pub(crate) repeatable: bool,
     pub(crate) kind: Kind,
+}
+
+impl Kind {
+    /// The table that a read of one, or raw instructions that read one, read.
+    pub(crate) fn reads(self) -> Option<u32> {
+        match self {
+            Kind::Read(t) | Kind::RawRead(t, _) => Some(t),
+            _ => None,
+        }
+    }
 }
 
 impl Line<u32> {
@@ -270,12 +288,34 @@ pub struct Scheduled {
     /// The hints in the order the script reads them, the first on top of the altstack: empty for a program
     /// without hints. [`hint_prologue`](Self::hint_prologue) puts them there.
     pub hints: Vec<String>,
+    /// The most items on both stacks together at any point of the script, the inputs and the hints (waiting on
+    /// the altstack) included: after every instruction of the operations, raw instructions included, as their
+    /// opcodes take and leave items (both sides of a branch counted, the higher), and after every copy, move
+    /// and push. Where an opcode's effect is not known (`OP_TX`), the operation counts as its operands before and
+    /// its results after.
+    pub peak_items: usize,
+}
+
+/// Limits a schedule should keep to. [`Limits::default`] has none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Limits {
+    /// The most items on both stacks together ([`Scheduled::peak_items`]): of the schedules the greedy scheduler
+    /// and the windows compute, one that keeps to it is preferred; if none does, the one with the fewest items
+    /// is returned, and `peak_items` says by how much it is over.
+    pub max_items: Option<usize>,
 }
 
 impl Scheduled {
     /// The code that puts the hints on the altstack at the start of a leaf: one `OP_TOALTSTACK` for each. The
     /// witness ends with the hints in the order [`hints`](Self::hints) lists them, the first one read deepest,
     /// so that it ends up on top of the altstack; altstack inputs the program declares go there before.
+    ///
+    /// Where `n` inputs of the program's stack lie above the hints at the start (the witness ends with the hints,
+    /// then those inputs), the prologue has to pass them, bringing up the top hint from below the inputs before
+    /// each `OP_TOALTSTACK`: for `n` = 0 one byte a hint (this function's prologue), for `n` = 1
+    /// `OP_SWAP OP_TOALTSTACK`, 2 bytes a hint, for `n` = 2 `OP_ROT OP_TOALTSTACK`, 2 bytes, and for `n` from 3
+    /// to 16 `<n> OP_ROLL OP_TOALTSTACK`, 3 bytes. `peak_items` is the same for any of them: the items only
+    /// change stacks.
     pub fn hint_prologue(&self) -> Vec<u8> {
         vec![OP_TOALTSTACK; self.hints.len()]
     }
@@ -284,6 +324,30 @@ impl Scheduled {
     pub fn text(&self) -> String {
         text(&self.script)
     }
+}
+
+/// Whether `code` only pushes numbers or data.
+fn pushes_only(code: &[u8]) -> bool {
+    decode(code).is_ok_and(|d| {
+        d.main.iter().all(|(t, _)| match t {
+            Token::Op(instruction) => {
+                matches!(
+                    Opcode::from_u8(instruction[0]).class(),
+                    Class::PushBytes(_) | Class::PushData(_) | Class::PushNum(_)
+                )
+            }
+            _ => false,
+        })
+    })
+}
+
+/// The bytes written in `hex`.
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    let hex = hex.trim();
+    if hex.len() % 2 != 0 || !hex.is_ascii() {
+        return None;
+    }
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect()
 }
 
 fn text(script: &[u8]) -> String {
@@ -312,8 +376,8 @@ impl Program {
     }
 
     /// Whether the search of [`schedule`] takes the program whole: at most 128 operations and 250 values, without
-    /// branches and raw instructions. [`schedule`] and [`schedule_greedy`](crate::schedule_greedy) take any program
-    /// without branches and raw instructions.
+    /// branches. [`schedule`] and [`schedule_greedy`](crate::schedule_greedy) take any program
+    /// without branches.
     pub fn searchable(&self) -> bool {
         self.compact.is_some()
     }
@@ -397,12 +461,54 @@ impl Program {
     /// Checks that `script`, run on the program's inputs, leaves exactly its outputs and applies exactly the
     /// opcodes its operations apply, to the same operands. A script with macros is unrolled first. Concatenations
     /// may be grouped differently: every `OP_CAT` of the one must be part of an `OP_CAT` of the other.
+    ///
+    /// A raw operation is taken where the script holds its code with its operands on top in order (for one that
+    /// reads a table, its code for where the table lies); where the script fails, it is run again taking any raw
+    /// instructions on whatever is on top, for a message that shows them.
     pub fn verify(&self, script: &[u8]) -> Result<(), String> {
+        match self.check(script, false) {
+            Err(_) if !self.raws.ops.is_empty() && self.search(script) => Ok(()),
+            Err(e) if !self.raws.is_empty() => Err(self.check(script, true).err().unwrap_or(e)),
+            checked => checked,
+        }
+    }
+
+    /// Whether `script` passes read another way where code of the program looks like raw code: see
+    /// [`Machine::search_script`].
+    fn search(&self, script: &[u8]) -> bool {
+        /// The steps back the search may take.
+        const BUDGET: usize = 10_000;
+        if self.placed_or_err().is_err() {
+            return false;
+        }
+        let Ok(d) = decode(script) else { return false };
+        let script = d.unroll();
+        let mut terms = self.terms.clone();
+        let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
+        m.raws = Some(self.raws.clone());
+        m.tables = !self.tables.is_empty();
+        let accept = |m: &Machine| (m.stack.clone(), m.alt.clone()) == self.after && self.same(&m.applied);
+        m.search_script(&script, &self.applications, accept, BUDGET)
+    }
+
+    /// Whether `applied`, what a script applies, is what the program applies, as [`verify`](Self::verify) compares
+    /// them.
+    fn same(&self, applied: &BTreeSet<Application>) -> bool {
+        let applied = settle(applied.clone());
+        let within = |a: &Application, others: &BTreeSet<Application>| {
+            let part_of = |b: &Application| b.0 == OP_CAT && b.2 == a.2 && b.1.windows(a.1.len()).any(|w| w == a.1);
+            others.contains(a) || (a.0 == OP_CAT && others.iter().any(part_of))
+        };
+        self.applications.iter().all(|a| within(a, &applied)) && applied.iter().all(|a| within(a, &self.applications))
+    }
+
+    fn check(&self, script: &[u8], any_raw: bool) -> Result<(), String> {
         self.placed_or_err()?;
         let script = decode(script).map_err(|e| e.to_string())?.unroll();
         let mut terms = self.terms.clone();
         let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
-        m.blocks = self.blocks.clone();
+        m.raws = Some(self.raws.clone());
+        m.any_raw = any_raw;
         m.tables = !self.tables.is_empty();
         m.run_script(&script, |_, _| {})?;
         let (stack, alt, applied) = (m.stack, m.alt, settle(m.applied));
@@ -453,7 +559,8 @@ impl Program {
         let script = decode(script).map_err(|e| e.to_string())?.unroll();
         let mut terms = self.terms.clone();
         let mut m = Machine::new(&mut terms, self.before.0.clone(), self.before.1.clone());
-        m.blocks = self.blocks.clone();
+        m.raws = Some(self.raws.clone());
+        m.any_raw = true;
         m.tables = !self.tables.is_empty();
         let stacks = |m: &Machine| {
             let show =
@@ -491,7 +598,7 @@ pub(crate) struct Parser {
     /// Every name with its value, in the order they were given, for messages.
     named: Vec<(String, TermId)>,
     branches: bool,
-    blocks: Vec<Block>,
+    raws: Raws,
     /// The sizes the program declares.
     declared: Vec<Declared>,
     /// Those of `out`, whose names are looked up at the end.
@@ -620,6 +727,11 @@ impl Parser {
                 names.split_whitespace().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
             let entries = entries.collect::<Result<Vec<_>, _>>()?;
             return self.table(name.trim(), entries, number);
+        }
+        if word == "raw-reading" {
+            return Err("a raw operation that reads a table has no text form: record it with \
+                        `ProgramBuilder::apply_raw_reading`"
+                .into());
         }
         if word == "raw" && rest.contains('=') {
             self.closed = None;
@@ -968,7 +1080,7 @@ impl Parser {
     }
 
     /// `raw results = operands : instructions`: instructions that are not run on terms. They are taken to compute
-    /// the results from the operands, whatever they hold.
+    /// the results from the operands, whatever they hold. `hex:…` in place of the instructions gives their bytes.
     fn raw(&mut self, line: &str, number: usize) -> Result<(), String> {
         let expected = "expected `raw results = operands : instructions`";
         let (results, rest) = line.split_once('=').ok_or(expected)?;
@@ -980,22 +1092,52 @@ impl Parser {
         }
         let operands = names.iter().map(|n| self.env.get(n).copied().ok_or(format!("{n} is not defined")));
         let operands = operands.collect::<Result<Vec<_>, _>>()?;
-        let code = assemble(tokens)?;
-        if code.is_empty() || results.len() > u8::MAX as usize {
-            return Err("no instructions, or too many results".into());
+        let code = match tokens.trim().strip_prefix("hex:") {
+            Some(hex) => unhex(hex).ok_or("expected the bytes in hex after `hex:`")?,
+            None => assemble(tokens)?,
+        };
+        self.raw_op(&results, sizes, operands, code, number)
+    }
+
+    /// What a raw operation of `code` on `operands` leaves, `results` values: one function of the code and the
+    /// operands each, or for code that only pushes and takes no operands, what it pushes.
+    pub(crate) fn raw_values(
+        &mut self,
+        code: &[u8],
+        operands: &[TermId],
+        results: usize,
+    ) -> Result<Vec<TermId>, String> {
+        first_instruction(code)?;
+        if results > u8::MAX as usize {
+            return Err("too many results".into());
         }
-        let block = (code.clone(), operands.len(), results.len());
-        match self.blocks.iter().find(|b| b.0 == code) {
-            Some(b) if *b != block => {
-                return Err("the same raw instructions take or leave another number of items".into())
+        if operands.is_empty() && pushes_only(code) {
+            let (left, _) = self.run(code, Vec::new())?;
+            if left.len() != results {
+                return Err(format!("the instructions leave {} items, but {results} are named", left.len()));
             }
-            Some(_) => {}
-            None => self.blocks.push(block),
+            return Ok(left);
         }
-        let args = [vec![self.terms.intern(Term::Const(code.clone()))], operands.clone()].concat();
-        let made =
-            (0..results.len() as u8).map(|out| self.terms.intern(Term::App { op: RAW, args: args.clone(), out }));
-        let made: Vec<TermId> = made.collect();
+        let args = [vec![self.terms.intern(Term::Const(code.to_vec()))], operands.to_vec()].concat();
+        Ok((0..results as u8).map(|out| self.terms.intern(Term::App { op: RAW, args: args.clone(), out })).collect())
+    }
+
+    /// A raw operation: `code` on `operands`, leaving the values named `results`, with sizes declared for them
+    /// taken as given. The same code on the same operands is the same operation. Code that only pushes, without
+    /// operands, is an ordinary operation.
+    pub(crate) fn raw_op(
+        &mut self,
+        results: &[String],
+        sizes: Vec<(String, String)>,
+        operands: Vec<TermId>,
+        code: Vec<u8>,
+        number: usize,
+    ) -> Result<(), String> {
+        if !code.is_empty() && operands.is_empty() && pushes_only(&code) {
+            return self.operation(results, sizes, operands, code, number);
+        }
+        let made = self.raw_values(&code, &operands, results.len())?;
+        self.raws.block(&code, operands.len(), results.len())?;
         for (name, &t) in results.iter().zip(&made) {
             self.bind(name, t)?;
         }
@@ -1003,12 +1145,72 @@ impl Parser {
         for (name, size) in sizes {
             self.declare(&name, &size, number, true)?;
         }
+        let args = [vec![self.terms.intern(Term::Const(code.clone()))], operands.clone()].concat();
+        let application = (RAW, args.clone(), self.sorted_guard());
+        if !self.applications.insert(application) {
+            return Ok(());
+        }
+        let leaves = results.len() as u8;
+        self.raws.op(RawOp { operands: operands.clone(), args, leaves, code: RawCode::Fixed(code.clone()) })?;
+        let orders = vec![(0..operands.len()).collect()];
+        self.lines.push(Parsed { operands, results: made, code, number, orders, kind: Kind::Raw });
+        Ok(())
+    }
+
+    fn sorted_guard(&self) -> Guard {
         let mut guard = self.guard.clone();
         guard.sort_unstable();
         guard.dedup();
-        self.applications.insert((RAW, args, guard));
+        guard
+    }
+
+    /// What a raw operation that reads table `t` leaves, and what it applies: its code for `k` = 0, the table's
+    /// entries and the operands.
+    pub(crate) fn raw_reading_values(
+        &mut self,
+        t: usize,
+        reading: &Reading,
+        operands: &[TermId],
+        results: usize,
+    ) -> Result<(Vec<TermId>, Vec<TermId>), String> {
+        let code = reading.bytes(0);
+        first_instruction(&code)?;
+        if results > u8::MAX as usize {
+            return Err("too many results".into());
+        }
+        let entries = self.terms.intern(Term::Items(self.tables[t].1.clone()));
+        let args = [vec![self.terms.intern(Term::Const(code.to_vec())), entries], operands.to_vec()].concat();
+        let made = (0..results as u8).map(|out| self.terms.intern(Term::App { op: RAW, args: args.clone(), out }));
+        Ok((made.collect(), args))
+    }
+
+    /// A raw operation that reads table `t`: its code is `reading`'s for where the table lies when it runs. The
+    /// same table, code at `k` = 0 and operands are the same operation.
+    pub(crate) fn raw_reading(
+        &mut self,
+        results: &[String],
+        t: usize,
+        reading: Reading,
+        operands: Vec<TermId>,
+        number: usize,
+    ) -> Result<(), String> {
+        let (made, args) = self.raw_reading_values(t, &reading, &operands, results.len())?;
+        for (name, &t) in results.iter().zip(&made) {
+            self.bind(name, t)?;
+        }
+        if !self.applications.insert((RAW, args.clone(), self.sorted_guard())) {
+            return Ok(());
+        }
+        let code = reading.bytes(0).to_vec();
+        let r = self.raws.readings.len();
+        self.raws.readings.push(Arc::new(reading));
+        let layout: Vec<TermId> = self.tables[t].1.iter().rev().copied().collect();
+        let leaves = results.len() as u8;
+        let raw = RawOp { operands: operands.clone(), args, leaves, code: RawCode::Reading { reading: r, layout } };
+        self.raws.op(raw)?;
         let orders = vec![(0..operands.len()).collect()];
-        self.lines.push(Parsed { operands, results: made, code, number, orders, kind: Kind::Plain });
+        let kind = Kind::RawRead(t as u32, r as u32);
+        self.lines.push(Parsed { operands, results: made, code, number, orders, kind });
         Ok(())
     }
 
@@ -1138,7 +1340,7 @@ impl Parser {
             wide: None,
             compact: None,
             applications: settle(self.applications),
-            blocks: self.blocks.clone(),
+            raws: Arc::new(std::mem::take(&mut self.raws)),
             sizes: Vec::new(),
             given: Vec::new(),
             hints: self.hints.iter().map(|h| h.0.clone()).collect(),
@@ -1191,12 +1393,6 @@ impl Parser {
         let named = self.named.iter().filter(|(name, _)| seen.insert(name.as_str()));
         let shown: Vec<(String, String)> = named.map(|(name, t)| (name.clone(), of[*t as usize].show())).collect();
         (program.sizes, program.given) = (shown, on_trust);
-        if !self.blocks.is_empty() {
-            let why = "a program with raw instructions can be verified, but not scheduled: `gsr build` schedules \
-                       the code around them";
-            program.unschedulable = Some(why.into());
-            return Ok(program);
-        }
         if self.branches {
             let why = "a program with branches can be verified, but not scheduled: `gsr build` schedules its parts";
             program.unschedulable = Some(why.into());
@@ -1207,6 +1403,7 @@ impl Parser {
         let mut wide = wide(&self.lines, &hinted, &output, &of);
         wide.hints = wide.input.1[input.1.len()..].to_vec();
         wide.tables = self.tables.iter().map(|t| t.1.len()).collect();
+        wide.readings = program.raws.readings.clone();
         // the search does not know tables: a program with one goes to the greedy scheduler and the windows
         program.compact = Compact::of(&wide).filter(|_| self.tables.is_empty()).map(Box::new);
         program.wide = Some(Box::new(wide));
@@ -1270,7 +1467,7 @@ fn wide(
     for line in lines.iter_mut().filter(|l| l.repeatable) {
         line.varops = BASE + write(spans[line.results[0] as usize]);
     }
-    Wide { input, output, lines, repeatable, spans, hints: Vec::new(), tables: Vec::new() }
+    Wide { input, output, lines, repeatable, spans, hints: Vec::new(), tables: Vec::new(), readings: Vec::new() }
 }
 
 pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
@@ -1292,7 +1489,7 @@ pub(crate) fn permutations(n: usize) -> Vec<Vec<usize>> {
 /// keeping the smallest result, the first on a tie. A program above the limits of the search (128 operations, 250
 /// values) is scheduled by [`schedule_greedy`](crate::schedule_greedy) and then searched window by window, a few
 /// operations at a time with a beam of its own: `beams` is not used and `tried` is empty. Fails for a program with
-/// branches or raw instructions, or if the result does not pass [`Program::verify`], which would be an error of
+/// branches, or if the result does not pass [`Program::verify`], which would be an error of
 /// this function.
 pub fn schedule(program: &Program, beams: &[usize]) -> Result<Scheduled, String> {
     schedule_for(program, beams, Cost::Bytes)
@@ -1301,7 +1498,15 @@ pub fn schedule(program: &Program, beams: &[usize]) -> Result<Scheduled, String>
 /// [`schedule`] for the least `cost`: with [`Cost::Varops`], the script whose copies, moves and pushes cost the
 /// fewest varops, which may be longer.
 pub fn schedule_for(program: &Program, beams: &[usize], cost: Cost) -> Result<Scheduled, String> {
-    schedule_charged(program, beams, cost, 0).map(|(found, _)| found)
+    schedule_within(program, beams, cost, Limits::default())
+}
+
+/// [`schedule_for`] keeping to `limits`: a program the search takes whole is searched as before, and where its
+/// result has more items than `limits` allow, scheduled as a long program too, keeping the one with fewer items.
+/// A long program keeps to them as [`schedule_greedy_within`](crate::schedule_greedy_within) does, and its
+/// windows do not go over them where the greedy moves do not.
+pub fn schedule_within(program: &Program, beams: &[usize], cost: Cost, limits: Limits) -> Result<Scheduled, String> {
+    schedule_charged_within(program, beams, cost, 0, limits.max_items).map(|(found, _)| found)
 }
 
 /// [`schedule_for`] with `substituted` varops more for every instruction: what a macro adds to each of its
@@ -1313,12 +1518,22 @@ pub(crate) fn schedule_charged(
     cost: Cost,
     substituted: u64,
 ) -> Result<(Scheduled, u64), String> {
+    schedule_charged_within(program, beams, cost, substituted, None)
+}
+
+fn schedule_charged_within(
+    program: &Program,
+    beams: &[usize],
+    cost: Cost,
+    substituted: u64,
+    max: Option<usize>,
+) -> Result<(Scheduled, u64), String> {
     if let Some(why) = &program.unschedulable {
         return Err(why.clone());
     }
     let found = match program.unplaced() {
-        true => crate::hints::schedule_hinted(program, beams, cost, substituted, false),
-        false => schedule_moves(program, beams, cost, substituted),
+        true => crate::hints::schedule_hinted(program, beams, cost, substituted, false, max),
+        false => schedule_moves(program, beams, cost, substituted, max),
     };
     found.map(|(found, charged, _)| (found, charged))
 }
@@ -1329,9 +1544,10 @@ pub(crate) fn schedule_moves(
     beams: &[usize],
     cost: Cost,
     substituted: u64,
+    max: Option<usize>,
 ) -> Result<(Scheduled, u64, Vec<Move>), String> {
     let Some(compact) = program.compact.as_deref() else {
-        return crate::window::schedule_long(program, cost, substituted);
+        return crate::window::schedule_long(program, cost, substituted, max);
     };
     let plain = compact.plain();
     let plain_bytes = compact.code(&plain).len();
@@ -1348,8 +1564,13 @@ pub(crate) fn schedule_moves(
     // what the search counts besides the moves: each operation, once
     let once = compact.lines.iter().filter(|l| !l.repeatable);
     let operations: u64 = once.map(|l| l.varops + substituted * l.instructions).sum();
+    // long raw code is searched as short: it runs once in every schedule
+    let long_raw = |l: &Line| searched_code(&l.code, l.kind, l.repeatable).len() < l.code.len();
+    let capped = compact.lines.iter().any(long_raw).then(|| compact.searched());
+    let searching = capped.as_ref().unwrap_or(compact);
+    let searched_plain = searching.code(&plain).len();
     let limit = |searched: Cost| match searched {
-        Cost::Bytes => plain_bytes as u64,
+        Cost::Bytes => searched_plain as u64,
         Cost::Varops => compact.varops(&plain, substituted) + operations,
     };
     // for the fewest varops, the searches by bytes too: at a narrow beam they often find fewer varops, as the
@@ -1363,7 +1584,7 @@ pub(crate) fn schedule_moves(
             .iter()
             .map(|&(beam, weights, searched)| {
                 s.spawn(move || {
-                    let moves = compact.search(start, target, beam, weights, searched, substituted, limit(searched));
+                    let moves = searching.search(start, target, beam, weights, searched, substituted, limit(searched));
                     let moves = moves.unwrap_or_else(|| plain.clone());
                     (measure(&moves), moves)
                 })
@@ -1381,7 +1602,15 @@ pub(crate) fn schedule_moves(
     let (script, varops) = (compact.code(&moves), compact.varops(&moves, 0));
     program.verify(&script).map_err(|e| format!("internal error, the schedule is wrong: {e}"))?;
     let charged = compact.varops(&moves, substituted);
-    Ok((Scheduled { script, plain_bytes, tried, varops, hints: program.queue().to_vec() }, charged, moves))
+    let peak_items = compact.peak(&moves);
+    let found = Scheduled { script, plain_bytes, tried, varops, hints: program.queue().to_vec(), peak_items };
+    match max {
+        Some(max) if peak_items > max => {
+            let long = crate::window::schedule_long(program, cost, substituted, Some(max))?;
+            Ok(if long.0.peak_items < peak_items { long } else { (found, charged, moves) })
+        }
+        _ => Ok((found, charged, moves)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1449,11 +1678,11 @@ pub(crate) const OP_DUP: u8 = 0x76;
 pub(crate) const OP_NIP: u8 = 0x77;
 pub(crate) const OP_OVER: u8 = 0x78;
 pub(crate) const OP_PICK: u8 = 0x79;
-const OP_ROLL: u8 = 0x7a;
+pub(crate) const OP_ROLL: u8 = 0x7a;
 pub(crate) const OP_ROT: u8 = 0x7b;
 pub(crate) const OP_SWAP: u8 = 0x7c;
 pub(crate) const OP_TUCK: u8 = 0x7d;
-const OP_ADD: u8 = 0x93;
+pub(crate) const OP_ADD: u8 = 0x93;
 
 /// Ranks are in twentieths of a byte.
 const UNIT: u32 = 20;
@@ -1517,6 +1746,78 @@ pub(crate) fn shuffle_varops(mv: Move, copied: impl Fn(usize) -> u64) -> u64 {
     }
 }
 
+/// How many items `code` adds to both stacks together at most while it runs, from where it starts: the higher
+/// side of a branch. `None` where the effect of one of its opcodes is not known.
+pub(crate) fn rise(code: &[u8]) -> Option<i64> {
+    let d = decode(code).ok()?;
+    let (mut h, mut most) = (0i64, 0i64);
+    let mut open: Vec<(i64, Option<i64>)> = Vec::new();
+    for (t, _) in &d.main {
+        let Token::Op(instruction) = t else { return None };
+        match instruction[0] {
+            0x63 | 0x64 => {
+                h -= 1;
+                open.push((h, None));
+            }
+            0x67 => {
+                let branch = open.last_mut()?;
+                branch.1 = Some(h);
+                h = branch.0;
+            }
+            0x68 => {
+                let (start, first) = open.pop()?;
+                h = h.max(first.unwrap_or(start));
+            }
+            OP_PICK => {}
+            OP_ROLL => h -= 1,
+            0x73 => h += 1, // OP_IFDUP, at most
+            byte => {
+                let e = Opcode::from_u8(byte).stack_effect()?;
+                h += i64::from(e.push) + i64::from(e.alt_push) - i64::from(e.pop) - i64::from(e.alt_pop);
+            }
+        }
+        most = most.max(h);
+    }
+    Some(most)
+}
+
+/// What a copy or a move adds to the items.
+fn shuffle_delta(mv: Move) -> i64 {
+    match mv {
+        Move::Pick(_) | Move::Op(OP_DUP | OP_OVER | OP_TUCK) => 1,
+        Move::Op(OP_2DUP | OP_2OVER) => 2,
+        Move::Op(OP_3DUP) => 3,
+        Move::Op(OP_DROP | OP_NIP) => -1,
+        Move::Op(OP_2DROP) => -2,
+        _ => 0,
+    }
+}
+
+/// The most items on both stacks while `moves` run from `start` items: [`Scheduled::peak_items`].
+pub(crate) fn peak<I>(start: usize, moves: &[Move], lines: &[Line<I>]) -> usize {
+    let (mut h, mut most) = (start as i64, start as i64);
+    for &mv in moves {
+        let Move::Line(i) = mv else {
+            h += shuffle_delta(mv);
+            most = most.max(h);
+            continue;
+        };
+        let line = &lines[i as usize];
+        if let Kind::Pin(_) = line.kind {
+            continue;
+        }
+        let (taken, left) = (line.operands.len() as i64, line.results.len() as i64);
+        let rise = match line.kind {
+            // a read with an offset: `1 ADD PICK` for any
+            Kind::Read(_) => rise(&[&line.code[..], &[0x51, OP_ADD, OP_PICK]].concat()),
+            _ => rise(&line.code),
+        };
+        most = most.max(h + rise.unwrap_or(0).max(left - taken));
+        h += left - taken;
+    }
+    most as usize
+}
+
 /// The script of `moves`, with `code(i)` the instructions of operation `i`.
 pub(crate) fn emit<'a>(moves: &[Move], code: impl Fn(u32) -> &'a [u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1542,7 +1843,33 @@ pub(crate) fn move_bytes(mv: Move) -> usize {
     }
 }
 
+/// The most bytes of raw code the search counts: each raw operation runs once whatever the schedule, so its
+/// length only makes the search step through more sizes.
+const RAW_SEARCHED: usize = 16;
+
+/// What the search counts for the code of a line: raw code at most [`RAW_SEARCHED`] bytes long.
+pub(crate) fn searched_code(code: &[u8], kind: Kind, repeatable: bool) -> Vec<u8> {
+    match matches!(kind, Kind::Raw | Kind::RawRead(..)) && !repeatable && code.len() > RAW_SEARCHED {
+        true => vec![0x61; RAW_SEARCHED],
+        false => code.to_vec(),
+    }
+}
+
 impl Compact {
+    /// The program as the search counts it: raw code cut to [`RAW_SEARCHED`] bytes.
+    fn searched(&self) -> Compact {
+        let mut searched = self.clone();
+        for line in &mut searched.lines {
+            line.code = searched_code(&line.code, line.kind, line.repeatable);
+        }
+        searched
+    }
+
+    /// The most items on both stacks while `moves` run: [`Scheduled::peak_items`].
+    pub(crate) fn peak(&self, moves: &[Move]) -> usize {
+        peak(self.input.0.len() + self.input.1.len(), moves, &self.lines)
+    }
+
     fn start(&self) -> State {
         State { stack: self.input.0.clone(), alt: self.input.1.clone(), done: 0 }
     }

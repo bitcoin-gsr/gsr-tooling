@@ -784,6 +784,28 @@ fn table_reads_pick_the_entry_named() {
     }
 }
 
+/// `peak_items` is the most items Bitcoin Core holds while it runs the script: a program that peaks at exactly
+/// the interpreter's limit of 32,768 items on both stacks runs, and the same with one input more stops at the limit.
+#[test]
+#[ignore = "needs GSR_BITCOIN_UTIL"]
+fn the_peak_is_what_core_counts() {
+    let core = Core::new();
+    for inputs in [32_767, 32_768] {
+        let names: Vec<String> = (0..inputs).map(|i| format!("a{i}")).collect();
+        let last = &names[inputs - 1];
+        let text = format!("in {0}\nout {0} b\nb = {last} : SHA256\n", names.join(" "));
+        let program = Program::parse(&text).unwrap();
+        let found = schedule_greedy(&program, Cost::Bytes).unwrap();
+        assert_eq!(found.peak_items, inputs + 1);
+        let verdict = core.eval(&found.script, &vec![vec![1]; inputs]);
+        let error = verdict.error.unwrap_or_default();
+        match found.peak_items {
+            32_768 => assert!(error.contains("exactly one"), "{error}"),
+            _ => assert_eq!(error, "Stack size limit exceeded"),
+        }
+    }
+}
+
 /// The opcode table has the interpreter's OP_SUCCESSx and stack effects.
 #[test]
 #[ignore = "needs GSR_BITCOIN_UTIL"]

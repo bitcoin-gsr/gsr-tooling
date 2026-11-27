@@ -51,7 +51,8 @@ pos2   = pos              : 1 RSHIFT
   branches is for verifying a script; the scheduler takes none ([`gsr build`](build.md) schedules the sides).
 - `raw results = operands : instructions` holds instructions that are not run on terms, so they may be anything:
   `OP_IF`, `OP_IFDUP`, `OP_DEPTH`. The line declares that they take the operands and leave the results. A script
-  must hold them as written, on those operands. A program with `raw` lines is for verifying, as one with branches.
+  must hold them as written, on those operands. They are scheduled like any operation, with their operands in
+  the order written ([raw operations](#raw-operations)); `hex:…` in place of the instructions gives their bytes.
 - `#` starts a comment.
 
 What an operation computes is found by running its instructions on terms. So nothing has to be declared about it:
@@ -78,7 +79,9 @@ Each call goes through the parser's own code for its kind of line, with the name
 apart, so the two cannot read a program differently. A value the program does not name is called `_v1`, `_v2`
 and so on, and a literal `_240` or `_x0102`, as in the text; a name given to the builder may not begin with `_`.
 An error names the call (`operation 2 (CAT): …`, `the size of parent: …`) where the parser names a line, and
-after one the builder returns it for every call. Branches and `raw` lines are not recorded: the builder is for
+after one the builder returns it for every call. `apply_raw(code, &operands, results)` records
+[raw code](#raw-operations), and `apply_raw_reading(table, |k| code, &operands, results)` raw code that reads a
+table, which has no text form. Branches are not recorded: the builder is for
 straight-line code. A program of 10,000 operations is recorded in about a tenth of a second, about twice the
 time of reading its text.
 
@@ -224,6 +227,65 @@ seconds with 16 entries and 0.05 with 256, reading the program included (without
 Not done: tables in `gsr build`; a table anchored from the bottom of the stack (the depth counted from the
 bottom, through `OP_DEPTH`); reads with `ROLL`, for an entry read once.
 
+## Raw operations
+
+A program may hold code that is not run on terms: the gadgets of a DSL that records gadget calls, with branches,
+the altstack and opcodes of any kind inside. A `raw` line, or `ProgramBuilder::apply_raw(code, &operands,
+results)`, declares that the code takes exactly the operands, the last on top, and leaves exactly the results,
+with the altstack as it found it, computed from the operands alone. The scheduler places it as it places any
+operation (the greedy scheduler, the windows, and the search within its limits), in the order of its operands as
+written, and writes the code as it is. The code must decode as instructions without macros; nothing else is
+required of it. The same code on the same operands is one operation and gives the same values; one without
+results runs once. Code without operands that only pushes is an ordinary operation, a constant, pushed again
+wherever it is read if it is at most 2 bytes. `to_text` writes a `raw` line, with the code as instructions where
+the text writes them as these bytes and as `hex:…` otherwise. The search counts at most 16 bytes of raw code: each
+raw operation runs once in every schedule, and its length would only make the search step through more sizes.
+
+**The check** finds raw code by its operands: each raw operation of the program is indexed by its last operand
+and its first instruction. At each instruction of the script, it looks up the operations whose last operand is on
+top and whose code starts there, and takes the longest whose operands are all on top in order and whose code the
+script holds from there, as one application of that code to those operands; code without operands is looked up
+by its first instruction. So the same body used thousands of times on other operands costs a lookup, not a
+search, and bytes that look like raw code elsewhere are not taken for it. Taking raw code where its operands are
+on top is always a true reading of the script, as the code is declared to do just that; but the scheduler's own
+code may look like raw code too (a copy with `OP_DUP` before raw code that is `OP_DUP`). Where the script fails
+read that way, the check reads it again, trying at each place where raw code was found the shorter raw code there
+and ordinary instructions, stepping back to the last such place when an opcode outside every branch is applied
+that the program does not apply, or at the end (at most 10,000 steps back, over the last 256 places). Where that
+fails too, it reads the raw code wherever its bytes are, on whatever is on top, for the message. On a program of
+5,000 raw operations of 50 to 2,000 bytes (5 MB of script), the check takes 10 milliseconds and the schedule 5
+seconds.
+
+**Raw code that reads a table.** `ProgramBuilder::apply_raw_reading(table, code, &operands, results)` records
+raw code that reads the entries of a [table](#tables) at depths it computes, as a gadget that emits
+`<k+c> OP_ADD OP_PICK` reads. `code(k)` is its code where `k` items lie between the table's entry 0 (the entry
+nearest the top) and the deepest operand, with the operation's operands on top; without operands, `k` is the
+number of items above entry 0. The scheduler prices it by its code for the `k` it would have, writes its code for
+the real `k`, and keeps the table pinned until the last such operation or read; the windows treat it as a read.
+The check looks for the table below the operands, its entries next to each other in order, computes `k` there and
+compares the script with `code(k)`; what it applies names the table's entries, so code for another `k`, or the
+table at another place, fails. `code` is called at most once for each `k`. Such an operation has no text form:
+`to_text` writes `raw-reading results = table operands`, which `Program::parse` refuses, and `finish` makes the
+program without the text. A table of 513 entries read by 200 such operations is scheduled and checked in a fifth of
+a second.
+
+## The peak and a limit
+
+`Scheduled::peak_items` is the most items on both stacks together at any point of the script, counting the
+inputs and the hints as they wait on the altstack: after every copy, move and push, and after every instruction of
+an operation, raw code included, as each opcode takes and leaves items (of a branch the higher side). Where an
+opcode's effect is not known (`OP_TX`), the operation counts as its operands before and its results after. A
+test compares it with a count of its own and with Bitcoin Core, which runs a script that peaks at its limit of
+32,768 items and stops the same script with one input more.
+
+`schedule_within(program, beams, cost, Limits { max_items: Some(n) })` and `schedule_greedy_within` keep a
+schedule to `n` items where they can, without a new search: of the schedules the greedy scheduler compares (its
+six and the plain one, which runs the operations as written), the cheapest that keeps to `n`, or if none does the
+one with the fewest items; a window's result is taken only if it does not go over `n` where the greedy moves did
+not; a program the search takes whole is also scheduled as a long one where the search's result goes over, and
+the one with fewer items kept. `peak_items` says whether the result keeps to the limit. `Limits::default()` has
+none, and the schedules are then as without it.
+
 ## The check
 
 `Program::verify(script)` runs the script on the inputs as terms. Copies and moves are executed exactly; every
@@ -271,10 +333,11 @@ parent = l r : CAT SHA256
 
 `IF SWAP ENDIF CAT SHA256` passes for this program.
 
-**Raw instructions.** Where the script holds the instructions of a `raw` line, the check takes the operands and
-leaves the results the line declares, as one unknown function of the operands, without looking inside. Whether
-the instructions take and leave that many items, and whether their results depend on the operands alone, is
-not checked.
+**Raw instructions.** Where the script holds the instructions of a `raw` line with its operands on top, in the
+order declared, the check takes the operands and leaves the results the line declares, as one unknown function
+of the operands, without looking inside. Whether the instructions take and leave that many items, and whether
+their results depend on the operands alone, is not checked. [Raw operations](#raw-operations) has how the check
+finds them.
 
 `gsr schedule` returns only scripts that pass. `gsr schedule --verify script.hex program` checks any script, for
 example one written by hand, against a program. A script with macros is unrolled first, and a program that is
@@ -502,7 +565,7 @@ whose levels of 4 operations the first pass's cuts split badly: 2,584 bytes afte
 
 Not done: windows whose stacks at the ends may change; the weight of the spend as the
 objective; values parked on the altstack; a copy and a later drop instead of a deep move where that costs fewer
-varops; branches and `raw` lines in a large program (`gsr build` schedules the code around them in pieces).
+varops; branches in a large program (`gsr build` schedules the code around them in pieces).
 
 ## Varops
 

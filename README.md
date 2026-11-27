@@ -223,7 +223,8 @@ verified may be of any size and may hold branches (`if value`, `else`, `end`, th
 lines; the search takes at most 128 operations and 250 values whole, and a larger program goes to a greedy
 scheduler that takes any length, whose script the search then improves window by window, 12 operations at a
 time (100,000 operations in under two minutes; see [programs of any length](docs/stack-scheduling.md#programs-of-any-length));
-neither takes branches or `raw` lines. To change a script by hand:
+neither takes branches. `raw` lines are scheduled as operations whose code is written as it is
+([raw operations](docs/stack-scheduling.md#raw-operations)). To change a script by hand:
 write it with `--asm`, edit the text, turn it into hex with [`gsr asm`](#gsr-asm-a-script-from-text) and check
 it with `--verify`. [docs/stack-scheduling.md](docs/stack-scheduling.md) has the format, the check and the
 search in full.
@@ -484,6 +485,9 @@ let found = gsr::schedule(&program, &gsr::DEFAULT_BEAMS)?;
 assert_eq!(found.text(), "DUP TOALTSTACK 2 MOD ROLL CAT SHA256 FROMALTSTACK 1 RSHIFT");
 // b.hint("q", Some("32"))? declares a value from the witness whose place the scheduler chooses: found.hints is
 // the order, found.hint_prologue() the code that puts them on the altstack, program.with_hints(..) the program
+// b.apply_raw(&code, &[x, y], 1)? records code that is not looked into, placed and written as it is;
+// b.apply_raw_reading(table, |k| code(k), &[x], 1)? raw code that reads a table k items below its operands;
+// found.peak_items is the most items on the stacks; gsr::schedule_within(.., gsr::Limits { max_items: Some(1000) })
 // b.table("T", &[t0, t1, t2, t3])? keeps values in place on the stack, b.lookup(table, "3 AND", &[s])? reads the
 // entry at the index the instructions compute, b.read(table, i)? at an index bounded already
 

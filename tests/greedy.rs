@@ -68,12 +68,12 @@ fn schedules_twenty_thousand_operations() {
     }
 }
 
-/// Programs that cannot be scheduled are refused as by the search.
+/// Programs that cannot be scheduled are refused as by the search; raw instructions are scheduled.
 #[test]
 fn refuses_branches_and_raw_instructions() {
     let raw = Program::parse("in a b flag\nout x\nh = a b : CAT\nraw x = h flag : IF SHA256 ELSE HASH160 ENDIF\n");
-    let error = schedule_greedy(&raw.unwrap(), Cost::Bytes).unwrap_err();
-    assert!(error.contains("raw instructions can be verified, but not scheduled"), "{error}");
+    let raw = raw.unwrap();
+    raw.verify(&schedule_greedy(&raw, Cost::Bytes).unwrap().script).unwrap();
     let branch = "in a b c\nout x\nif c\n  x = a b : CAT\nelse\n  x = b a : CAT\nend\nx = x else x\n";
     let error = schedule_greedy(&Program::parse(branch).unwrap(), Cost::Bytes).unwrap_err();
     assert!(error.contains("a program with branches can be verified"), "{error}");
