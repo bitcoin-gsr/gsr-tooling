@@ -491,6 +491,23 @@ script is kept, of two as small the one with fewer varops. The schedule that run
 `OP_ROLL` is the fallback, so there is always a result; where it is the smallest, `tried` has `null` for every
 beam width and `bytes` equals `plain_bytes`. The result can depend on the order of the lines by a byte or two.
 
+**Items in place at the bottom.** Code that works on top of a deep stack moves little of it: a pairing step reads
+a few of 23 items below the 14 it works on and leaves them where they are. Where at least 12 items lie at the
+bottom of the stack at the same place in the input and the output, each once on the stacks at either end and none
+of them a value an operation gives, in a program without tables, the search leaves them out of its states. Each
+read of one is a copy from where it lies, an operation without operands that may run wherever its value is
+wanted, priced as `<depth> OP_PICK` (or `OP_DUP`, `OP_OVER`) at the depth the stack has there, in bytes and in
+varops by the size of the value; the items themselves are never moved. The states then hold the 14 items, not
+37, with a third of the moves each. The values left out do not count against the limit of 250 (all values together
+at most 256). It gives up copying such an item together with others (`OP_2OVER`, `OP_2DUP`) and moving it, which
+pays on a few items: with 12 as the least, every program of the tests is scheduled as before. A
+[window](#windows) is searched both with and without the items in place at the bottom of its frame, where there are
+at least two. On a pairing step whose three calls of 47 operations are each scheduled in place on 37 items, the
+three take 2,676 bytes and 1,216,677 varops (15 bytes and 27,765 varops less) in 9 seconds each instead of 13,
+and with `--cost varops` 2,693 bytes and 1,197,121 varops (21,899 less); the same step as one program of 141
+operations, which the windows schedule, takes 11 bytes and 22,530 varops less, and 6 bytes and 21,944 varops less
+with `--cost varops`.
+
 A search tries at most 8,000,000 moves at the narrowest beam of a program and 2,000,000 at the others, about
 eight and two seconds; one that would try more gives up and finds nothing, and `tried` has `null` for its beam
 width. Where one gave up, the program is also scheduled as a [long one](#programs-of-any-length), greedily and
@@ -570,7 +587,9 @@ the greedy 58 and the plain schedule 59, as the search keeps the key and the las
 The greedy script is cut into windows of 12 operations that run once. Each window is a program of its own, with
 the stacks it starts and ends with fixed as far down as its moves reach (its frame); the items below are left out.
 Its inputs are the frame on entry, its outputs the frame on exit, its operations the ones it runs and a push of
-each value it may push again; a value of the frame that it does not read is both an input and an output. The
+each value it may push again; a value of the frame that it does not read is both an input and an output. Where at
+least two items lie in place at the bottom of the frame, the window is also searched with them left out of the
+states, as in the [search](#the-search), and the cheaper result counts. The
 search schedules it with a beam of 30, bounded by what the greedy moves cost, and a cheaper result takes their
 place: by the cost asked for, and of two that cost as much, by the other. Each result is checked by running its
 moves on the frame: every operation runs once, and the frame ends as the greedy moves leave it. A window that the
@@ -613,7 +632,8 @@ Bitcoin Core charges it (`src/script/varops.h` of the gsr branch): 300 for each 
 `OP_OVER`, `OP_PICK`, the copy of `OP_TUCK`, each item of `OP_2DUP`, `OP_3DUP`, `OP_2OVER`) and a push write a
 value, 800 + 7 for each byte of the 64-bit words that hold it; a move of the top `k` items (`OP_SWAP`, `OP_ROT`,
 `OP_ROLL`, the altstack, `OP_NIP`) costs 200 + 23·k; `<d> OP_PICK` and `<d> OP_ROLL` also push and read the depth,
-1,522 more. So copying a 32-byte value with `OP_PICK` costs 2,846 varops and `OP_SWAP` 546. A value is priced at
+1,522 more. So copying a 32-byte value with `OP_PICK` costs 2,846 varops and `OP_SWAP` 546. A copy of an item
+that the search leaves in place at the bottom is priced the same way, at the depth the stack has where it runs. A value is priced at
 the most bytes its [size](#sizes) allows, and at 32 where nothing bounds its length: declare the sizes of the
 inputs (`in leaf:116`) for prices that hold. The operations themselves cost the same in every schedule and are
 not counted. `varops` in the summary is what the copies, moves and pushes cost; a test compares it with what Bitcoin

@@ -33,7 +33,8 @@ use std::sync::Arc;
 /// The beam widths [`schedule`] tries by default.
 pub const DEFAULT_BEAMS: [usize; 3] = [300, 1000, 3000];
 
-/// The most operations and values a program may have for the search.
+/// The most operations and values a program may have for the search, not counting the values that it leaves in
+/// place at the bottom of the stack and only reads ([`Compact::pinned`]); all values together at most 256.
 const MAX_LINES: usize = 128;
 const MAX_VALUES: usize = 250;
 /// The most entries a table may have: each read is checked as a function of its index and of the entries it
@@ -181,7 +182,15 @@ impl Compact {
     /// The program with the indices of the search, if it is within its limits.
     pub(crate) fn of(wide: &Wide) -> Option<Compact> {
         // raw code that takes hints goes to the greedy scheduler and the windows, which keep its hints in order
-        if wide.lines.len() > MAX_LINES || wide.repeatable.len() > MAX_VALUES || wide.lines.iter().any(Line::takes) {
+        // the values at the bottom that stay in place and are only read are not in the search's states
+        let pinned = pinnable(&wide.input, &wide.output, |v: u32| wide.repeatable[v as usize], &wide.lines);
+        let pinned = if pinned < PINNED_LEAST { 0 } else { pinned };
+        let values = wide.repeatable.len();
+        if wide.lines.len() > MAX_LINES
+            || values - pinned > MAX_VALUES
+            || values > 256
+            || wide.lines.iter().any(Line::takes)
+        {
             return None;
         }
         let narrow = |items: &[u32]| items.iter().map(|&v| v as u8).collect::<Vec<u8>>();
@@ -211,6 +220,9 @@ pub(crate) enum Kind {
     /// Raw instructions that read table `t`: reading `r` of the program, its code for `k`, the items between the
     /// table's entry 0 and the deepest operand where it runs (above entry 0 for one without operands).
     RawRead(u32, u32),
+    /// A copy, by `<depth> OP_PICK`, of an item at the bottom of the stack that the search leaves out
+    /// ([`Compact::pinned`]): `u32` items of the stack lie between it and the bottom of the searched stack.
+    Fetch(u32),
 }
 
 /// An operation, with values as indices: `u8` for the search, `u32` for the [`Wide`] form.
@@ -1658,7 +1670,6 @@ pub(crate) fn schedule_moves(
     let plain = compact.plain();
     let plain_bytes = compact.code(&plain).len();
     program.verify(&compact.code(&plain)).map_err(|e| format!("internal error, the plain schedule is wrong: {e}"))?;
-    let (start, target) = (compact.start(), compact.target());
     // (objective, the other) of a schedule
     let measure = |moves: &[Move]| {
         let (bytes, varops) = (compact.code(moves).len() as u64, compact.varops(moves, substituted));
@@ -1675,6 +1686,10 @@ pub(crate) fn schedule_moves(
     let capped = compact.lines.iter().any(long_raw).then(|| compact.searched());
     let searching = capped.as_ref().unwrap_or(compact);
     let searched_plain = searching.code(&plain).len();
+    // the items at the bottom that stay in place and are only read are left out of the search's states
+    let pinned = searching.pinned(PINNED_LEAST);
+    let searching = pinned.as_ref().unwrap_or(searching);
+    let (start, target) = (searching.start(), searching.target());
     let limit = |searched: Cost| match searched {
         Cost::Bytes => searched_plain as u64,
         Cost::Varops => compact.varops(&plain, substituted) + operations,
@@ -1702,6 +1717,7 @@ pub(crate) fn schedule_moves(
     let found: Vec<((u64, u64), Vec<Move>)> = searched
         .into_iter()
         .map(|s| match s {
+            Searched::Found(moves) if pinned.is_some() => searching.unpinned(&moves),
             Searched::Found(moves) => moves,
             _ => plain.clone(),
         })
@@ -2002,6 +2018,15 @@ pub(crate) fn move_bytes(mv: Move) -> usize {
     }
 }
 
+/// The copy of an item that lies `below` items under the bottom of a stack of `n` items.
+fn fetched(n: usize, below: u32) -> Move {
+    match n as u32 + below {
+        0 => Move::Op(OP_DUP),
+        1 => Move::Op(OP_OVER),
+        depth => Move::Pick(depth),
+    }
+}
+
 /// The most moves a search tries before it gives up, at the narrowest beam of a program and at the others: the
 /// narrowest one may take longer, as it is the one most likely to finish.
 const NARROWEST_WORK: u64 = 8_000_000;
@@ -2010,6 +2035,39 @@ const SEARCH_WORK: u64 = 2_000_000;
 /// The most bytes of raw code the search counts: each raw operation runs once whatever the schedule, so its
 /// length only makes the search step through more sizes.
 const RAW_SEARCHED: usize = 16;
+
+/// The fewest items the search of a whole program leaves out ([`Compact::pinned`]): it takes from the search the
+/// copies of two or three items at once and the moves of those items, which pay on a few of them; 12 left every
+/// program of the tests as it was, and gained on pieces that work on top of 20 or more.
+const PINNED_LEAST: usize = 12;
+/// The fewest items left out of the search of a window, which is searched both with them and without: with one,
+/// the windows of the tests took up to half as long again, for little.
+const WINDOW_PINNED_LEAST: usize = 2;
+
+/// How many items at the bottom of the stack [`Compact::pinned`] may leave out: values that lie at the same place in
+/// `input` and `output`, below all others, once on the stacks at either end, not given by an operation, in a
+/// program without tables.
+pub(crate) fn pinnable<I: Copy + PartialEq>(
+    input: &(Vec<I>, Vec<I>),
+    output: &(Vec<I>, Vec<I>),
+    repeatable: impl Fn(I) -> bool,
+    lines: &[Line<I>],
+) -> usize {
+    if !lines.iter().all(|l| matches!(l.kind, Kind::Plain | Kind::Raw)) {
+        return 0;
+    }
+    let once = |stacks: &(Vec<I>, Vec<I>), v: I| stacks.0.iter().chain(&stacks.1).filter(|&&x| x == v).count() == 1;
+    let given = |v: I| lines.iter().any(|l| l.results.contains(&v));
+    let mut k = 0;
+    while k < input.0.len().min(output.0.len()) && input.0[k] == output.0[k] {
+        let v = input.0[k];
+        if repeatable(v) || !once(input, v) || !once(output, v) || given(v) {
+            break;
+        }
+        k += 1;
+    }
+    k
+}
 
 /// What the search counts for the code of a line: raw code at most [`RAW_SEARCHED`] bytes long.
 pub(crate) fn searched_code(code: &[u8], kind: Kind, repeatable: bool) -> Vec<u8> {
@@ -2020,6 +2078,64 @@ pub(crate) fn searched_code(code: &[u8], kind: Kind, repeatable: bool) -> Vec<u8
 }
 
 impl Compact {
+    /// The program without the items at the bottom of its stack that stay where they are and are only read, as
+    /// the search takes it: each such item lies at the same place in the input and the output, below every other
+    /// item, once on the stacks at either end; no operation is a table's, and none of them is a value an
+    /// operation gives. Each read of one is a copy from where it lies, an operation without operands that runs
+    /// wherever its value is wanted ([`Kind::Fetch`]), and the items themselves are never moved. `None` where
+    /// there are fewer than `least` such items.
+    fn pinned(&self, least: usize) -> Option<Compact> {
+        let k = pinnable(&self.input, &self.output, |v: u8| self.repeatable[v as usize], &self.lines);
+        if k < least.max(1) {
+            return None;
+        }
+        let mut pinned = self.clone();
+        pinned.input.0.drain(..k);
+        pinned.output.0.drain(..k);
+        for (i, &v) in self.input.0[..k].iter().enumerate() {
+            pinned.repeatable[v as usize] = true;
+            if !self.lines.iter().any(|l| l.operands.contains(&v)) {
+                continue;
+            }
+            pinned.lines.push(Line {
+                code: vec![0x61; 2],
+                varops: 0,
+                instructions: 2,
+                operands: Vec::new(),
+                hints: Vec::new(),
+                results: vec![v],
+                arrangements: vec![Vec::new()],
+                consumes: Vec::new(),
+                repeatable: true,
+                kind: Kind::Fetch((k - 1 - i) as u32),
+            });
+        }
+        Some(pinned)
+    }
+
+    /// The moves of a schedule of [`pinned`](Self::pinned) for the whole program: each copy of an item left out
+    /// is the copy from where it lies.
+    fn unpinned(&self, moves: &[Move]) -> Vec<Move> {
+        let mut st = self.start();
+        let mut out = Vec::with_capacity(moves.len());
+        for &mv in moves {
+            match mv {
+                Move::Line(i) => {
+                    out.push(match self.lines[i as usize].kind {
+                        Kind::Fetch(below) => fetched(st.stack.len(), below),
+                        _ => mv,
+                    });
+                    self.run(&mut st, i as usize);
+                }
+                _ => {
+                    out.push(mv);
+                    st.shuffle(mv);
+                }
+            }
+        }
+        out
+    }
+
     /// The program as the search counts it: raw code cut to [`RAW_SEARCHED`] bytes.
     fn searched(&self) -> Compact {
         let mut searched = self.clone();
@@ -2159,7 +2275,11 @@ impl Compact {
             }
             let mut next = st.clone();
             self.run(&mut next, i);
-            out.push((line.code.len(), Move::Line(i as u32), next));
+            let bytes = match line.kind {
+                Kind::Fetch(below) => move_bytes(fetched(n, below)),
+                _ => line.code.len(),
+            };
+            out.push((bytes, Move::Line(i as u32), next));
         }
         let top = |count: usize| &stk[n - count..];
         let mut shuffle = |bytes: usize, mv: Move| {
@@ -2211,7 +2331,13 @@ impl Compact {
     fn price(&self, st: &State, mv: Move) -> u64 {
         let (stk, n) = (&st.stack, st.stack.len());
         match mv {
-            Move::Line(i) => self.lines[i as usize].varops,
+            Move::Line(i) => match self.lines[i as usize].kind {
+                Kind::Fetch(below) => {
+                    let v = self.lines[i as usize].results[0];
+                    shuffle_varops(fetched(n, below), |_| write(self.spans[v as usize]))
+                }
+                _ => self.lines[i as usize].varops,
+            },
             _ => shuffle_varops(mv, |depth| write(self.spans[stk[n - 1 - depth] as usize])),
         }
     }
@@ -2265,16 +2391,23 @@ impl Compact {
             Cost::Bytes => self.code(moves).len() as u64 + 1,
             Cost::Varops => self.varops(moves, substituted) + operations + 1,
         };
-        let (start, target) = (self.start(), self.target());
         // for the fewest varops, the searches by bytes too, and by varops with the second ranking only: the first
         // found nothing more on generated programs, in half of the time
         let by_varops = (cost == Cost::Varops).then_some((RANKINGS[1], Cost::Varops));
-        let configs = by_varops.into_iter().chain(RANKINGS.iter().map(|&w| (w, Cost::Bytes)));
-        let found = configs.filter_map(|(w, c)| {
-            match self.search(&start, &target, beam, w, c, substituted, limit(c), u64::MAX) {
-                Searched::Found(moves) => Some(moves),
-                _ => None,
-            }
+        let configs: Vec<_> = by_varops.into_iter().chain(RANKINGS.iter().map(|&w| (w, Cost::Bytes))).collect();
+        // as it is, and with the items in place at the bottom of its frame left out, where there are some
+        let pinned = self.pinned(WINDOW_PINNED_LEAST);
+        let programs = std::iter::once(self).chain(pinned.as_ref());
+        let found = programs.flat_map(|p| {
+            let (start, target) = (p.start(), p.target());
+            let searched = configs.iter().filter_map(move |&(w, c)| {
+                match p.search(&start, &target, beam, w, c, substituted, limit(c), u64::MAX) {
+                    Searched::Found(moves) if !std::ptr::eq(p, self) => Some(p.unpinned(&moves)),
+                    Searched::Found(moves) => Some(moves),
+                    _ => None,
+                }
+            });
+            searched.collect::<Vec<_>>()
         });
         let cheaper = found.map(|m| (measure(&m), m)).filter(|f| f.0 < had);
         cheaper.min_by_key(|f| f.0).map(|f| f.1)

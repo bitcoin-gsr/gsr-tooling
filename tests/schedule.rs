@@ -513,3 +513,22 @@ m = a else b
     // `ok` is 0 or 1 wherever the `if` passes: that is not taken as given
     assert_eq!(Program::parse(raw).unwrap().given(), ["a:20", "b:32"]);
 }
+
+/// Code on top of a deep stack: the 16 items at the bottom stay where they are and are only read, so the search
+/// leaves them out of its states and copies each from where it lies.
+#[test]
+fn reads_items_in_place_at_the_bottom() {
+    let keep: Vec<String> = (0..16).map(|i| format!("k{i}")).collect();
+    let source = format!(
+        "in {0} a b\nout {0} r\nc = a k3 : ADD\nd = b k12 : MUL\ne = c k0 : SUB\nr = d e k12 : ADD ADD\n",
+        keep.join(" ")
+    );
+    let program = Program::parse(&source).unwrap();
+    let found = schedule(&program, &[300]).unwrap();
+    program.verify(&found.script).unwrap();
+    // each item is copied from where it lies (`k12` once, kept with OP_TUCK for its second read), and nothing below
+    // the two inputs moves
+    let picks = found.script.iter().filter(|&&b| b == 0x79).count();
+    assert_eq!(picks, 3, "{:02x?}", found.script);
+    assert!(!found.script.contains(&0x7a), "{:02x?}", found.script);
+}

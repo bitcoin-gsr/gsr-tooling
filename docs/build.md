@@ -294,9 +294,11 @@ Not checked:
   the search does not take it whole: it is scheduled as `gsr schedule` schedules a program of that size, greedily
   and then window by window. A search that tries more than 8,000,000 moves at the narrowest beam, or 2,000,000
   at a wider one, gives up, as one of a program with many items on the stack and long operations does; the code
-  is then also scheduled greedily and window by window, and the smallest result is kept. The scheduler does not
-  look across loops and branches: the layouts around a loop
-  or a branch are chosen with the code next to it, not with all of the leaf.
+  is then also scheduled greedily and window by window, and the smallest result is kept. Where at least 12 items
+  lie in place at the bottom of a piece and are only read, as below the code of a step that works on top of a deep
+  stack, the search leaves them out of its states and copies each from where it lies
+  ([the search](stack-scheduling.md#the-search)). The scheduler does not look across loops and branches: the
+  layouts around a loop or a branch are chosen with the code next to it, not with all of the leaf.
 - The values a branch works on are moved to the top of the stack before it, also where reaching down from one
   side would be shorter.
 - `raw` instructions are found in the script by their bytes. If the code scheduled around them happens to hold
