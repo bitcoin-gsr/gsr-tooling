@@ -44,8 +44,8 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
   for each round of a loop: `NAME[j]` is its value for the round whose number is `j`, and `NAME[2]` its third.
 - **Expressions.** Where a constant gets its value, an expression may stand: `const SIGLEN = 531 + IDX + 16 *
   LEVELS`, also as the default of a `param` and as a value of a list. The numbers are whole, not negative and
-  of any size (`2^64 + 12288`); `+`, `-`, `*`, `/` (rounded down), `%` and `^` (to the power of) group as in
-  arithmetic, and a constant takes the constants above it. Data (`0x…`, text) is not a number;
+  of any size (`2^64 + 12288`); `+`, `-`, `*`, `/` (rounded down) and `%` by any number but 0, and `^` (to the power of) group
+  as in arithmetic, and a constant takes the constants above it. Data (`0x…`, text) is not a number;
   `bytes(255 - LEVELS, 1)` is a number as data of that many bytes, lowest first, for a byte or a field that a
   script compares as data. In a line, an expression stands in brackets where a number goes: among the operands
   (`a (64 - 8 * IDX) : LSHIFT`) and among the instructions (`sig : (16 * LEVELS) RIGHT`). Without brackets it
@@ -142,7 +142,9 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
    **verifies** the script against the expanded program.
 4. **Compresses** the script: the rounds become calls of one macro. The compressed script is verified too.
 5. **Checks** it with `gsr check`. An error fails the build, and so does a script that does not take the witness
-   items `in` names.
+   items `in` names. A piece is checked as a part of a leaf, which starts with its altstack items and its hints on
+   the altstack and ends with its outputs on the stack (`gsr check --altstack N --left N`); its errors are reported
+   and do not fail the build.
 
 The summary on stderr has the sizes, the witness items in order (`witness`) with the size of each (`witness_sizes`),
 the bytes of each stretch of code, each sub with the bytes of its body and how often it runs (`subs`, for a
@@ -290,7 +292,10 @@ Not checked:
   `left ain aout : SUB SUB`). `--param` takes a value, not an expression, and a size (`name:size`) a constant.
 - The code between two loops or branches is one program for the scheduler. Above 128 operations or 250 values
   the search does not take it whole: it is scheduled as `gsr schedule` schedules a program of that size, greedily
-  and then window by window. The scheduler does not look across loops and branches: the layouts around a loop
+  and then window by window. A search that tries more than 8,000,000 moves at the narrowest beam, or 2,000,000
+  at a wider one, gives up, as one of a program with many items on the stack and long operations does; the code
+  is then also scheduled greedily and window by window, and the smallest result is kept. The scheduler does not
+  look across loops and branches: the layouts around a loop
   or a branch are chosen with the code next to it, not with all of the leaf.
 - The values a branch works on are moved to the top of the stack before it, also where reaching down from one
   side would be shorter.

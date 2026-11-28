@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use crate::check::{check, Report, Severity};
+use crate::check::{check, check_part, Report, Severity};
 use crate::opcodes::Opcode;
 use crate::schedule::{permutations, schedule_charged, Cost, Program};
 use crate::symbolic::assemble;
@@ -2635,7 +2635,7 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     check_hints(&items, &x.hints, &output.0.iter().chain(&output.1).cloned().collect::<Vec<_>>())?;
     // the script, and what it is checked against
     let mut blocks = Vec::new();
-    let stack = input.0.clone();
+    let (stack, alt_inputs, outputs) = (input.0.clone(), input.1.len(), output.0.len());
     let made = x.compile(&items, input, &output, beams, true, Some(&mut blocks))?;
     let hints = made.hints;
     if hints.len() != x.hints.len() {
@@ -2667,7 +2667,11 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     expanded.verify(&script).map_err(|e| wrong("compressed script", e))?;
     let witness: Vec<String> = witness.into_iter().chain(hints.iter().cloned()).collect();
     let stack: Vec<String> = stack.into_iter().chain(hints.iter().cloned()).collect();
-    let report = check(&script);
+    // a piece starts with its altstack inputs on the altstack, its hints waiting above them, and ends with its outputs
+    let report = match options.piece {
+        true => check_part(&script, (alt_inputs + hints.len()) as u64, outputs as u64),
+        false => check(&script),
+    };
     if !options.piece {
         if let Some(d) = report.diagnostics.iter().find(|d| d.severity() == Severity::Error) {
             return Err(format!("the script fails `gsr check`: {d}"));

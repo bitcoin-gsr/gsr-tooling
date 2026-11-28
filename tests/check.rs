@@ -1,6 +1,6 @@
 //! `gsr::check` on small scripts, one rule at a time.
 
-use gsr::{check, Decoding, Report, Rule, Severity};
+use gsr::{check, check_part, Decoding, Report, Rule, Severity};
 
 fn hex(s: &str) -> Vec<u8> {
     let s: String = s.split_whitespace().collect();
@@ -148,4 +148,21 @@ fn macro_lints() {
     assert_eq!(rules(&r), vec![("unused-macro", 0, Some(0)), ("single-use-macro", 3, Some(1))]);
     assert!(r.diagnostics.iter().all(|d| d.severity() == Severity::Lint));
     assert_eq!(r.diagnostics[0].rule, Rule::UnusedMacro);
+}
+
+/// A part of a leaf may start with items on the altstack: taking those is no underflow, taking more is.
+#[test]
+fn altstack_items_at_the_start() {
+    // OP_FROMALTSTACK OP_ADD
+    assert_eq!(errors(&check(&hex("6c 93"))), vec![("altstack-underflow", 0, None)]);
+    assert_eq!(errors(&check_part(&hex("6c 93"), 1, 1)), vec![]);
+    assert_eq!(check_part(&hex("6c 93"), 1, 1).witness_items, Some(vec![1]));
+    // OP_FROMALTSTACK OP_FROMALTSTACK OP_ADD OP_ADD: two from one item
+    assert_eq!(errors(&check_part(&hex("6c 6c 93 93"), 1, 1)), vec![("altstack-underflow", 1, None)]);
+    assert_eq!(errors(&check_part(&hex("6c 6c 93 93"), 2, 1)), vec![]);
+    assert_eq!(check_part(&hex("6c 93"), 0, 1), check(&hex("6c 93")));
+    // and it may end with any number of items: OP_DUP leaves two from one
+    assert_eq!(errors(&check(&hex("76"))), vec![("stack-unsatisfiable", 0, None)]);
+    assert_eq!(check_part(&hex("76"), 0, 2).witness_items, Some(vec![1]));
+    assert_eq!(errors(&check_part(&hex("76"), 0, 2)), vec![]);
 }

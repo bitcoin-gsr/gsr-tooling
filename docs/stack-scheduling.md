@@ -491,6 +491,19 @@ script is kept, of two as small the one with fewer varops. The schedule that run
 `OP_ROLL` is the fallback, so there is always a result; where it is the smallest, `tried` has `null` for every
 beam width and `bytes` equals `plain_bytes`. The result can depend on the order of the lines by a byte or two.
 
+A search tries at most 8,000,000 moves at the narrowest beam of a program and 2,000,000 at the others, about
+eight and two seconds; one that would try more gives up and finds nothing, and `tried` has `null` for its beam
+width. Where one gave up, the program is also scheduled as a [long one](#programs-of-any-length), greedily and
+window by window, and the smallest of all results is kept. The limits are counts, not times, so the result does
+not depend on the machine. They are far above what the searches of the tests and of pieces of a dozen operations
+take (at most about 540,000 moves), and are reached by programs with many items on the stack and long operations:
+a sub of 47 operations on 12 operands with constants of 32 and 64 bytes takes 6.5 million moves at beam 300 and a
+minute at beam 3000, and three calls of it in a piece that keeps 37 items around them take as long for nothing
+better than the plain schedule, ten minutes and more with `--cost varops`, which steps through sizes of 300
+varops. With the limits the source builds in 13 seconds instead of 3 minutes (25 with `--cost varops`), and comes
+out 23 bytes smaller: the sub's body keeps the 875 bytes of beam 300 against 869 at beam 3000, and the greedy
+schedule improved window by window beats the plain one that the searches of the calls fell back to.
+
 The search is not exhaustive, and its result is not proved minimal. On eight pieces of a hash-based signature
 verifier with 5 to 14 operations (10 to 64 bytes) it found every time a script as small as the best known, by
 hand or by an earlier prototype, in a few seconds each; five of them are smaller than the hand-written code, by

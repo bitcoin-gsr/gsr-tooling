@@ -163,8 +163,8 @@ pub struct Report {
     pub decoding: Decoding,
     /// Errors first, then warnings and lints, each by offset.
     pub diagnostics: Vec<Diagnostic>,
-    /// The witness item counts with which some path ends with exactly one item on the stack, when the stack
-    /// analysis ran to the end.
+    /// The witness item counts with which some path ends with exactly one item on the stack (or the items a part
+    /// of a leaf ends with, [`check_part`]), when the stack analysis ran to the end.
     pub witness_items: Option<Vec<u64>>,
     /// Set when the stack analysis could not run to the end.
     pub stack_analysis_stopped: Option<Stop>,
@@ -181,6 +181,13 @@ pub fn check(script: &[u8]) -> Report {
     analyze(script).0
 }
 
+/// [`check`] for a part of a leaf, which starts with `altstack` items on the altstack (its altstack inputs and the
+/// hints that wait there) and ends with `left` items on the stack (its outputs). A leaf starts with none and ends
+/// with one, which is [`check`].
+pub fn check_part(script: &[u8], altstack: u64, left: u64) -> Report {
+    analyze_from(script, altstack, left).0
+}
+
 /// What the stack analysis found beyond the report, for rewrites that depend on the stack height.
 pub(crate) struct Analysis {
     /// The depth relative to the witness at the end of each path, when the analysis ran to the end.
@@ -193,6 +200,11 @@ pub(crate) struct Analysis {
 }
 
 pub(crate) fn analyze(script: &[u8]) -> (Report, Analysis) {
+    analyze_from(script, 0, 1)
+}
+
+/// [`analyze`] with `alt` items on the altstack at the start and `left` items on the stack at the end.
+fn analyze_from(script: &[u8], alt: u64, left: u64) -> (Report, Analysis) {
     let mut report = Report {
         decoding: Decoding::WellFormed,
         diagnostics: Vec::new(),
@@ -200,12 +212,12 @@ pub(crate) fn analyze(script: &[u8]) -> (Report, Analysis) {
         stack_analysis_stopped: None,
     };
     let mut analysis = Analysis { final_deltas: Vec::new(), heights: HashMap::new(), codeseparator: false };
-    run(script, &mut report, &mut analysis);
+    run(script, alt, left, &mut report, &mut analysis);
     report.diagnostics.sort_by_key(|d| (d.severity(), d.offset));
     (report, analysis)
 }
 
-fn run(script: &[u8], report: &mut Report, analysis: &mut Analysis) {
+fn run(script: &[u8], alt: u64, left: u64, report: &mut Report, analysis: &mut Analysis) {
     let (d, failure) = decode_prefix(script);
     // Everything decode_prefix returns precedes the failure, in serialized order: bodies, then the main script.
     let sequences = d.bodies.iter().enumerate().map(|(k, b)| (b, d.declarations[k].body, Some(k)));
@@ -263,7 +275,7 @@ fn run(script: &[u8], report: &mut Report, analysis: &mut Analysis) {
         return;
     }
 
-    let mut walk = Walk::new();
+    let mut walk = Walk::new(alt as i64);
     // the unrolled script: every reference replaced by its body
     let mut stack = vec![(&d.main[..], d.main_offset, None)];
     while let Some(top) = stack.last_mut() {
@@ -278,7 +290,7 @@ fn run(script: &[u8], report: &mut Report, analysis: &mut Analysis) {
             Token::Op(bytes) => walk.step(bytes, Loc { offset: base + p, declaration }),
         }
     }
-    walk.finish(script.len(), report, analysis);
+    walk.finish(script.len(), left as i64, report, analysis);
 }
 
 /// Unused and single-use declarations.
@@ -369,8 +381,8 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new() -> Self {
-        let start = State { delta: 0, alt: 0, need: 0, need_at: Loc { offset: 0, declaration: None } };
+    fn new(alt: i64) -> Self {
+        let start = State { delta: 0, alt, need: 0, need_at: Loc { offset: 0, declaration: None } };
         Walk {
             diagnostics: Vec::new(),
             seen: HashSet::new(),
@@ -575,7 +587,7 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn finish(mut self, end: usize, report: &mut Report, analysis: &mut Analysis) {
+    fn finish(mut self, end: usize, left: i64, report: &mut Report, analysis: &mut Analysis) {
         for at in std::mem::take(&mut self.open) {
             self.report(Rule::UnbalancedConditional, at, || "OP_IF or OP_NOTIF without OP_ENDIF".into());
             self.stop(at, "unbalanced conditional".into());
@@ -586,29 +598,34 @@ impl<'a> Walk<'a> {
             let mut items: Vec<u64> = states
                 .iter()
                 .filter(|s| {
-                    let w = 1 - s.delta;
+                    let w = left - s.delta;
                     w >= s.need.max(0) && w <= MAX_STACK_SIZE
                 })
-                .map(|s| (1 - s.delta) as u64)
+                .map(|s| (left - s.delta) as u64)
                 .collect();
             items.sort_unstable();
             items.dedup();
             if items.is_empty() {
                 if let Some(s) = states.first() {
-                    let w = 1 - s.delta;
+                    let w = left - s.delta;
                     let (at, message) = if w < 0 {
                         let message = format!(
-                            "even an empty witness leaves {} items on the stack; exactly one must remain",
-                            s.delta
+                            "even an empty witness leaves {} items on the stack; exactly {} must remain",
+                            s.delta,
+                            count(left)
                         );
                         (Loc { offset: end, declaration: None }, message)
                     } else if w > MAX_STACK_SIZE {
-                        let message = format!("ending with one item on the stack takes {w} witness items, over the limit of {MAX_STACK_SIZE}");
+                        let message = format!(
+                            "ending with {} on the stack takes {w} witness items, over the limit of {MAX_STACK_SIZE}",
+                            of_items(left)
+                        );
                         (Loc { offset: end, declaration: None }, message)
                     } else {
                         let message = format!(
-                            "needs at least {} witness items here, but ending with exactly one item on the stack takes {w}",
-                            s.need
+                            "needs at least {} witness items here, but ending with exactly {} on the stack takes {w}",
+                            s.need,
+                            of_items(left)
                         );
                         (s.need_at, message)
                     };
@@ -622,6 +639,22 @@ impl<'a> Walk<'a> {
         report.stack_analysis_stopped = self.stopped;
         analysis.heights = self.heights;
         analysis.codeseparator = self.codeseparator;
+    }
+}
+
+/// `n` in words for one, as the messages of a leaf have it: "one".
+fn count(n: i64) -> String {
+    match n {
+        1 => "one".into(),
+        n => n.to_string(),
+    }
+}
+
+/// `n` items in words: "one item", "2 items".
+fn of_items(n: i64) -> String {
+    match n {
+        1 => "one item".into(),
+        n => format!("{n} items"),
     }
 }
 

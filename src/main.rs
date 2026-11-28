@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gsr::{
-    anchor, anchor_auto, attribute, build, check, compress_for, disasm, expand_source, info, lower_bounds,
+    anchor, anchor_auto, attribute, build, check_part, compress_for, disasm, expand_source, info, lower_bounds,
     near_duplicates, schedule_for, schedule_greedy, unroll, Attribution, Cost, LabelledRange, NearDuplicate, Options,
     Program, Report, Severity, Spend, Start, DEFAULT_BEAMS,
 };
@@ -49,6 +49,12 @@ enum Command {
         /// Also fail on warnings, or on warnings and lints
         #[arg(long, value_name = "LEVEL")]
         deny: Option<Deny>,
+        /// The items on the altstack at the start, for a part of a leaf (a leaf starts with none)
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        altstack: u64,
+        /// The items left on the stack at the end, for a part of a leaf (a leaf ends with one)
+        #[arg(long, value_name = "N", default_value_t = 1)]
+        left: u64,
     },
     /// Shrink a script with reusable macros (it unrolls to exactly the same script)
     ///
@@ -497,8 +503,8 @@ fn report_text(r: &Report) -> String {
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
-        Command::Check { input, json, deny } => {
-            let r = check(&read_script(&input)?);
+        Command::Check { input, json, deny, altstack, left } => {
+            let r = check_part(&read_script(&input)?, altstack, left);
             print!("{}", if json { report_json(&r) + "\n" } else { report_text(&r) });
             let failed = r.count(Severity::Error) > 0
                 || deny >= Some(Deny::Warnings) && r.count(Severity::Warning) > 0

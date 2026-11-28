@@ -143,7 +143,7 @@ out at loops and branches, what is checked and what is not, and the limits.
 | `--program` | Write the expanded program the script is verified against: no functions, no loops, every value named. Nothing is searched, so it is immediate |
 | `--trace` | Write a listing of the uncompressed script with the named stack after every instruction |
 | `--sizes` | Write every value of the expanded program with its size, also without a search |
-| `--piece` | The source is a part of a leaf: `in a b \| c` may name an altstack, `out` any stack, and `check` errors do not fail the build |
+| `--piece` | The source is a part of a leaf: `in a b \| c` may name an altstack, `out` any stack; the check starts with the altstack items and hints on the altstack and ends with the outputs, and its errors do not fail the build |
 | `--beam N[,N…]` | How wide the search is (default `300,1000,3000`): wider is slower and sometimes smaller |
 | `--cost varops` | Schedule each piece for the fewest varops of its copies and moves, as [`gsr schedule`](#gsr-schedule-stack-code-for-named-values) does, for a spend its varops limit; with `--varops N` for its macros too |
 
@@ -284,6 +284,7 @@ gsr check script.hex                     # a report as text; exit code 1 if ther
 gsr check --json script.hex              # the report as JSON
 gsr check --deny warnings script.hex     # exit code 1 on warnings too
 gsr check --deny lints script.hex        # … and on lints
+gsr check --altstack 3 --left 37 p.hex   # a part of a leaf: 3 items on the altstack at the start, 37 left at the end
 ```
 
 ```

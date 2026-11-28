@@ -112,15 +112,14 @@ impl<'a> Parser<'a, '_> {
                 "*" if a.bits() + b.bits() > MAX_BITS => return Err("the product is too large".into()),
                 "*" => a.mul(&b),
                 _ => {
-                    let by = b.to_u64().ok_or(format!("{} is too large to divide by", b.decimal()))?;
-                    if by == 0 {
+                    if b.is_zero() {
                         return Err(format!("{} {op} 0: a division by zero", a.decimal()));
                     }
-                    let (quotient, rest) = a.divided(by);
+                    let (quotient, rest) = a.divided_by(&b);
                     if op == "/" {
                         quotient
                     } else {
-                        Num::of(rest)
+                        rest
                     }
                 }
             });
@@ -253,6 +252,36 @@ mod tests {
         }
     }
 
+    /// `/` and `%` take divisors of any size: the largest multiple of a 254-bit prime below 2^510, and numbers
+    /// around the 64-bit word, with values computed apart from this code.
+    #[test]
+    fn divides_by_numbers_of_any_size() {
+        let p = "21888242871839275222246405745257275088696311157297823662689037894645226208583";
+        let multiple =
+            "33519519824856492748935062495514615318698414551480983444308903609304410075183804979856248687969393\
+                        34429087440884236404750407041477938777434585393082008076";
+        assert_eq!(value(&format!("(2^510 / {p}) * {p}")).as_deref(), Ok(multiple));
+        assert_eq!(value(&format!("{multiple} % {p}")).as_deref(), Ok("0"));
+        for (text, wanted) in [
+            ("2^128 / (2^64 + 1)", "18446744073709551615"),
+            ("2^128 % (2^64 + 1)", "1"),
+            ("(2^128 - 1) / 2^64", "18446744073709551615"),
+            ("(2^128 - 1) % 2^64", "18446744073709551615"),
+            ("(2^128 + 5) / 2^64", "18446744073709551616"),
+            ("(2^128 + 5) % 2^64", "5"),
+            ("2^200 / (2^100 + 7)", "1267650600228229401496703205369"),
+            ("2^200 % (2^100 + 7)", "49"),
+            ("(2^72 - 1) / (2^64 - 1)", "256"),
+            ("(2^72 - 1) % (2^64 - 1)", "255"),
+            ("2^64 / 2^64", "1"),
+            ("5 / 2^70", "0"),
+            ("5 % 2^70", "5"),
+        ] {
+            assert_eq!(value(text).as_deref(), Ok(wanted), "{text}");
+        }
+        assert_eq!(value("2^70 / (2^64 - 2^64)"), Err("1180591620717411303424 / 0: a division by zero".into()));
+    }
+
     #[test]
     fn refuses() {
         for (text, wanted) in [
@@ -274,7 +303,6 @@ mod tests {
             ("bytes(1)", "expected `bytes(number, length)`"),
             ("bytes(KEY, 1)", "0x0102 is data, not a number: it cannot stand next to `bytes`"),
             ("2 ^ 2 ^ 64", "the power is too large"),
-            ("3 / 2 ^ 70", "1180591620717411303424 is too large to divide by"),
         ] {
             assert_eq!(value(text), Err(wanted.to_string()), "{text}");
         }

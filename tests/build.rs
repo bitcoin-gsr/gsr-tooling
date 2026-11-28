@@ -862,3 +862,101 @@ fn builds_thousands_of_calls() {
     assert_eq!(built.hints.len(), 10_000);
     assert!(total.as_secs() < 60, "{total:?}");
 }
+
+/// A piece with many inputs that calls a long sub three times: the sub's body has 47 operations on 12 operands
+/// with constants of 32 and 64 bytes, and the piece keeps 37 items in place around the calls. Their searches give
+/// up after a fixed amount of work, so that it builds in seconds, not minutes (for the fewest varops, in hours).
+const ROUNDS: &str = "
+const Q = 2^255 - 19
+const K = (2^510 / Q) * Q
+
+sub round(c, d, e, f, g, a0, a1, b0, b1, s, t, w) -> n0, n1, m0, m1, s2, t2:
+    u = a0 : DUP MUL K ADD
+    v = a1 : DUP MUL
+    p0 = u v : SUB Q MOD
+    p1 = a0 a1 : MUL 2MUL Q MOD
+    u = p0 b0 : MUL
+    v = p1 b1 : MUL
+    r0 = u v : ADD
+    u = p1 b0 : MUL K ADD
+    v = p0 b1 : MUL
+    r1 = u v : SUB
+    k0 = r0 w : MUL Q MOD
+    k1 = r1 w : MUL Q MOD
+    u = k0 : DUP MUL K ADD
+    v = k1 : DUP MUL
+    u = u v : SUB
+    v = a0 : 2MUL
+    n0 = u v : SUB Q MOD
+    u = k0 k1 : MUL Q ADD
+    n1 = u a1 : SUB 2MUL Q MOD
+    u = k0 a0 : MUL K ADD
+    v = k1 a1 : MUL
+    u = u v : SUB
+    h0 = u b0 : SUB
+    u = k0 a1 : MUL
+    v = k1 a0 : MUL
+    u = u v : ADD
+    u = u K : ADD
+    h1 = u b1 : SUB
+    u = k1 n1 : MUL
+    u = h0 u : ADD
+    v = k0 n0 : MUL
+    m0 = u v : SUB Q MOD
+    u = k0 n1 : MUL
+    u = h1 u : SUB
+    v = k1 n0 : MUL
+    m1 = u v : SUB Q MOD
+    u = h0 c : MUL
+    v = h1 d : MUL
+    u = u v : ADD
+    v = k0 e : MUL
+    u = u v : SUB
+    v = k1 f : MUL
+    o = u v : SUB Q MOD
+    y = g o : ADD
+    z = g o : SUB
+    s2 = s y : MUL Q MOD
+    t2 = t z : MUL Q MOD
+
+in c d e1 f1 g1 q1 q2 q3 q4 e2 f2 g2 q5 q6 q7 q8 e3 f3 g3 q9 q10 q11 q12 a0 a1 b0 b1 x0 x1 y0 y1 z0 z1 v0 v1 s t | w3 w2 w1
+out c d e1 f1 g1 q1 q2 q3 q4 e2 f2 g2 q5 q6 q7 q8 e3 f3 g3 q9 q10 q11 q12 a0 a1 b0 b1 x0 x1 y0 y1 z0 z1 v0 v1 s t
+a0, a1, b0, b1, s, t = round(c, d, e1, f1, g1, a0, a1, b0, b1, s, t, w1)
+x0, x1, y0, y1, s, t = round(c, d, e2, f2, g2, x0, x1, y0, y1, s, t, w2)
+z0, z1, v0, v1, s, t = round(c, d, e3, f3, g3, z0, z1, v0, v1, s, t, w3)
+";
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "timed: run with --release")]
+fn builds_a_long_sub_with_many_inputs_in_seconds() {
+    for cost in [Cost::Bytes, Cost::Varops] {
+        let options = Options { params: Vec::new(), beams: Vec::new(), piece: true, spend: None, cost };
+        let started = std::time::Instant::now();
+        let built = build(ROUNDS, &options).unwrap();
+        let took = started.elapsed();
+        eprintln!("{cost:?}: {} bytes, the sub {} bytes, built in {took:?}", built.script.len(), built.subs[0].bytes);
+        assert_eq!(built.report.count(gsr::Severity::Error), 0, "{:?}", built.report);
+        assert!(took.as_secs() < 120, "{cost:?}: {took:?}");
+    }
+}
+
+/// The check of a piece starts with what the piece declares on the altstack, and the hints that wait there: a
+/// piece that takes them has no error, and one with hints is checked with them too.
+#[test]
+fn checks_a_piece_with_its_altstack() {
+    let built = build("in a | b\nout r\nr = a b : ADD\n", &options(&[], true)).unwrap();
+    assert_eq!(text(&built.script), "FROMALTSTACK ADD");
+    assert_eq!(built.report.count(gsr::Severity::Error), 0, "{:?}", built.report);
+    let built = build("in a | b\nout r | b\nhint q\nr = a q : ADD\n", &options(&[], true)).unwrap();
+    assert_eq!(built.report.count(gsr::Severity::Error), 0, "{:?}", built.report);
+    // the same code as a leaf, which starts with nothing on the altstack, fails the check
+    assert!(gsr::check(&built.script).count(gsr::Severity::Error) > 0);
+    // a piece ends with its outputs, any number of them
+    let built = build("in a b c\nout a s c\ns = a b : ADD\n", &options(&[], true)).unwrap();
+    assert_eq!(built.report.count(gsr::Severity::Error), 0, "{:?}", built.report);
+    assert_eq!(built.report.witness_items, Some(vec![3]));
+    // a piece that takes more from the altstack than it declares still fails it
+    let built = build("in a | b\nout r\nraw r = a b : ADD FROMALTSTACK DROP\n", &options(&[], true)).unwrap();
+    let errors: Vec<_> = built.report.diagnostics.iter().filter(|d| d.severity() == gsr::Severity::Error).collect();
+    assert!(errors.len() == 1 && errors[0].rule == gsr::Rule::AltstackUnderflow, "{:?}", built.report);
+}

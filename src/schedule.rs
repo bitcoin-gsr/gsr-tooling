@@ -17,7 +17,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::disasm::instruction_text;
 use crate::greedy::Wide;
@@ -1684,20 +1684,29 @@ pub(crate) fn schedule_moves(
     let costs: &[Cost] = if cost == Cost::Varops { &[Cost::Varops, Cost::Bytes] } else { &[Cost::Bytes] };
     let configs: Vec<(usize, (u32, u32), Cost)> =
         beams.iter().flat_map(|&b| RANKINGS.iter().flat_map(move |&w| costs.iter().map(move |&c| (b, w, c)))).collect();
-    let found: Vec<((u64, u64), Vec<Move>)> = std::thread::scope(|s| {
-        let (plain, start, target, measure, limit) = (&plain, &start, &target, &measure, &limit);
+    let narrowest = beams.iter().copied().min().unwrap_or(0);
+    let searched: Vec<Searched> = std::thread::scope(|s| {
+        let (start, target, limit) = (&start, &target, &limit);
         let handles: Vec<_> = configs
             .iter()
             .map(|&(beam, weights, searched)| {
                 s.spawn(move || {
-                    let moves = searching.search(start, target, beam, weights, searched, substituted, limit(searched));
-                    let moves = moves.unwrap_or_else(|| plain.clone());
-                    (measure(&moves), moves)
+                    let work = if beam == narrowest { NARROWEST_WORK } else { SEARCH_WORK };
+                    searching.search(start, target, beam, weights, searched, substituted, limit(searched), work)
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("search thread panicked")).collect()
     });
+    let stopped = searched.iter().any(|s| matches!(s, Searched::Stopped));
+    let found: Vec<((u64, u64), Vec<Move>)> = searched
+        .into_iter()
+        .map(|s| match s {
+            Searched::Found(moves) => moves,
+            _ => plain.clone(),
+        })
+        .map(|moves| (measure(&moves), moves))
+        .collect();
     let size = |beam: usize| {
         let found = configs.iter().zip(&found).filter(|(c, _)| c.0 == beam).map(|(_, f)| compact.code(&f.1).len());
         found.min().filter(|&n| n < plain_bytes)
@@ -1709,13 +1718,25 @@ pub(crate) fn schedule_moves(
     program.verify(&script).map_err(|e| format!("internal error, the schedule is wrong: {e}"))?;
     let charged = compact.varops(&moves, substituted);
     let peak_items = compact.peak(&moves);
-    let found = Scheduled { script, plain_bytes, tried, varops, hints: program.queue().to_vec(), peak_items };
-    match max {
-        Some(max) if peak_items > max => {
-            let long = crate::window::schedule_long(program, cost, substituted, Some(max))?;
-            Ok(if long.0.peak_items < peak_items { long } else { (found, charged, moves) })
+    let mut found =
+        (Scheduled { script, plain_bytes, tried, varops, hints: program.queue().to_vec(), peak_items }, charged, moves);
+    // where a search gave up, the greedy schedule improved window by window may do better than what the others found
+    if stopped {
+        let long = crate::window::schedule_long(program, cost, substituted, max)?;
+        let key = |f: &(Scheduled, u64, Vec<Move>)| match cost {
+            Cost::Bytes => (f.0.script.len() as u64, f.1),
+            Cost::Varops => (f.1, f.0.script.len() as u64),
+        };
+        if key(&long) < key(&found) {
+            found = long;
         }
-        _ => Ok((found, charged, moves)),
+    }
+    match max {
+        Some(max) if found.0.peak_items > max => {
+            let long = crate::window::schedule_long(program, cost, substituted, Some(max))?;
+            Ok(if long.0.peak_items < found.0.peak_items { long } else { found })
+        }
+        _ => Ok(found),
     }
 }
 
@@ -1738,6 +1759,36 @@ struct State {
     done: u128,
 }
 
+/// What a search came to: the moves it found, none cheaper than its limit, or that it gave up.
+enum Searched {
+    Found(Vec<Move>),
+    Nothing,
+    Stopped,
+}
+
+/// A map by the fingerprint of a state, which is a hash already.
+type Fingerprinted<V> = HashMap<u64, V, BuildHasherDefault<Fingerprint>>;
+
+/// The hasher of [`Fingerprinted`]: the fingerprint itself.
+#[derive(Default)]
+struct Fingerprint(u64);
+
+impl Hasher for Fingerprint {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ b as u64;
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
 /// The state a search ends in, and per value its last place on that state's stack and whether it is on its
 /// altstack (only).
 struct Target {
@@ -1745,6 +1796,8 @@ struct Target {
     place: Vec<Option<u8>>,
     alt: Vec<bool>,
     alt_only: Vec<bool>,
+    /// The copies of each value on the stacks of the target.
+    want: Vec<u8>,
 }
 
 /// The copies of each value on the stacks, and how many the target and the operations still to run want.
@@ -1949,6 +2002,11 @@ pub(crate) fn move_bytes(mv: Move) -> usize {
     }
 }
 
+/// The most moves a search tries before it gives up, at the narrowest beam of a program and at the others: the
+/// narrowest one may take longer, as it is the one most likely to finish.
+const NARROWEST_WORK: u64 = 8_000_000;
+const SEARCH_WORK: u64 = 2_000_000;
+
 /// The most bytes of raw code the search counts: each raw operation runs once whatever the schedule, so its
 /// length only makes the search step through more sizes.
 const RAW_SEARCHED: usize = 16;
@@ -1989,37 +2047,37 @@ impl Compact {
         Target {
             place: values.clone().map(|v| state.stack.iter().rposition(|&o| o == v).map(|p| p as u8)).collect(),
             alt: values.clone().map(|v| state.alt.contains(&v)).collect(),
-            alt_only: values.map(|v| state.alt.contains(&v) && !state.stack.contains(&v)).collect(),
+            alt_only: values.clone().map(|v| state.alt.contains(&v) && !state.stack.contains(&v)).collect(),
+            want: values.map(|v| state.stack.iter().chain(&state.alt).filter(|&&o| o == v).count() as u8).collect(),
             state,
         }
     }
 
     /// The operations that run once and have not, on the way from `st` to the target.
     fn pending<'a>(&'a self, st: &State, target: &Target) -> impl Iterator<Item = (usize, &'a Line)> {
-        let left = target.state.done & !st.done;
-        self.lines.iter().enumerate().filter(move |(i, _)| left >> i & 1 == 1)
+        let mut left = target.state.done & !st.done;
+        std::iter::from_fn(move || {
+            let i = (left != 0).then(|| left.trailing_zeros() as usize)?;
+            left &= left - 1;
+            Some((i, &self.lines[i]))
+        })
     }
 
     fn counts(&self, st: &State, target: &Target) -> Counts {
-        let n = self.repeatable.len();
-        let (mut copies, mut want, mut held) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+        let (mut copies, mut want) = (vec![0u8; self.repeatable.len()], target.want.clone());
         for &v in st.stack.iter().chain(&st.alt) {
             copies[v as usize] += 1;
-        }
-        for &v in target.state.stack.iter().chain(&target.state.alt) {
-            want[v as usize] += 1;
         }
         for (_, line) in self.pending(st, target) {
             for &(v, k) in &line.consumes {
                 want[v as usize] += k;
             }
-            // an operand it leaves in place must still be there
-            for &v in &line.operands {
-                held[v as usize] = 1;
-            }
         }
-        for v in 0..n {
-            want[v] = want[v].max(held[v]);
+        // an operand it leaves in place must still be there
+        for (_, line) in self.pending(st, target) {
+            for &v in &line.operands {
+                want[v as usize] = want[v as usize].max(1);
+            }
         }
         Counts { copies, want }
     }
@@ -2212,13 +2270,19 @@ impl Compact {
         // found nothing more on generated programs, in half of the time
         let by_varops = (cost == Cost::Varops).then_some((RANKINGS[1], Cost::Varops));
         let configs = by_varops.into_iter().chain(RANKINGS.iter().map(|&w| (w, Cost::Bytes)));
-        let found = configs.filter_map(|(w, c)| self.search(&start, &target, beam, w, c, substituted, limit(c)));
+        let found = configs.filter_map(|(w, c)| {
+            match self.search(&start, &target, beam, w, c, substituted, limit(c), u64::MAX) {
+                Searched::Found(moves) => Some(moves),
+                _ => None,
+            }
+        });
         let cheaper = found.map(|m| (measure(&m), m)).filter(|f| f.0 < had);
         cheaper.min_by_key(|f| f.0).map(|f| f.1)
     }
 
     /// The moves of the cheapest script found from `start` to the target that costs less than `limit`, keeping
-    /// `beam` states per size: per byte, or per 300 varops.
+    /// `beam` states per size: per byte, or per 300 varops. The search stops once it has tried more than `work`
+    /// moves.
     #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
@@ -2229,7 +2293,8 @@ impl Compact {
         cost: Cost,
         substituted: u64,
         limit: u64,
-    ) -> Option<Vec<Move>> {
+        work: u64,
+    ) -> Searched {
         let fingerprint = |st: &State| {
             let mut h = DefaultHasher::new();
             st.hash(&mut h);
@@ -2245,19 +2310,23 @@ impl Compact {
             Cost::Varops => (p / BASE) as usize,
         };
         // the least each state was reached with, by fingerprint
-        let mut best: HashMap<u64, (u64, u64)> = HashMap::from([(fingerprint(start), (0, 0))]);
-        // per layer, the states reached in it, each with the state it came from, the move and what it cost
-        let first = (start.clone(), (u32::MAX, Move::Op(0), (0, 0)));
+        let mut best: Fingerprinted<(u64, u64)> = Fingerprinted::default();
+        best.insert(fingerprint(start), (0, 0));
+        // per layer, the states reached in it by fingerprint, each with the state it came from, the move and what
+        // it cost
         type Reached = (u32, Move, (u64, u64));
         // a state with its rank, what it cost, its counts and where it came from
         type Ranked = (u32, (u64, u64), State, Counts, (u32, Move));
-        let mut layers: Vec<HashMap<State, Reached>> = vec![HashMap::from([first])];
+        let mut first = Fingerprinted::default();
+        first.insert(fingerprint(start), (start.clone(), (u32::MAX, Move::Op(0), (0, 0))));
+        let mut layers: Vec<Fingerprinted<(State, Reached)>> = vec![first];
         let mut expanded: Vec<(u32, Move)> = Vec::new();
         let mut next = Vec::new();
-        let mut g = 0;
+        let (mut g, mut tried) = (0, 0);
+        let end = fingerprint(&target.state);
         while g < layers.len() && g <= layer_of((limit, 0)) {
             let layer = std::mem::take(&mut layers[g]);
-            if let Some(&(mut from, mv, _)) = layer.get(&target.state) {
+            if let Some(&(_, (mut from, mv, _))) = layer.get(&end).filter(|(st, _)| *st == target.state) {
                 let mut moves = vec![mv];
                 while from != u32::MAX {
                     moves.push(expanded[from as usize].1);
@@ -2265,12 +2334,12 @@ impl Compact {
                 }
                 moves.pop();
                 moves.reverse();
-                return Some(moves);
+                return Searched::Found(moves);
             }
             let mut items: Vec<Ranked> = layer
                 .into_iter()
-                .filter(|(st, reached)| best[&fingerprint(st)] == reached.2)
-                .map(|(st, (from, mv, cost))| {
+                .filter(|(f, (_, reached))| best[f] == reached.2)
+                .map(|(_, (st, (from, mv, cost)))| {
                     let c = self.counts(&st, target);
                     (self.rank(&st, &c, target, weights), cost, st, c, (from, mv))
                 })
@@ -2281,22 +2350,27 @@ impl Compact {
                 let id = expanded.len() as u32;
                 expanded.push(from);
                 self.moves(&st, &c, target, &mut next);
+                tried += next.len() as u64;
+                if tried > work {
+                    return Searched::Stopped;
+                }
                 for (bytes, mv, nx) in next.drain(..) {
                     let reached = spent(cost, bytes, self.price(&st, mv) + substituted * self.instructions(mv));
-                    let seen = best.entry(fingerprint(&nx)).or_insert((u64::MAX, u64::MAX));
+                    let f = fingerprint(&nx);
+                    let seen = best.entry(f).or_insert((u64::MAX, u64::MAX));
                     if reached < *seen && reached.0 < limit {
                         *seen = reached;
                         let at = layer_of(reached);
                         if layers.len() <= at {
-                            layers.resize_with(at + 1, HashMap::new);
+                            layers.resize_with(at + 1, Fingerprinted::default);
                         }
-                        layers[at].insert(nx, (id, mv, reached));
+                        layers[at].insert(f, (nx, (id, mv, reached)));
                     }
                 }
             }
             g += 1;
         }
-        None
+        Searched::Nothing
     }
 
     /// The schedule that runs the operations as written: each operand is fetched with a copy or a move, and the

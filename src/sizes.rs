@@ -175,6 +175,26 @@ impl Num {
         (Num::of_bytes(&out), rest as u64)
     }
 
+    /// The quotient and the remainder by `by`, of any size, which is not zero: long division, bit by bit.
+    pub(crate) fn divided_by(&self, by: &Num) -> (Num, Num) {
+        if let Some(small) = by.to_u64() {
+            let (quotient, rest) = self.divided(small);
+            return (quotient, Num::of(rest));
+        }
+        let (mut quotient, mut rest) = (vec![0u8; self.0.len()], Num::default());
+        for bit in (0..self.bits()).rev() {
+            rest = rest.shl(1);
+            if self.0[(bit / 8) as usize] >> (bit % 8) & 1 == 1 {
+                rest = rest.add(&Num::of(1));
+            }
+            if rest >= *by {
+                rest = rest.minus(by);
+                quotient[(bit / 8) as usize] |= 1 << (bit % 8);
+            }
+        }
+        (Num::of_bytes(&quotient), rest)
+    }
+
     /// In decimal, or as `2^k` if it is that and long.
     pub(crate) fn show(&self) -> String {
         if let Some(n) = self.to_u64() {
