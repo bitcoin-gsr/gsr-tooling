@@ -61,10 +61,11 @@ Lines are operations as in a [program](stack-scheduling.md#programs): `results =
   among operands: `node = thash(adrs(level, pos), node)`. Functions are inlined, see only their values and the
   constants, and call only functions defined above them.
 - **Subs.** `sub name(values) -> results:` is written and called as a function is, and means the same: the
-  program the script is verified against is the one `fn` gives. The difference is how it is compiled: the body is
-  compiled once, with its operands on top of the stack in the order written and its results left on top in
-  order, and every call runs that code, which the scheduler places as one operation of the caller. Written out
-  at every call, the body becomes one macro of the compressed script. A sub may hold operations, calls of the
+  program the script is verified against is the one `fn` gives. The difference is how it is compiled: shared, the
+  body is compiled once, with its operands on top of the stack in the order written and its results left on top
+  in order, and every call runs that code, which the scheduler places as one operation of the caller; written out
+  at every call, the body becomes one macro of the compressed script. Placed, each call is compiled where it runs,
+  its operands left where they lie ([Subs](#subs)). A sub may hold operations, calls of the
   functions and subs above it, loops, branches, `raw` lines and hints. For now each result must be a value of
   its own that an operation of the body makes (not a value it takes, a constant or another result), and the
   body must read every value it takes.
@@ -225,13 +226,53 @@ what lives past the branch | the values the sides read | the condition
 
 ### Subs
 
-Each sub that the leaf runs is compiled once, in the order the subs are defined: its body is expanded on values
-of its own, as every call expands it, and compiled as the code between loops and branches is, from its
-operands to its results, with loops and branches laid out as anywhere else. A call is then, in the code of the
-caller, a [raw operation](stack-scheduling.md#raw-operations): the body's code on the call's operands, leaving
-its results, and taking off the altstack the hints of this call in the order the body reads them, through its
-own calls and the rounds of its loops. The scheduler places it like any other operation. The summary lists
-each sub with the bytes of its body and how often the script runs it (`subs`).
+The calls of a sub are compiled one of two ways, `--subs shared` or `--subs placed`; the default, `--subs auto`,
+takes shared for the fewest bytes, and for the fewest varops (`--cost varops`) chooses for each sub.
+
+**Shared.** Each shared sub that the leaf runs is compiled once, in the order the subs are defined: its body is
+expanded on values of its own, as every call expands it, and compiled as the code between loops and branches is,
+from its operands to its results, with loops and branches laid out as anywhere else. A call is then, in the code
+of the caller, a [raw operation](stack-scheduling.md#raw-operations): the body's code on the call's operands,
+leaving its results, and taking off the altstack the hints of this call in the order the body reads them,
+through its own calls and the rounds of its loops. The scheduler places it like any other operation, which
+brings its operands to the top first.
+
+**Placed.** Each call is a stretch of code of its own, as a loop or a branch is: its body, inlined, is compiled
+from the stacks as they are at the call to the stacks after it. The code before the call ends with what lay there
+and is still read in place and the new values that are still read above, in the order made; after the call, the
+operands that nothing reads later are gone from where they lay, the rest of the stack is where it was, and the
+results lie on top in the order declared. The body reads its operands where they lie, which on a deep stack saves
+the moves that bring them up, and its hints off the altstack itself. Calls of other subs in the body are compiled
+their own way. A body of one stretch of code without hints is searched at the first call only: every later call
+replays its schedule where its items lie, each copy or move of an item made of the item that corresponds to it at
+the depth it has there, a copy or move of several items kept where they lie as they did and else written as
+copies and moves of each. The replay is verified against the call's program, and where it fails or costs more
+than 5% over the first call, the call is searched too and the cheaper kept. Calls on stacks of one layout share
+their code, so that the compression makes their code one macro but for the depths; pieces that differ only in
+the names of their values are searched once. A body with loops, branches, raw code or hints is searched at every
+call.
+
+**Auto.** For the fewest varops, each sub in the order defined is tried both ways, the subs before it as decided
+and those after it shared, and the way whose copies and moves cost fewer varops over the whole run, every round
+and call counted, is kept; shared on a tie. That compiles the leaf twice for each sub. The summary lists each sub
+with how often the script runs it, the way it was compiled (`way`), and the bytes of its body or, placed, of its
+first call (`subs`); `varops` is what the copies, moves and pushes cost over the whole run, as the build prices
+them.
+
+A pairing step of 47 operations on 12 operands, called three times on a stack of 37 items, with `--cost varops`
+(varops counted by Bitcoin Core for the plain script):
+
+| Way | Plain bytes | Varops | Compressed | Build |
+|---|---|---|---|---|
+| shared | 2,751 | 1,239,882 | 354 | 25 s |
+| placed, without replay | 2,693 | 1,197,121 | 397 | 38 s |
+| placed, with replay | 2,691 | 1,197,267 | 346 | 18 s |
+| auto (takes placed) | 2,691 | 1,197,267 | 346 | 41 s |
+
+The calls in place take 42,600 fewer varops, and with the replay the code of the three calls differs only in
+the depths of its copies and moves, which the compression shares. A chain of `mulmod` (13 bytes, two hints)
+with `--cost varops`: shared 68 bytes and 83,923 varops, placed 97 bytes and 69,284; auto places `mulmod` and
+keeps `cube`, which calls it, shared. 300 placed calls of one layout build in 0.3 seconds, one in 0.03.
 
 The compression is the one of every script: the body is written out at every call in the plain script, and the
 compression makes it a macro. A body of 22 bytes called 20 times is 460 bytes before compression and 53 after

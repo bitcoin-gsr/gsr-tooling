@@ -11,8 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::check::{check, check_part, Report, Severity};
+use crate::greedy::tighten;
 use crate::opcodes::Opcode;
-use crate::schedule::{permutations, schedule_charged, Cost, Program};
+use crate::schedule::{permutations, replay, schedule_charged, schedule_charged_moves, Cost, Program};
 use crate::symbolic::assemble;
 
 const KEYWORDS: [&str; 11] = ["in", "out", "fn", "param", "const", "repeat", "for", "drop", "if", "else", "raw"];
@@ -56,6 +57,20 @@ pub struct Options {
     /// What the code of each piece is scheduled for ([`schedule_for`](crate::schedule_for)): the fewest bytes, or
     /// the fewest varops of its copies and moves. The layouts of loops are still chosen for the fewest bytes.
     pub cost: Cost,
+    /// How the calls of each `sub` are compiled.
+    pub subs: Subs,
+}
+
+/// How the calls of a `sub` are compiled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Subs {
+    /// The body compiled once, and each call its code run on the operands brought to the top of the stack.
+    Shared,
+    /// Each call compiled where it runs, from the stacks as they lie there: the operands stay where they are.
+    Placed,
+    /// Shared for the fewest bytes; for the fewest varops, each sub the way with fewer varops over the whole run.
+    #[default]
+    Auto,
 }
 
 /// A stretch of the script: straight code, the rounds of a loop, a branch, or raw instructions.
@@ -91,18 +106,23 @@ pub struct Built {
     /// The hints in the order the script reads them, the first on top of the altstack; for a leaf they are the
     /// last items of `witness`, the first read deepest, and the script begins with an `OP_TOALTSTACK` for each.
     pub hints: Vec<String>,
-    /// Each `sub` the script calls: its code is written out at every call.
+    /// Each `sub` the script calls, and how its calls were compiled.
     pub subs: Vec<Sub>,
+    /// The varops of the copies, moves and pushes the scheduler chose, over the whole run: every round of a loop
+    /// and every call of a sub counted, priced as [`schedule_for`](crate::schedule_for) prices them.
+    pub varops: u64,
 }
 
-/// A `sub` of a source, compiled once.
+/// A `sub` of a source, and how it was compiled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sub {
     pub name: String,
-    /// The bytes of its body.
+    /// The bytes of its body, compiled once; for a placed sub, of its first call.
     pub bytes: usize,
     /// How often the script runs it.
     pub calls: usize,
+    /// Whether its calls were compiled where they run ([`Subs::Placed`]); else its body once, run at every call.
+    pub placed: bool,
 }
 
 fn is_name(s: &str) -> bool {
@@ -1022,7 +1042,19 @@ struct Expander<'a> {
     cost: Cost,
     /// The hints declared, every value of each.
     hints: HashSet<String>,
+    /// The subs whose calls are compiled where they run.
+    placed: HashSet<usize>,
+    /// For each sub compiled once, the varops of the copies and moves of its body each time it runs.
+    call_varops: HashMap<usize, u64>,
+    /// For each placed sub, the bytes of the code of its first call in the script.
+    placed_bytes: Arc<Mutex<HashMap<usize, usize>>>,
+    /// For each placed sub and beam widths, the program and schedule of its first call, and what it costs: later
+    /// calls replay it.
+    replays: Arc<Mutex<Replays>>,
 }
+
+/// The program and schedule of the first call of each placed sub, by sub and beam widths, and its cost.
+type Replays = HashMap<(usize, Vec<usize>), (Arc<Program>, Vec<crate::schedule::Move>, u64)>;
 
 impl Expander<'_> {
     /// Notes the sizes `sizes` declares for the values that `env` has under their names.
@@ -1527,9 +1559,16 @@ impl Expander<'_> {
     /// The code of a piece, the varops of its copies and moves, and the hints in the order it reads them.
     fn code(&self, before: &Layout, after: &Layout, ops: &[&Op], beams: &[usize]) -> Result<Piece, String> {
         let Some(text) = self.piece(before, after, ops) else { return Ok((Vec::new(), 0, Vec::new())) };
+        // pieces that differ only in the names of their values are scheduled once
+        let (text, names) = renamed(&text);
+        let named = |(script, varops, hints): Piece| {
+            let hints =
+                hints.iter().map(|h| names[h.trim_start_matches('v').parse::<usize>().expect("a name")].clone());
+            (script, varops, hints.collect())
+        };
         let key = (text, beams.to_vec());
         if let Some(code) = self.scheduled.lock().expect("no thread panicked").get(&key) {
-            return Ok(code.clone());
+            return Ok(named(code.clone()));
         }
         // for varops, code that the compression makes the body of a macro pays 300 more for each instruction: the
         // rounds of loops, and most of the rest
@@ -1537,7 +1576,7 @@ impl Expander<'_> {
         let (found, varops) = schedule_charged(&Program::parse(&key.0)?, beams, self.cost, substituted)?;
         let code = (found.script, varops, found.hints);
         self.scheduled.lock().expect("no thread panicked").insert(key, code.clone());
-        Ok(code)
+        Ok(named(code))
     }
 
     /// The size a round or side counts in the script: its own, or that of a reference if the script has the
@@ -1593,7 +1632,10 @@ impl Expander<'_> {
                     pending.push(op);
                     continue;
                 }
+                Item::Call(c) if self.placed.contains(&c.sub) => self.placed_call(c, &at, &pending, &later[i]),
                 Item::Call(c) => {
+                    // the body runs at every call
+                    varops += self.call_varops.get(&c.sub).copied().unwrap_or(0);
                     pending.push(&c.op);
                     continue;
                 }
@@ -1611,7 +1653,7 @@ impl Expander<'_> {
                 .filter(|x| !matches!(x, Item::Hint(..)))
                 .map(|x| match x {
                     Item::Op(op) if !op.raw => Some(op),
-                    Item::Call(c) => Some(&c.op),
+                    Item::Call(c) if !self.placed.contains(&c.sub) => Some(&c.op),
                     _ => None,
                 })
                 .collect();
@@ -1733,6 +1775,9 @@ impl Expander<'_> {
                 }
                 _ => hints.extend(made.hints.iter().cloned()),
             }
+            if let (Item::Call(c), true) = (item, settled) {
+                self.placed_bytes.lock().expect("no thread panicked").entry(c.sub).or_insert(made.script.len());
+            }
             let (round, counted) = (made.script, made.once.min(self.counted(&compared)));
             varops += before_varops + made.varops * *rounds as u64;
             if settled {
@@ -1833,6 +1878,136 @@ impl Expander<'_> {
                 Ok(Made { script: code.clone(), once: code.len(), varops: 0, hints: Vec::new() })
             }),
         })
+    }
+
+    /// The stacks around a call of a placed sub, which is compiled where it runs: before it, what lay there and is
+    /// still read stays in place and the values the code before it made that are still read lie above, in the
+    /// order made; after it, the operands that nothing reads later are gone from where they lay, and the results
+    /// lie on top in the order declared.
+    fn placed_call<'a>(&'a self, c: &'a SubCall, at: &Layout, pending: &[&Op], later: &HashSet<&String>) -> Join<'a> {
+        let live = |v: &String| later.contains(v) || c.op.operands.contains(v);
+        let mut made: Vec<String> = Vec::new();
+        for v in pending.iter().flat_map(|o| &o.results) {
+            if live(v) && !self.values.contains_key(v) && !made.contains(v) {
+                made.push(v.clone());
+            }
+        }
+        let stack: Vec<String> = at.0.iter().filter(|v| live(v)).cloned().chain(made).collect();
+        let alt: Vec<String> = at.1.iter().filter(|v| live(v)).cloned().collect();
+        let gone = |v: &&String| c.op.operands.contains(v) && !later.contains(v);
+        let after_stack = stack.iter().filter(|v| !gone(v)).chain(&c.op.results).cloned().collect();
+        let after_alt = alt.iter().filter(|v| !gone(v)).cloned().collect();
+        let (before, after): (Layout, Layout) = ((stack, alt), (after_stack, after_alt));
+        let around = (before.clone(), after.clone());
+        // a body of one stretch of code, without hints, may replay the schedule of an earlier call
+        let simple = c.items.iter().all(|item| match item {
+            Item::Op(op) => !op.raw,
+            Item::Call(inner) => !self.placed.contains(&inner.sub),
+            _ => false,
+        });
+        Join {
+            what: "call",
+            line: c.op.line,
+            rounds: 1,
+            pushes: Vec::new(),
+            first: numbered(1),
+            every: None,
+            near: Box::new(|_| Vec::new()),
+            layout: Box::new(move |_| around.clone()),
+            body: Box::new(move |_, beams, settled| {
+                let replayed = match simple {
+                    true => self.replayed(c, &before, &after, beams, settled)?,
+                    false => None,
+                };
+                match replayed {
+                    Some((made, true)) => Ok(made),
+                    // a replay that costs more than the first call is kept if the search does not do better
+                    Some((made, false)) => {
+                        let searched = self.compile(&c.items, before.clone(), &after, beams, settled, None)?;
+                        let cost = |m: &Made| match self.cost {
+                            Cost::Bytes => m.script.len() as u64,
+                            Cost::Varops => m.varops,
+                        };
+                        Ok(if cost(&searched) < cost(&made) { searched } else { made })
+                    }
+                    None => self.compile(&c.items, before.clone(), &after, beams, settled, None),
+                }
+            }),
+        }
+    }
+
+    /// The code of a placed call whose body is one stretch of code without hints, `before` and `after` its
+    /// stacks: the schedule of the first call of its sub in the script replayed where its items lie here, if that
+    /// computes the call, with whether it costs at most 5% more than the first; the first call is searched, and
+    /// its schedule kept. `None` where the call is to be compiled as code is.
+    fn replayed(
+        &self,
+        c: &SubCall,
+        before: &Layout,
+        after: &Layout,
+        beams: &[usize],
+        settled: bool,
+    ) -> Result<Option<(Made, bool)>, String> {
+        let ops: Vec<&Op> = c
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Op(op) => Some(op),
+                Item::Call(inner) => Some(&inner.op),
+                _ => None,
+            })
+            .collect();
+        // the bodies of the shared calls in it run at every call
+        let bodies: u64 = c
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Call(inner) => self.call_varops.get(&inner.sub).copied(),
+                _ => None,
+            })
+            .sum();
+        let Some(text) = self.piece(before, after, &ops) else { return Ok(None) };
+        let program = Program::parse(&text)?;
+        if program.unplaced() {
+            return Ok(None);
+        }
+        let substituted = if self.cost == Cost::Varops { SUBSTITUTED } else { 0 };
+        let key = (c.sub, beams.to_vec());
+        let first = self.replays.lock().expect("no thread panicked").get(&key).cloned();
+        let Some((first, moves, cost)) = first else {
+            // the first call is searched where it is part of the script, and its schedule kept
+            if !settled {
+                return Ok(None);
+            }
+            let (found, _, moves) = schedule_charged_moves(&program, beams, self.cost, substituted)?;
+            // in the form the replays take: runs of moves that one opcode does are that opcode
+            let moves = tighten(moves);
+            let wide = program.wide()?;
+            let (script, charged) = (wide.code(&moves), wide.varops(&moves, substituted));
+            program.verify(&script).map_err(|e| format!("internal error, the schedule is wrong: {e}"))?;
+            let cost = match self.cost {
+                Cost::Bytes => script.len() as u64,
+                Cost::Varops => charged,
+            };
+            self.replays.lock().expect("no thread panicked").insert(key, (Arc::new(program), moves, cost));
+            let once = script.len();
+            return Ok(Some((Made { script, once, varops: charged + bodies, hints: found.hints }, true)));
+        };
+        let Some(moves) = replay(&first, &moves, &program) else { return Ok(None) };
+        let moves = tighten(moves);
+        let wide = program.wide()?;
+        let script = wide.code(&moves);
+        if program.verify(&script).is_err() {
+            return Ok(None);
+        }
+        let charged = wide.varops(&moves, substituted);
+        let own = match self.cost {
+            Cost::Bytes => script.len() as u64,
+            Cost::Varops => charged,
+        };
+        let once = script.len();
+        let made = Made { script, once, varops: charged + bodies, hints: Vec::new() };
+        Ok(Some((made, own * 100 <= cost * 105)))
     }
 
     /// The ways to lay out the stacks around a loop. One round is scheduled and repeated: the array lies below
@@ -2194,6 +2369,10 @@ fn expand<'a>(
         declared: Vec::new(),
         cost: options.cost,
         hints: HashSet::new(),
+        placed: HashSet::new(),
+        call_varops: HashMap::new(),
+        placed_bytes: Arc::default(),
+        replays: Arc::default(),
     };
     // the constants and parameters
     for (n, _) in &options.params {
@@ -2361,12 +2540,17 @@ fn source_name(value: &str) -> &str {
 /// Checks that each hint of `items` is read in one stretch of the code that declares it, between the same loops,
 /// branches and raw instructions: it comes off the altstack there, and is not carried to another stretch. A
 /// call reads the hints of its body where it runs. `outputs` are read at the end.
-fn check_hints(items: &[Item], hints: &HashSet<String>, outputs: &[String]) -> Result<(), String> {
+fn check_hints(
+    items: &[Item],
+    hints: &HashSet<String>,
+    outputs: &[String],
+    placed: &HashSet<usize>,
+) -> Result<(), String> {
     let mut here: HashSet<&String> = HashSet::new();
     for item in items {
         match item {
             Item::Hint(names, ..) => here.extend(names),
-            Item::Call(c) => here.extend(declared_hints(&c.items)),
+            Item::Call(c) if !placed.contains(&c.sub) => here.extend(declared_hints(&c.items)),
             _ => {}
         }
     }
@@ -2397,6 +2581,11 @@ fn check_hints(items: &[Item], hints: &HashSet<String>, outputs: &[String]) -> R
                     read(h, op.line, op.via, stretch)?;
                 }
             }
+            // a placed call is a stretch of its own, which reads the hints its body declares
+            Item::Call(c) if placed.contains(&c.sub) => {
+                check_hints(&c.items, hints, &[], placed)?;
+                stretch += 1;
+            }
             Item::Call(c) => {
                 for h in c.op.operands.iter().filter(is_hint).chain(declared_hints(&c.items)) {
                     read(h, c.op.line, c.op.via, stretch)?;
@@ -2415,7 +2604,7 @@ fn check_hints(items: &[Item], hints: &HashSet<String>, outputs: &[String]) -> R
                 stretch += 1;
             }
             Item::Loop(l) => {
-                l.rounds.iter().try_for_each(|r| check_hints(r, hints, &[]))?;
+                l.rounds.iter().try_for_each(|r| check_hints(r, hints, &[], placed))?;
                 stretch += 1;
             }
             Item::If(b) => {
@@ -2423,8 +2612,8 @@ fn check_hints(items: &[Item], hints: &HashSet<String>, outputs: &[String]) -> R
                     let why = "name a value an operation makes of it";
                     return Err(located(b.line, b.via, format!("a hint is the condition of a branch: {why}")));
                 }
-                check_hints(&b.then, hints, &[])?;
-                check_hints(&b.other, hints, &[])?;
+                check_hints(&b.then, hints, &[], placed)?;
+                check_hints(&b.other, hints, &[], placed)?;
                 stretch += 1;
             }
         }
@@ -2477,6 +2666,84 @@ impl<'a> Expander<'a> {
         unmerge(&mut items, &(results.clone(), Vec::new()), &x.dropped);
         Ok((x, items, params, results))
     }
+}
+
+/// The program `text` of a piece with its values renamed `v0`, `v1`, … in the order they first appear, and the
+/// names they had: the names of a program's values do not change its schedule.
+fn renamed(text: &str) -> (String, Vec<String>) {
+    let mut names: Vec<String> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut rename = |word: &str| -> String {
+        if word == "|" || word == "=" {
+            return word.to_string();
+        }
+        let k = *index.entry(word.to_string()).or_insert_with(|| {
+            names.push(word.to_string());
+            names.len() - 1
+        });
+        format!("v{k}")
+    };
+    let mut out = String::new();
+    for line in text.lines() {
+        let (head, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let words = |part: &str, rename: &mut dyn FnMut(&str) -> String| {
+            part.split_whitespace().map(rename).collect::<Vec<_>>().join(" ")
+        };
+        match head {
+            "in" | "out" | "hint" | "drop" => out += &format!("{head} {}\n", words(rest, &mut rename)),
+            _ => {
+                // `[raw] results = operands [| hints] : instructions`: the instructions name no value
+                let (left, code) = match line.split_once(" : ") {
+                    Some((left, code)) => (left, Some(code)),
+                    None => (line, None),
+                };
+                let (raw, left) = match left.strip_prefix("raw ") {
+                    Some(left) => ("raw ", left),
+                    None => ("", left),
+                };
+                out += &format!("{raw}{}", words(left, &mut rename));
+                if let Some(code) = code {
+                    out += &format!(" : {code}");
+                }
+                out += "\n";
+            }
+        }
+    }
+    (out, names)
+}
+
+/// The subs of `order` that are not `placed`, each compiled once in that order: an expander that compiles the
+/// calls of the placed ones where they run and counts the varops of the others' bodies at every call, the code
+/// and hint order of each compiled sub, and the bytes of its body.
+#[allow(clippy::type_complexity)]
+fn compile_subs<'a>(
+    x: &Expander<'a>,
+    source: &Source,
+    order: &[usize],
+    placed: &HashSet<usize>,
+    beams: &[usize],
+) -> Result<(Expander<'a>, HashMap<usize, Compiled>, HashMap<usize, usize>), String> {
+    let mut x = x.clone();
+    x.placed = placed.clone();
+    let (mut compiled, mut bytes) = (HashMap::new(), HashMap::new());
+    for &index in order.iter().filter(|i| !placed.contains(i)) {
+        let f = &source.functions[index];
+        let (cx, mut body, params, results) = x.canonical(index)?;
+        fill(&mut body, &compiled);
+        let fail = |e: String| located(f.line, None, format!("sub {}: {e}", f.name));
+        check_hints(&body, &cx.hints, &[], placed).map_err(fail)?;
+        let made = cx.compile(&body, (params, Vec::new()), &(results, Vec::new()), beams, true, None).map_err(fail)?;
+        let declared = declared_hints(&body);
+        let at = |h: &String| declared.iter().position(|d| *d == h);
+        let order = made.hints.iter().map(at).collect::<Option<Vec<usize>>>();
+        let order = order
+            .filter(|o| o.len() == declared.len())
+            .ok_or(fail("internal error, the body reads other hints than it declares".into()))?;
+        bytes.insert(index, made.script.len());
+        x.call_varops.insert(index, made.varops);
+        compiled.insert(index, Compiled { code: made.script, order });
+    }
+    Ok((x, compiled, bytes))
 }
 
 /// A source expanded to one program, before any code is scheduled.
@@ -2612,32 +2879,53 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
             return Err("a source with hints keeps the altstack items of `in` where they are, below the hints".into());
         }
     }
-    // each sub that runs, compiled once in the order defined, and every call of it given its code
+    // each sub that runs, in the order defined: compiled once and every call of it given its code, or each call
+    // compiled where it runs
     let mut runs = HashMap::new();
     calls(&items, &mut runs);
-    let (mut compiled, mut subs) = (HashMap::new(), Vec::new());
-    for (index, f) in source.functions.iter().enumerate().filter(|(i, _)| runs.contains_key(i)) {
-        let (cx, mut body, params, results) = x.canonical(index)?;
-        fill(&mut body, &compiled);
-        let fail = |e: String| located(f.line, None, format!("sub {}: {e}", f.name));
-        check_hints(&body, &cx.hints, &[]).map_err(fail)?;
-        let made = cx.compile(&body, (params, Vec::new()), &(results, Vec::new()), beams, true, None).map_err(fail)?;
-        let declared = declared_hints(&body);
-        let at = |h: &String| declared.iter().position(|d| *d == h);
-        let order = made.hints.iter().map(at).collect::<Option<Vec<usize>>>();
-        let order = order
-            .filter(|o| o.len() == declared.len())
-            .ok_or(fail("internal error, the body reads other hints than it declares".into()))?;
-        subs.push(Sub { name: f.name.clone(), bytes: made.script.len(), calls: runs[&index] });
-        compiled.insert(index, Compiled { code: made.script, order });
+    let order: Vec<usize> = (0..source.functions.len()).filter(|i| runs.contains_key(i)).collect();
+    let mut placed: HashSet<usize> = match (options.subs, options.cost) {
+        (Subs::Placed, _) => order.iter().copied().collect(),
+        _ => HashSet::new(),
+    };
+    if options.subs == Subs::Auto && options.cost == Cost::Varops && !order.is_empty() {
+        // each sub the way with fewer varops over the whole run, the subs before it as decided and those after it
+        // shared; shared on a tie
+        let mut total = |placed: &HashSet<usize>| -> Result<u64, String> {
+            let (sx, compiled, _) = compile_subs(&x, &source, &order, placed, beams)?;
+            fill(&mut items, &compiled);
+            check_hints(&items, &sx.hints, &output.0.iter().chain(&output.1).cloned().collect::<Vec<_>>(), placed)?;
+            Ok(sx.compile(&items, input.clone(), &output, beams, true, Some(&mut Vec::new()))?.varops)
+        };
+        let mut shared = total(&placed)?;
+        for &index in &order {
+            let mut trial = placed.clone();
+            trial.insert(index);
+            if let Ok(varops) = total(&trial) {
+                if varops < shared {
+                    (placed, shared) = (trial, varops);
+                }
+            }
+        }
     }
+    let (x, compiled, bodies) = compile_subs(&x, &source, &order, &placed, beams)?;
     fill(&mut items, &compiled);
-    check_hints(&items, &x.hints, &output.0.iter().chain(&output.1).cloned().collect::<Vec<_>>())?;
+    check_hints(&items, &x.hints, &output.0.iter().chain(&output.1).cloned().collect::<Vec<_>>(), &placed)?;
     // the script, and what it is checked against
     let mut blocks = Vec::new();
     let (stack, alt_inputs, outputs) = (input.0.clone(), input.1.len(), output.0.len());
     let made = x.compile(&items, input, &output, beams, true, Some(&mut blocks))?;
-    let hints = made.hints;
+    let first = x.placed_bytes.lock().expect("no thread panicked").clone();
+    let subs: Vec<Sub> = order
+        .iter()
+        .map(|&index| Sub {
+            name: source.functions[index].name.clone(),
+            bytes: bodies.get(&index).or(first.get(&index)).copied().unwrap_or(0),
+            calls: runs[&index],
+            placed: placed.contains(&index),
+        })
+        .collect();
+    let (hints, varops) = (made.hints, made.varops);
     if hints.len() != x.hints.len() {
         return Err("internal error, the script does not read every hint once".into());
     }
@@ -2690,5 +2978,5 @@ pub fn build(source: &str, options: &Options) -> Result<Built, String> {
     };
     let given = expanded.given().iter().map(named).collect();
     let operations = expanded.operations();
-    Ok(Built { script, plain, program, operations, witness, witness_sizes, given, blocks, report, hints, subs })
+    Ok(Built { script, plain, program, operations, witness, witness_sizes, given, blocks, report, hints, subs, varops })
 }

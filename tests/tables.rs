@@ -216,7 +216,14 @@ fn table_is_a_keyword_only_where_it_declares_one() {
 #[test]
 fn build_refuses_tables() {
     let source = "in a b i\nout x\ntable T = a b\nx = T i : 1 AND PICK\n";
-    let options = Options { params: Vec::new(), beams: vec![20], piece: true, spend: None, cost: Default::default() };
+    let options = Options {
+        params: Vec::new(),
+        beams: vec![20],
+        piece: true,
+        spend: None,
+        cost: Default::default(),
+        subs: Default::default(),
+    };
     let error = build(source, &options).err().unwrap();
     assert!(error.contains("`gsr build` does not take tables yet"), "{error}");
 }

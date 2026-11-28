@@ -1440,7 +1440,7 @@ fn wanted(outputs: u32, consumes: u32, keeps: u32) -> u32 {
 /// `2DUP`, `2 PICK 2 PICK 2 PICK` is `3DUP`, `3 PICK 3 PICK` is `2OVER`, `SWAP OVER` is `TUCK`, `3 ROLL 3 ROLL` is
 /// `2SWAP`, `5 ROLL 5 ROLL` is `2ROT`, `SWAP DROP` is `NIP`, `DROP DROP` is `2DROP`. Each is shorter and costs
 /// fewer varops than what it replaces, on any stack.
-fn tighten(moves: Vec<Move>) -> Vec<Move> {
+pub(crate) fn tighten(moves: Vec<Move>) -> Vec<Move> {
     use Move::{Op, Pick, Roll};
     let mut out: Vec<Move> = Vec::with_capacity(moves.len());
     for mv in moves {

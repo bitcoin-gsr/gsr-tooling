@@ -142,7 +142,8 @@ Gadgets (hashes, Merkle paths, signature schemes) do not belong here. The langua
     each call a raw operation of the caller that takes its own hints, and the script verified against the
     program with the sub inlined (5,000 calls of a 13-byte body that reads two hints: 172 bytes, 5 seconds).
     Open there: hints in branches; a hint carried from one stretch of code to another; compile-time parameters
-    of a sub; values parked on the altstack around a loop where hints are read later. Every user cut their script at each branch and joined the pieces with raw
+    of a sub; values parked on the altstack around a loop where hints are read later; for placed calls, the
+    replay of bodies with loops, branches, raw code or hints, and a hint the caller passes to one. Every user cut their script at each branch and joined the pieces with raw
     opcodes, where nothing checks that one piece ends as the next begins. Then long straight code cut into pieces by
     the tool (37 operations as one piece: 170 bytes, in three pieces cut by hand: 163), and work moved across a
     branch. Where a branch cannot be compiled, a block with a declared effect is enough (`accept sample -> | 0..1`
@@ -407,8 +408,9 @@ changes).
 - Hints: values from the witness whose place on the altstack the scheduler chooses (`hint` lines,
   `ProgramBuilder::hint`, `Scheduled::hints`, `Program::with_hints`, `gsr schedule --hints`;
   `docs/stack-scheduling.md#hints`); in `gsr build` too (`docs/build.md#hints`).
-- `sub` in `gsr build`: functions compiled once and called as raw operations, also with hints
-  (`docs/build.md#subs`).
+- `sub` in `gsr build`: functions compiled once and called as raw operations, also with hints; or each call
+  compiled where its operands lie, later calls replaying the first call's schedule, and for `--cost varops` the
+  way with fewer varops chosen for each sub (`--subs`, `docs/build.md#subs`).
 - `ProgramBuilder`: a straight-line program recorded from Rust, the same as its text (`to_text`)
   (`docs/stack-scheduling.md#from-rust`).
 - Raw operations in scheduled programs (`raw` lines, `ProgramBuilder::apply_raw`, `apply_raw_reading`,

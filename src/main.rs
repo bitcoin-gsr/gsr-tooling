@@ -9,10 +9,27 @@ use clap::{Parser, Subcommand, ValueEnum};
 use gsr::{
     anchor, anchor_auto, attribute, build, check_part, compress_for, disasm, expand_source, info, lower_bounds,
     near_duplicates, schedule_for, schedule_greedy, unroll, Attribution, Cost, LabelledRange, NearDuplicate, Options,
-    Program, Report, Severity, Spend, Start, DEFAULT_BEAMS,
+    Program, Report, Severity, Spend, Start, Subs, DEFAULT_BEAMS,
 };
 
 /// `--cost`.
+#[derive(Clone, Copy, ValueEnum)]
+enum SubsArg {
+    Shared,
+    Placed,
+    Auto,
+}
+
+impl From<SubsArg> for Subs {
+    fn from(s: SubsArg) -> Subs {
+        match s {
+            SubsArg::Shared => Subs::Shared,
+            SubsArg::Placed => Subs::Placed,
+            SubsArg::Auto => Subs::Auto,
+        }
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum CostArg {
     Bytes,
@@ -232,6 +249,11 @@ enum Command {
         /// (bytes break ties), priced by BIP 440 with the sizes of the values, for a spend its varops limit
         #[arg(long, value_enum, default_value_t = CostArg::Bytes)]
         cost: CostArg,
+        /// How the calls of each sub are compiled: its body once, run on the operands brought to the top
+        /// (shared); each call where it runs, its operands left where they lie (placed); or for each sub the way
+        /// with fewer varops with --cost varops, and shared with --cost bytes (auto)
+        #[arg(long, value_enum, default_value_t = SubsArg::Auto)]
+        subs: SubsArg,
     },
     /// Write the script of instructions given as text: the inverse of `schedule --asm`
     ///
@@ -635,7 +657,21 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             fields.push(("seconds", format!("{:.1}", t0.elapsed().as_secs_f64())));
             eprintln!("{}", json(&fields));
         }
-        Command::Build { input, output, param, piece, plain, program, trace, sizes, varops, weight, beam, cost } => {
+        Command::Build {
+            input,
+            output,
+            param,
+            piece,
+            plain,
+            program,
+            trace,
+            sizes,
+            varops,
+            weight,
+            beam,
+            cost,
+            subs,
+        } => {
             let pair = |p: &String| {
                 let (name, value) = p.split_once('=').ok_or(format!("--param {p}: expected NAME=VALUE"))?;
                 Ok((name.trim().to_string(), value.trim().to_string()))
@@ -643,7 +679,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let params = param.iter().map(pair).collect::<Result<Vec<_>, String>>()?;
             let t0 = Instant::now();
             let spend = varops.map(|varops| Spend { varops, weight });
-            let options = Options { params, beams: beam, piece, spend, cost: cost.into() };
+            let options = Options { params, beams: beam, piece, spend, cost: cost.into(), subs: subs.into() };
             if program || sizes {
                 // what the script would be verified against: no script is searched for
                 let expanded = expand_source(&read_text(&input)?, &options)?;
@@ -667,7 +703,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             };
             let list = |items: Vec<String>| format!("[{}]", items.join(", "));
             let sub = |s: &gsr::Sub| {
-                json(&[("name", json_str(&s.name)), ("bytes", s.bytes.to_string()), ("calls", s.calls.to_string())])
+                let way = json_str(if s.placed { "placed" } else { "shared" });
+                json(&[
+                    ("name", json_str(&s.name)),
+                    ("bytes", s.bytes.to_string()),
+                    ("calls", s.calls.to_string()),
+                    ("way", way),
+                ])
             };
             let mut fields = vec![
                 ("bytes", built.script.len().to_string()),
@@ -675,6 +717,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 ("unrolling_charge", charge.to_string()),
                 ("weight", spend.map_or("null".to_string(), |s| s.weight_of(built.script.len(), charge).to_string())),
                 ("operations", built.operations.to_string()),
+                ("varops", built.varops.to_string()),
                 ("witness", list(built.witness.iter().map(|w| json_str(w)).collect())),
                 ("witness_sizes", list(built.witness_sizes.iter().map(|w| json_str(w)).collect())),
                 ("given", list(built.given.iter().map(|w| json_str(w)).collect())),

@@ -1639,6 +1639,22 @@ pub(crate) fn schedule_charged(
     schedule_charged_within(program, beams, cost, substituted, None)
 }
 
+/// [`schedule_charged`] with the moves of the result, by the operations of [`Program::wide`].
+pub(crate) fn schedule_charged_moves(
+    program: &Program,
+    beams: &[usize],
+    cost: Cost,
+    substituted: u64,
+) -> Result<(Scheduled, u64, Vec<Move>), String> {
+    if let Some(why) = &program.unschedulable {
+        return Err(why.clone());
+    }
+    match program.unplaced() {
+        true => crate::hints::schedule_hinted(program, beams, cost, substituted, false, None),
+        false => schedule_moves(program, beams, cost, substituted, None),
+    }
+}
+
 fn schedule_charged_within(
     program: &Program,
     beams: &[usize],
@@ -1654,6 +1670,248 @@ fn schedule_charged_within(
         false => schedule_moves(program, beams, cost, substituted, max),
     };
     found.map(|(found, charged, _)| (found, charged))
+}
+
+/// The moves `moves` of `first` replayed on `second`, a program with the same operations on other stacks: each
+/// copy or move of an item is made of the item that corresponds to it, at the depth it has there, and a copy or
+/// move of several items is kept where they lie as they did and else written as copies and moves of each. Items
+/// of `second` that no operation reads and that correspond to none stay where they are. `None` where the programs
+/// do not correspond, have hints or tables, or an item cannot be followed; the result is not checked here.
+pub(crate) fn replay(first: &Program, moves: &[Move], second: &Program) -> Option<Vec<Move>> {
+    let (a, b) = (first.wide().ok()?, second.wide().ok()?);
+    let plain = |w: &Wide| w.hints.is_empty() && w.tables.is_empty() && w.readings.is_empty();
+    if a.lines.len() != b.lines.len() || !plain(a) || !plain(b) {
+        return None;
+    }
+    // the values that correspond, by the operations that read and make them
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    for (x, y) in a.lines.iter().zip(&b.lines) {
+        let same = x.code == y.code
+            && x.operands.len() == y.operands.len()
+            && x.results.len() == y.results.len()
+            && x.repeatable == y.repeatable
+            && x.kind == y.kind;
+        if !same {
+            return None;
+        }
+        for (&u, &v) in x.operands.iter().chain(&x.results).zip(y.operands.iter().chain(&y.results)) {
+            if *map.entry(u).or_insert(v) != v {
+                return None;
+            }
+        }
+    }
+    let mut r = Replay::default();
+    r.s1 = r.tokens(a.input.0.len());
+    r.a1 = r.tokens(a.input.1.len());
+    r.s2 = r.tokens(b.input.0.len());
+    r.a2 = r.tokens(b.input.1.len());
+    // each item of `first` whose value corresponds, with an item of that value in `second`
+    for (items1, toks1, items2, toks2) in
+        [(&a.input.0, r.s1.clone(), &b.input.0, r.s2.clone()), (&a.input.1, r.a1.clone(), &b.input.1, r.a2.clone())]
+    {
+        let mut taken = vec![false; items2.len()];
+        for (k, u) in items1.iter().enumerate() {
+            let Some(&v) = map.get(u) else { continue };
+            let at = (0..items2.len()).find(|&j| !taken[j] && items2[j] == v)?;
+            taken[at] = true;
+            r.twin.insert(toks1[k], toks2[at]);
+        }
+    }
+    for &mv in moves {
+        r.step(mv, a)?;
+    }
+    Some(r.out)
+}
+
+/// The two stacks of [`replay`] as tokens, the items of the first with the items of the second that correspond to
+/// them, and the moves made on the second.
+#[derive(Default)]
+struct Replay {
+    s1: Vec<usize>,
+    a1: Vec<usize>,
+    s2: Vec<usize>,
+    a2: Vec<usize>,
+    twin: HashMap<usize, usize>,
+    next: usize,
+    out: Vec<Move>,
+}
+
+impl Replay {
+    fn tokens(&mut self, n: usize) -> Vec<usize> {
+        (0..n).map(|_| self.fresh()).collect()
+    }
+
+    fn fresh(&mut self) -> usize {
+        self.next += 1;
+        self.next - 1
+    }
+
+    /// `mv` on a stack of tokens, each copy a new token: the copies, each with what it copies.
+    fn apply(&mut self, second: bool, mv: Move) -> Vec<(usize, usize)> {
+        let (before, mut stack, mut alt) = match second {
+            false => (self.s1.len(), std::mem::take(&mut self.s1), std::mem::take(&mut self.a1)),
+            true => (self.s2.len(), std::mem::take(&mut self.s2), std::mem::take(&mut self.a2)),
+        };
+        shuffle_items(&mut stack, &mut alt, mv);
+        let mut copies = Vec::new();
+        let copied = match mv {
+            Move::Pick(_) | Move::Op(OP_DUP | OP_OVER | OP_TUCK) => 1,
+            Move::Op(OP_2DUP | OP_2OVER) => 2,
+            Move::Op(OP_3DUP) => 3,
+            _ => 0,
+        };
+        // the copies lie on top, but for OP_TUCK under the top two
+        let at: Vec<usize> = match mv {
+            Move::Op(OP_TUCK) => vec![before - 2],
+            _ => (stack.len() - copied..stack.len()).collect(),
+        };
+        for k in at.into_iter().take(copied) {
+            let token = self.fresh();
+            copies.push((token, stack[k]));
+            stack[k] = token;
+        }
+        match second {
+            false => (self.s1, self.a1) = (stack, alt),
+            true => (self.s2, self.a2) = (stack, alt),
+        }
+        copies
+    }
+
+    /// Makes `mv` on the second stack.
+    fn make(&mut self, mv: Move) -> Vec<(usize, usize)> {
+        self.out.push(mv);
+        self.apply(true, mv)
+    }
+
+    /// The depth of token `t` on the second stack.
+    fn depth(&self, t: usize) -> Option<usize> {
+        Some(self.s2.len() - 1 - self.s2.iter().rposition(|x| *x == t)?)
+    }
+
+    /// Brings the tokens `list` of the second stack to its top, the first lowest.
+    fn raise(&mut self, list: &[usize]) -> Option<()> {
+        if self.s2.len() >= list.len() && self.s2[self.s2.len() - list.len()..] == *list {
+            return Some(());
+        }
+        for &t in list {
+            match self.depth(t)? {
+                0 => {}
+                1 => drop(self.make(Move::Op(OP_SWAP))),
+                2 => drop(self.make(Move::Op(OP_ROT))),
+                d => drop(self.make(Move::Roll(d as u32))),
+            }
+        }
+        Some(())
+    }
+
+    /// Copies token `t` of the second stack to its top: the new token.
+    fn copy(&mut self, t: usize) -> Option<usize> {
+        let mv = match self.depth(t)? {
+            0 => Move::Op(OP_DUP),
+            1 => Move::Op(OP_OVER),
+            d => Move::Pick(d as u32),
+        };
+        Some(self.make(mv)[0].0)
+    }
+
+    /// The move `mv` of the first program, made on both.
+    fn step(&mut self, mv: Move, a: &Wide) -> Option<()> {
+        match mv {
+            Move::Line(i) => {
+                let line = &a.lines[i as usize];
+                let k = line.operands.len();
+                let top = self.s1.get(self.s1.len().checked_sub(k)?..)?.to_vec();
+                let twins: Vec<usize> = top.iter().map(|t| self.twin.get(t).copied()).collect::<Option<_>>()?;
+                self.raise(&twins)?;
+                self.out.push(mv);
+                self.s1.truncate(self.s1.len() - k);
+                self.s2.truncate(self.s2.len() - k);
+                for _ in 0..line.results.len() {
+                    let (t1, t2) = (self.fresh(), self.fresh());
+                    self.s1.push(t1);
+                    self.s2.push(t2);
+                    self.twin.insert(t1, t2);
+                }
+            }
+            // an item that nothing reads, parked on the altstack, stays where it lies
+            Move::Op(OP_FROMALTSTACK) => {
+                let t1 = *self.a1.last()?;
+                if let Some(&t2) = self.twin.get(&t1) {
+                    if self.a2.last() != Some(&t2) {
+                        return None;
+                    }
+                    self.make(mv);
+                }
+                self.apply(false, mv);
+            }
+            Move::Op(OP_TOALTSTACK) => {
+                if let Some(&t) = self.twin.get(self.s1.last()?) {
+                    self.raise(&[t])?;
+                    self.make(mv);
+                }
+                self.apply(false, mv);
+            }
+            Move::Pick(d) => {
+                let src = *self.s1.get(self.s1.len().checked_sub(d as usize + 1)?)?;
+                let t = *self.twin.get(&src)?;
+                let new2 = self.copy(t)?;
+                let new1 = self.apply(false, mv)[0].0;
+                self.twin.insert(new1, new2);
+            }
+            Move::Roll(d) => {
+                let src = *self.s1.get(self.s1.len().checked_sub(d as usize + 1)?)?;
+                let t = *self.twin.get(&src)?;
+                self.raise(&[t])?;
+                self.apply(false, mv);
+            }
+            Move::Op(op) => {
+                let reach = match op {
+                    OP_DUP | OP_DROP => 1,
+                    OP_OVER | OP_2DUP | OP_TUCK | OP_SWAP | OP_NIP | OP_2DROP => 2,
+                    OP_3DUP | OP_ROT => 3,
+                    OP_2OVER | OP_2SWAP => 4,
+                    OP_2ROT => 6,
+                    _ => return None,
+                };
+                let base = self.s1.len().checked_sub(reach)?;
+                let region = self.s1[base..].to_vec();
+                // an item without one that corresponds to it is one that nothing reads: it is left where it lies
+                let twins: Vec<Option<usize>> = region.iter().map(|t| self.twin.get(t).copied()).collect();
+                let copies1 = self.apply(false, mv);
+                let top = self.s2.len().checked_sub(reach).map(|k| &self.s2[k..]);
+                if top.is_some_and(|top| top.iter().zip(&twins).all(|(x, t)| Some(*x) == *t)) {
+                    // the items lie as they did: the same move
+                    let copies2 = self.make(mv);
+                    for ((c1, _), (c2, _)) in copies1.iter().zip(&copies2) {
+                        self.twin.insert(*c1, *c2);
+                    }
+                    return Some(());
+                }
+                // what it drops, then what it leaves, each raised or copied to the top in turn
+                let after = self.s1[base..].to_vec();
+                for t in region.iter().filter(|t| !after.contains(t)) {
+                    if let Some(&u) = self.twin.get(t) {
+                        self.raise(&[u])?;
+                        self.make(Move::Op(OP_DROP));
+                    }
+                }
+                for t in after {
+                    match copies1.iter().find(|c| c.0 == t) {
+                        Some(&(_, of)) => {
+                            let new2 = self.copy(*self.twin.get(&of)?)?;
+                            self.twin.insert(t, new2);
+                        }
+                        None => {
+                            if let Some(&u) = self.twin.get(&t) {
+                                self.raise(&[u])?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 /// [`schedule_charged`] for a program without hints to place, with the moves of the result.

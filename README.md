@@ -97,7 +97,9 @@ The script is 67 bytes (142 before compression). The summary on stderr:
 | `witness` | The witness items in the order to provide them, first item first |
 | `witness_sizes` | The size of each witness item |
 | `given` | The sizes of `in` that nothing in the leaf checks: whoever provides the item must see to them |
-| `blocks` | Bytes per stretch of code: `line` is the line of a loop or branch (0 for the code between), `bytes` those of one round |
+| `blocks` | Bytes per stretch of code: `line` is the line of a loop, branch or placed call (0 for the code between), `bytes` those of one round |
+| `varops` | What the copies, moves and pushes cost over the whole run, every round and call counted, as the build prices them |
+| `subs` | Each sub with how often it runs, the way it was compiled (`way`: `shared` or `placed`) and the bytes of its body, or of its first call |
 | `check` | The report of `gsr check` on the script |
 
 ### The language
@@ -117,7 +119,7 @@ the last one on top, and leave the results there. Blocks are indented with space
 | `drop x` | say that a value is meant to go unused. Every other value must be used |
 | `const N = 8`, `param KEY`, `param KEY = 0x…` | name a number, data or text. `--param KEY=value` sets a `param` |
 | `fn f(a, b) -> c, d:` | define a function. `c, d = f(x, y)` calls it; a call with one result may stand where a value goes |
-| `sub f(a, b) -> c:` | define a function that is compiled once: every call runs the same code, which the compression makes one macro |
+| `sub f(a, b) -> c:` | define a function compiled once, every call running the same code, which the compression makes one macro; or with `--subs placed` each call compiled where its operands lie |
 | `hint q:32 m` | take values from the witness that the leaf only checks; the build chooses the order they wait in on the altstack |
 | `repeat N:` | run the body N times |
 | `for j in 0..8:` | run the body eight times, with the round number `j` as a value: `x = acc j : ADD` |
@@ -146,6 +148,7 @@ out at loops and branches, what is checked and what is not, and the limits.
 | `--piece` | The source is a part of a leaf: `in a b \| c` may name an altstack, `out` any stack; the check starts with the altstack items and hints on the altstack and ends with the outputs, and its errors do not fail the build |
 | `--beam N[,N…]` | How wide the search is (default `300,1000,3000`): wider is slower and sometimes smaller |
 | `--cost varops` | Schedule each piece for the fewest varops of its copies and moves, as [`gsr schedule`](#gsr-schedule-stack-code-for-named-values) does, for a spend its varops limit; with `--varops N` for its macros too |
+| `--subs shared\|placed\|auto` | How the calls of a `sub` are compiled: its body once, run on the operands brought to the top; or each call where its operands lie. `auto` (the default) is shared for bytes and, with `--cost varops`, chooses for each sub ([subs](docs/build.md#subs)) |
 
 `--trace` shows where every value is:
 

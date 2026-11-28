@@ -228,7 +228,10 @@ fn build_with_subs_and_hints() {
     let out = gsr(&["build", "--beam", "50"], source);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let summary = String::from_utf8(out.stderr).unwrap();
-    assert!(summary.contains("\"subs\": [{\"name\": \"check\", \"bytes\": 4, \"calls\": 2}]"), "{summary}");
+    assert!(
+        summary.contains("\"subs\": [{\"name\": \"check\", \"bytes\": 4, \"calls\": 2, \"way\": \"shared\"}]"),
+        "{summary}"
+    );
     assert!(summary.contains("\"witness_items\": [5]"), "{summary}");
     for name in ["\"h\"", "\"q\"", "\"q'2\""] {
         assert!(summary.split("\"witness_sizes\"").next().unwrap().contains(name), "{summary}");

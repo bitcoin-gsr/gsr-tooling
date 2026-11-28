@@ -798,36 +798,41 @@ for j in 0..4:
 ok = x : 0NOTEQUAL
 ";
     let core = Core::new();
-    let built = build(source, &Options::default()).unwrap();
-    for (x, y, h) in [(200u64, 233u64, 100u64), (7, 9, 250), (0, 255, 3)] {
-        // the values, by the names the expanded program gives them: the calls name their hints q, q'2, …
-        let mut values: HashMap<String, Vec<u8>> = HashMap::new();
-        values.insert("x".into(), number(x));
-        values.insert("y".into(), number(y));
-        values.insert("h".into(), number(h));
-        let mut call = 0;
-        let mut mulmod = |a: u64, b: u64, values: &mut HashMap<String, Vec<u8>>| {
-            call += 1;
-            let suffix = if call == 1 { String::new() } else { format!("'{call}") };
-            values.insert(format!("q{suffix}"), number(a * b / 251));
-            values.insert(format!("m{suffix}"), number(a * b % 251));
-            a * b % 251
-        };
-        let mut v = (x + h) % 251;
-        v = mulmod(v, y, &mut values);
-        let s = mulmod(v, v, &mut values);
-        v = mulmod(s, v, &mut values);
-        for j in 0..4 {
-            v = mulmod(v, y, &mut values) + j;
-        }
-        let witness: Vec<Vec<u8>> = built.witness.iter().map(|n| values[n].clone()).collect();
-        let wanted = Ok(vec![number(u64::from(v != 0))]);
-        for script in [&built.plain, &built.script] {
-            assert_eq!(core.run(script, &witness), wanted, "{x} {y} {h}");
-            let mut wrong = witness.clone();
-            let at = built.witness.iter().position(|n| n == "m'3").unwrap();
-            wrong[at] = number((built_value(&values["m'3"]) + 1) % 251);
-            assert!(core.run(script, &wrong).is_err());
+    // the sub compiled once, each call compiled where it runs, and each sub the way with fewer varops
+    let placed = Options { subs: gsr::Subs::Placed, ..Options::default() };
+    let auto = Options { cost: gsr::Cost::Varops, ..Options::default() };
+    for options in [Options::default(), placed, auto] {
+        let built = build(source, &options).unwrap();
+        for (x, y, h) in [(200u64, 233u64, 100u64), (7, 9, 250), (0, 255, 3)] {
+            // the values, by the names the expanded program gives them: the calls name their hints q, q'2, …
+            let mut values: HashMap<String, Vec<u8>> = HashMap::new();
+            values.insert("x".into(), number(x));
+            values.insert("y".into(), number(y));
+            values.insert("h".into(), number(h));
+            let mut call = 0;
+            let mut mulmod = |a: u64, b: u64, values: &mut HashMap<String, Vec<u8>>| {
+                call += 1;
+                let suffix = if call == 1 { String::new() } else { format!("'{call}") };
+                values.insert(format!("q{suffix}"), number(a * b / 251));
+                values.insert(format!("m{suffix}"), number(a * b % 251));
+                a * b % 251
+            };
+            let mut v = (x + h) % 251;
+            v = mulmod(v, y, &mut values);
+            let s = mulmod(v, v, &mut values);
+            v = mulmod(s, v, &mut values);
+            for j in 0..4 {
+                v = mulmod(v, y, &mut values) + j;
+            }
+            let witness: Vec<Vec<u8>> = built.witness.iter().map(|n| values[n].clone()).collect();
+            let wanted = Ok(vec![number(u64::from(v != 0))]);
+            for script in [&built.plain, &built.script] {
+                assert_eq!(core.run(script, &witness), wanted, "{x} {y} {h}");
+                let mut wrong = witness.clone();
+                let at = built.witness.iter().position(|n| n == "m'3").unwrap();
+                wrong[at] = number((built_value(&values["m'3"]) + 1) % 251);
+                assert!(core.run(script, &wrong).is_err());
+            }
         }
     }
 }

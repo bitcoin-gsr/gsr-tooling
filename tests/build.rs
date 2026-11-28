@@ -1,6 +1,6 @@
 //! `gsr::build` on small leaves.
 
-use gsr::{build, disasm, expand_source, info, Block, Cost, Options, Program, Spend};
+use gsr::{build, disasm, expand_source, info, Block, Cost, Options, Program, Spend, Subs};
 
 /// A Merkle path of eight levels to a root that the leaf commits to.
 const MERKLE: &str = "
@@ -38,7 +38,7 @@ drop j
 
 fn options(params: &[(&str, &str)], piece: bool) -> Options {
     let params = params.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
-    Options { params, beams: vec![100], piece, spend: None, cost: Default::default() }
+    Options { params, beams: vec![100], piece, spend: None, cost: Default::default(), subs: Default::default() }
 }
 
 fn error(source: &str) -> String {
@@ -539,7 +539,14 @@ fn random_source(seed: u64) -> String {
 fn builds_random_sources() {
     // GSR_FUZZ sets how many sources to try
     let count = std::env::var("GSR_FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
-    let options = Options { params: Vec::new(), beams: vec![20], piece: true, spend: None, cost: Default::default() };
+    let options = Options {
+        params: Vec::new(),
+        beams: vec![20],
+        piece: true,
+        spend: None,
+        cost: Default::default(),
+        subs: Default::default(),
+    };
     let mut built = 0;
     for seed in 0..count {
         let source = random_source(seed);
@@ -779,6 +786,98 @@ fn builds_subs_that_read_hints() {
     assert!(mulmod > 10 && built.script.len() < 15 + 2 * mulmod + 7 * 8, "{mulmod} {}", built.script.len());
 }
 
+/// Placed, each call is compiled where it runs: the same expanded program, a verified script, the hints read in
+/// the order the witness lists them, calls in a loop and in a placed sub too.
+#[test]
+fn places_the_calls_of_subs() {
+    let source = mulmod_source("sub ");
+    let placed = Options { subs: Subs::Placed, ..options(&[], false) };
+    let built = build(&source, &placed).unwrap();
+    let ways: Vec<(&str, usize, bool)> = built.subs.iter().map(|s| (s.name.as_str(), s.calls, s.placed)).collect();
+    assert_eq!(ways, [("mulmod", 7, true), ("cube", 1, true)]);
+    // the same program, but for the order of the hints among the witness items, which is the order read
+    let lines = |program: &str| program.lines().skip(1).map(String::from).collect::<Vec<_>>();
+    assert_eq!(lines(&built.program), lines(&build(&source, &options(&[], false)).unwrap().program));
+    let program = Program::parse(&built.program).unwrap();
+    program.verify(&built.plain).unwrap();
+    program.verify(&built.script).unwrap();
+    assert_eq!((built.hints.len(), &built.witness[2..]), (15, &built.hints[..]));
+    // for the fewest varops, each sub the way with fewer: here mulmod placed, also inside cube, which is shared
+    let auto = Options { cost: Cost::Varops, ..options(&[], false) };
+    let built = build(&source, &auto).unwrap();
+    let ways: Vec<(&str, bool)> = built.subs.iter().map(|s| (s.name.as_str(), s.placed)).collect();
+    assert_eq!(ways, [("mulmod", true), ("cube", false)]);
+    let shared = build(&source, &Options { subs: Subs::Shared, ..auto.clone() }).unwrap();
+    assert!(built.varops < shared.varops, "{} {}", built.varops, shared.varops);
+    let program = Program::parse(&built.program).unwrap();
+    program.verify(&built.script).unwrap();
+}
+
+/// For the fewest bytes, auto is shared: the same scripts as before there were two ways.
+#[test]
+fn auto_for_bytes_is_shared() {
+    for source in [mulmod_source("sub "), mulmod_source("fn ")] {
+        let shared = build(&source, &Options { subs: Subs::Shared, ..options(&[], false) }).unwrap();
+        let auto = build(&source, &options(&[], false)).unwrap();
+        assert_eq!((&auto.plain, &auto.script), (&shared.plain, &shared.script));
+        assert!(auto.subs.iter().all(|s| !s.placed));
+    }
+}
+
+/// A later call of a placed sub replays the schedule of the first where its items lie: here the operands lie on
+/// top at both calls and the item `k` each reads at another depth, and the code of the calls differs only in the
+/// depths of the copies and moves.
+#[test]
+fn replays_a_placed_call_on_another_layout() {
+    let source = "
+sub mix(a, b, c, k) -> r, s:
+    x = a b : MUL
+    y = x k : ADD
+    z = a c : SUB
+    w = y z : MUL 7 MOD
+    r = w k : ADD
+    s = x z b : ADD ADD
+
+in k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 a b c d e f
+out k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 a b r2 s2
+r, s = mix(d, e, f, k3)
+r2, s2 = mix(c, r, s, k9)
+";
+    let placed = Options { subs: Subs::Placed, ..options(&[], true) };
+    let built = build(source, &placed).unwrap();
+    let program = Program::parse(&built.program).unwrap();
+    program.verify(&built.plain).unwrap();
+    program.verify(&built.script).unwrap();
+    // the code of each call, from the blocks of the plain script
+    let mut at = 0;
+    let mut calls = Vec::new();
+    for b in &built.blocks {
+        let code = &built.plain[at..at + b.bytes * b.rounds];
+        if b.line > 0 {
+            calls.push(code.to_vec());
+        }
+        at += b.bytes * b.rounds;
+    }
+    assert_eq!(calls.len(), 2);
+    // without the depths: a copy is a copy and a move a move, whatever depth it reaches
+    let shape = |code: &[u8]| {
+        let mut words: Vec<String> = Vec::new();
+        for w in text(code).split_whitespace() {
+            let w = match w {
+                "DUP" | "OVER" => "PICK",
+                "SWAP" | "ROT" => "ROLL",
+                w => w,
+            };
+            if matches!(w, "PICK" | "ROLL") && words.last().is_some_and(|l| l.parse::<u32>().is_ok()) {
+                words.pop();
+            }
+            words.push(w.to_string());
+        }
+        words
+    };
+    assert_eq!(shape(&calls[0]), shape(&calls[1]), "{} | {}", text(&calls[0]), text(&calls[1]));
+}
+
 /// A body of some tens of bytes called 20 times compresses to about one body and the calls.
 #[test]
 fn a_sub_compresses_to_one_body() {
@@ -930,7 +1029,8 @@ z0, z1, v0, v1, s, t = round(c, d, e3, f3, g3, z0, z1, v0, v1, s, t, w3)
 #[cfg_attr(debug_assertions, ignore = "timed: run with --release")]
 fn builds_a_long_sub_with_many_inputs_in_seconds() {
     for cost in [Cost::Bytes, Cost::Varops] {
-        let options = Options { params: Vec::new(), beams: Vec::new(), piece: true, spend: None, cost };
+        let options =
+            Options { params: Vec::new(), beams: Vec::new(), piece: true, spend: None, cost, subs: Default::default() };
         let started = std::time::Instant::now();
         let built = build(ROUNDS, &options).unwrap();
         let took = started.elapsed();
